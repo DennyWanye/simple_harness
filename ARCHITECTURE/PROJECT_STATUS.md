@@ -1,3 +1,7 @@
+最后更新：2026-12-01（SDK opt.233 候选第五轮，分支 `sdk/verification-only`）。
+
+SDK 的交付分类已按拼写键核对所有写入、底清单和任务种子。离线宿主复现中，交付步以 `FACTS.md` 原样重写后，最终条目 `facts.md` 标为 `false`，筛选写回得到 `AAAA`。验证尝试的历史关联完整或缺失时均已验证。指定套件 701 通过、37 项环境跳过，另有 102 项规划用途回归通过。SDK 包版本为 opt.232，候选部署清单 861 项源码哈希匹配，发布门 `NOT_RUN`。[模块事实源](AGENT_ORCHESTRATION.md) · [宿主交付契约](../sdk/simple-harness-sdk/docs/orchestration-host.md#交付改动集与写回)
+
 最后更新：2026-12-01（SDK opt.233 候选第四轮，分支 `sdk/verification-only`）。
 
 验收快照证明交付步骤写过文件时，即使尝试缺少结果与执行者关联，交付报告和宿主也给出 `false`。同一路径另有无法归属的写入、且没有已知交付写入时保留 `null`。两个场景都经离线 SDK 宿主实际筛选写回 `sample.txt` 的 6 字节。指定套件 693 通过、37 项环境跳过，另有 102 项规划用途回归通过。SDK 包仍为 opt.232，候选部署清单 861 项匹配，发布门 `NOT_RUN`。[模块事实源](AGENT_ORCHESTRATION.md) · [宿主交付契约](../sdk/simple-harness-sdk/docs/orchestration-host.md#交付改动集与写回)

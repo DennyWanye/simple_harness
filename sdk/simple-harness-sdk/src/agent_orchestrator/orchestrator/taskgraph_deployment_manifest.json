@@ -1,6 +1,6 @@
 {
   "acceptance_evidence": null,
-  "deployment_id": "527b5d047d7916ab9bbe54c212d5bdf630ea0e865a4693a289d89e87ac10dc28",
+  "deployment_id": "71a76b262bdfee239c9a97e10ba1746e90d2e916db8b770b50c0c3dfd1f4a607",
   "schema": "taskgraph-htn-wiring-derivation-v1",
   "source_files": {
     "agent_orchestrator/__init__.py": "eb50152258b356bc7866e55823fc45c7209cb6150efe205dd03c40c33beedbc2",
@@ -289,7 +289,7 @@
     "agent_orchestrator/orchestrator/orchestrator_domains/__init__.py": "8ce8f578f5d705eb6bdfd5f2561553d2b772ae0bad54ce6746c01ba21cfc6f0c",
     "agent_orchestrator/orchestrator/orchestrator_domains/attempt_collection.py": "d4c57585ecc0cd63d203e338173b8ca3ae64c2ede6846e8e464afad301a506dc",
     "agent_orchestrator/orchestrator/orchestrator_domains/attempt_dispatch.py": "bf7f95af8718dcccea54e5dd51e0b2abb28fda6fb537d6885842aa2508c82bce",
-    "agent_orchestrator/orchestrator/orchestrator_domains/attempt_judgment.py": "4a440d2418216b1f303aaf857e199135eb8359b3f8244496af0424ece847458e",
+    "agent_orchestrator/orchestrator/orchestrator_domains/attempt_judgment.py": "2d76ec85211a3b9b2a895894d10bd5ea586d9ff8fa2a4828007e5234ca2a65ac",
     "agent_orchestrator/orchestrator/orchestrator_domains/core.py": "45ddc14561dd6e87fde9f4a488ff23f6a1a9543323f56973256ee29141d7082d",
     "agent_orchestrator/orchestrator/orchestrator_domains/cycle.py": "7696db1c65fc7dad13c84e154f2aa7c78cc043602719d81899a041f16bacc062",
     "agent_orchestrator/orchestrator/orchestrator_domains/deployment.py": "8c74d057e5fae02f75d6553995c7d0dba492643a7ffece9617d802dafe92277a",

@@ -54,7 +54,7 @@ def judge(
     reasons=None,
     blocked=False,
     execution_updates=None,
-    prior_write=False,
+    prior_write_path=None,
     missing_links=(),
     extra_artifacts=(),
 ):
@@ -223,7 +223,9 @@ def judge(
         list_effects_for_run=lambda agent: (
             [
                 SimpleNamespace(
-                    tool_name="workspace_write_file", state="succeeded", arguments={"path": path}
+                    tool_name="workspace_write_file",
+                    state="succeeded",
+                    arguments={"path": prior_write_path},
                 )
             ]
             if agent == "early"
@@ -233,7 +235,7 @@ def judge(
     prior_attempt = SimpleNamespace(
         id="early-attempt", agent_id="early", runtime_profile_id="pool", result_id=None
     )
-    if prior_write:
+    if prior_write_path:
         tasks.append(
             SimpleNamespace(
                 id="early",
@@ -479,7 +481,9 @@ def test_accepted_writer_survives_missing_attempt_links(
     assert entries[PATH]["verification_only"] is expected
 
 
-@pytest.mark.parametrize(("unattributed_path", "expected"), [(PATH, None), ("other.md", True)])
+@pytest.mark.parametrize(
+    ("unattributed_path", "expected"), [(PATH, None), (PATH.lower(), None), ("other.md", True)]
+)
 def test_artifact_without_a_result_only_affects_its_path(
     tmp_path, monkeypatch, unattributed_path, expected
 ):
@@ -509,9 +513,51 @@ def test_only_listing_a_verifiers_output_does_not_add_a_writer(tmp_path, monkeyp
 
 def test_deliver_write_before_a_failed_turn_also_counts(tmp_path, monkeypatch):
     _, _, entries = judge(
-        tmp_path, monkeypatch, {}, [RIGHT], purposes=("verify",), prior_write=True
+        tmp_path, monkeypatch, {}, [RIGHT], purposes=("verify",), prior_write_path=PATH
     )
     assert entries[PATH]["verification_only"] is False
+
+
+@pytest.mark.parametrize(
+    ("path", "written", "missing_links", "expected"),
+    [
+        ("facts.md", "FACTS.md", ("t0",), False),
+        ("facts.md", "FACTS.md", (), False),
+        ("docs/a.md", "Docs/a.md", (), False),
+        ("café.md", "cafe\u0301.md", (), False),
+        ("docs/a.md", "Docs/b.md", (), True),
+    ],
+)
+def test_deliver_receipt_counts_across_spellings(
+    tmp_path, monkeypatch, path, written, missing_links, expected
+):
+    _, _, entries = judge(
+        tmp_path,
+        monkeypatch,
+        {},
+        [LEFT],
+        path=path,
+        purposes=("verify",),
+        prior_write_path=written,
+        missing_links=missing_links,
+    )
+    assert entries[path]["verification_only"] is expected
+
+
+@pytest.mark.parametrize("existing_in", ["base", "seed"])
+def test_verifier_writes_an_alias_of_an_existing_file(tmp_path, monkeypatch, existing_in):
+    path, alias = "docs/a.md", "Docs/a.md"
+    _, _, entries = judge(
+        tmp_path,
+        monkeypatch,
+        {alias: BASE} if existing_in == "base" else {},
+        [LEFT],
+        path=path,
+        purposes=("verify",),
+        seed={alias: "original"} if existing_in == "seed" else {},
+        criteria={f"file:{path}": False},
+    )
+    assert entries[path]["verification_only"] is False
 
 
 def test_verifier_changes_existing_seed(tmp_path, monkeypatch):

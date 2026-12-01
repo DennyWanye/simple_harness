@@ -1100,19 +1100,29 @@ class AttemptJudgmentMixin(OrchestratorCore):
             if (artifact.task_id, artifact.id) not in accounted_artifacts:
                 writers[artifact.path].add(None)
         for item in tree:
-            for step in item.facts.merged_steps:
-                writers[item.path].add(purposes.get(step))
+            writers[item.path].update(purposes.get(step) for step in item.facts.merged_steps)
 
-        existing = (
-            set(self.assembled.workspaces.bases.manifest(base["commit"]))
-            | set(base.get("withheld", {}))
-            | set((mission.final_report or {}).get("workspace_seed", {}))
-        )
-        flags = {}
+        existing_keys = {
+            spelling_key(path)
+            for paths in (
+                self.assembled.workspaces.bases.manifest(base["commit"]),
+                base.get("withheld", {}),
+                (mission.final_report or {}).get("workspace_seed", {}),
+            )
+            for path in paths
+        }
+        # 用完整相对路径的拼写键归集写入，交付条目仍用原拼写。
+        writers_by_key: dict[str, set[str | None]] = defaultdict(set)
         for path, declared in writers.items():
-            if "deliver" in declared or path in existing:
+            writers_by_key[spelling_key(path)].update(declared)
+        flags = {}
+        for path, exact_writers in writers.items():
+            key = spelling_key(path)
+            declared = writers_by_key[key]
+            if "deliver" in declared or (declared and key in existing_keys):
                 flags[path] = False
-            elif declared == {"verify"} and not incomplete:
+            # 别名可以阻止跳过，只有别名证据不能把原本未知的条目判为纯验证。
+            elif exact_writers and declared == {"verify"} and not incomplete:
                 flags[path] = True
             else:
                 flags[path] = None
