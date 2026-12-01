@@ -1,3 +1,9 @@
+最后更新：2026-12-01（SDK opt.233 候选第三轮，分支 `sdk/verification-only`）。
+
+候选从第二轮提交 `d3c3dcfff` 改为全任务按路径筛选。交付步写过的文件、验证步修改的底或种子文件均保留写回资格，纯验证新增文件可由宿主跳过。规划后继、复用和 opt.232 同键重放沿用第二轮约束。SDK 包仍为 opt.232。[模块事实源](AGENT_ORCHESTRATION.md) · [升级注意](../sdk/simple-harness-sdk/CHANGELOG.md#升级注意相对-opt232)
+
+本轮指定及补充套件共 1222 通过、37 跳过、0 失败。原追加复现已实际写回 57 字节；部署清单 861 项与源码一致，发布门 `NOT_RUN`。本地证据索引 `.local-test-evidence/2026-12-01/sdk-vo-round3/SHA256SUMS`。
+
 最后更新：2026-12-01（SDK opt.233 候选第二轮，分支 `sdk/verification-only`）。
 
 首轮实现已提交为 `63a92ca7a`。第二轮候选已修复交付文件归属、后继步骤与复用的用途约束、opt.232 同键重放及在途规划回合的版本核对。脚本宿主的四个原文件案例已核对最终报告、宿主视图和筛选写回后的目标字节。旧请求重放返回原任务与 `created=False`，需要再规划的旧任务保留原绑定并记录 `unsupported_planning_package`。SDK 包版本仍为 opt.232，部署清单 861 项，发布门 `NOT_RUN`。[模块事实源](AGENT_ORCHESTRATION.md) · [升级注意](../sdk/simple-harness-sdk/CHANGELOG.md#升级注意相对-opt232)

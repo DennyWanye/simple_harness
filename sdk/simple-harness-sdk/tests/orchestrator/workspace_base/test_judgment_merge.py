@@ -54,6 +54,7 @@ def judge(
     reasons=None,
     blocked=False,
     execution_updates=None,
+    prior_write=False,
 ):
     manager = WorkspaceManager(tmp_path / "workspaces")
     target_dir = tmp_path / "target"
@@ -186,13 +187,55 @@ def judge(
         execution.update((execution_updates or {}).get(attempt, {}))
         return SimpleNamespace(mission_id=mission.id, config={"attempt_execution": execution})
 
+    def attempts(task_id):
+        if task_id == "early":
+            return [prior_attempt]
+        return [SimpleNamespace(agent_id=None, result_id=f"result-{task_id}")]
+
+    def result(key):
+        n = int(key.removeprefix("result-t"))
+        artifact = artifacts[f"a{n}"]
+        files = intent(artifact.attempt_id).config["attempt_execution"]["files"]
+        initial = files.get(artifact.path, {}).get("content_hash")
+        changed = (artifact.path,) if initial != artifact.content_hash else ()
+        return SimpleNamespace(snapshot_changed_paths=changed, snapshot_refused={})
+
+    # 早前尝试已写入工作区，但回合在提交结果前中断。
+    effects = SimpleNamespace(
+        read_agent_binding=lambda _: prior_attempt,
+        list_effects_for_run=lambda _: [
+            SimpleNamespace(
+                tool_name="workspace_write_file", state="succeeded", arguments={"path": path}
+            )
+        ],
+    )
+    prior_attempt = SimpleNamespace(agent_id="early", runtime_profile_id="pool", result_id=None)
+    if prior_write:
+        tasks.append(
+            SimpleNamespace(
+                id="early",
+                context={"output_purpose": "deliver"},
+                accepted_artifacts=[],
+                accepted_result_id=None,
+                status="FAILED",
+                dependency_ids=[],
+            )
+        )
     commit = Mock()
     commit.record_artifact_merge_not_applicable = (
         ResultCommitsMixin.record_artifact_merge_not_applicable.__get__(commit)
     )
     loop = SimpleNamespace(
-        assembled=SimpleNamespace(workspaces=manager),
-        store=SimpleNamespace(get_artifact=artifacts.get, get_intent_for_subject=intent),
+        assembled=SimpleNamespace(
+            workspaces=manager,
+            pools={"pool": SimpleNamespace(runtime=SimpleNamespace(uow=effects))},
+        ),
+        store=SimpleNamespace(
+            get_artifact=artifacts.get,
+            get_intent_for_subject=intent,
+            get_result=result,
+            list_attempts=attempts,
+        ),
         commit=commit,
         _root_review=lambda *_: SimpleNamespace(
             carried_criteria=lambda _: [SimpleNamespace(task_id=tasks[n].id) for n in linked]
@@ -213,7 +256,7 @@ def judge(
         ),
         _executor=None,
     )
-    for name in ("_judgment_tree", "_hierarchical_judgment_inputs"):
+    for name in ("_judgment_tree", "_hierarchical_judgment_inputs", "_delivery_file_purposes"):
         setattr(loop, name, getattr(AttemptJudgmentMixin, name).__get__(loop))
     statements = list(criteria) if criteria else [f"file:{path}"]
     monkeypatch.setattr(attempt_judgment, "current_statements", lambda *_: statements)
@@ -275,6 +318,9 @@ def judge(
         DELIVERY_DIFF_MAX_CHARS=OrchestrationHost.DELIVERY_DIFF_MAX_CHARS,
     )
     public = {row["path"]: row for row in OrchestrationHost.delivery(facade, mission.id)["files"]}
+    assert {p: row["verification_only"] for p, row in public.items()} == {
+        p: row["verification_only"] for p, row in entries.items()
+    }
     committed = manager.bases.files(change["commit"])
     for name, entry in entries.items():
         if entry["refused"] == "path_spelling":
@@ -320,17 +366,11 @@ def test_clean_merge(tmp_path, monkeypatch):
     assert (tree / ".harness/accepted-outputs/t2/out" / PATH).read_bytes() == RIGHT
 
 
-@pytest.mark.parametrize(
-    ("purposes", "expected"),
-    [
-        (("verify",), None),
-        (("deliver",), False),
-        (("verify", "verify"), True),
-    ],
-)
-def test_merge_counts_each_contributors_declared_purpose(tmp_path, monkeypatch, purposes, expected):
-    _, _, entries = judge(tmp_path, monkeypatch, {PATH: BASE}, [LEFT, RIGHT], purposes=purposes)
-    assert entries[PATH]["verification_only"] is expected
+def test_existing_file_changed_by_two_verifiers_is_delivered(tmp_path, monkeypatch):
+    _, _, entries = judge(
+        tmp_path, monkeypatch, {PATH: BASE}, [LEFT, RIGHT], purposes=("verify", "verify")
+    )
+    assert entries[PATH]["verification_only"] is False
 
 
 def test_conflict_uses_original_priority(tmp_path, monkeypatch):
@@ -344,7 +384,7 @@ def test_conflict_uses_original_priority(tmp_path, monkeypatch):
         purposes=("verify", "deliver", "deliver"),
     )
     assert (tree / PATH).read_bytes() == LEFT
-    assert entries[PATH]["verification_only"] is True
+    assert entries[PATH]["verification_only"] is False
     assert entries[PATH]["artifact_id"] == "a0"
     assert entries[PATH]["merge_conflict"] == ["t1", "t2"]
     assert set(entries[PATH]["overridden_steps"]) == {"t1", "t2"}
@@ -367,48 +407,52 @@ def assert_original(tree, event, entries, data, winner, losers, reason="lineage"
 
 
 @pytest.mark.parametrize(
-    ("versions", "purposes", "expected"),
+    ("versions", "purposes", "adopted", "expected"),
     [
-        # 提交完整新版本时，写入者按冻结输入与产物的哈希确定。
-        ([LEFT, BOTH], ("deliver", "verify"), True),
-        ([LEFT, BOTH], ("verify", "verify"), True),
-        ([LEFT, LEFT], ("verify", "deliver"), True),
+        ([LEFT], ("verify",), [0], True),
+        ([LEFT, LEFT + b"QA checked\n"], ("deliver", "verify"), [1], False),
+        ([LEFT, RIGHT], ("deliver", "verify"), [1], False),
+        ([LEFT, LEFT], ("deliver", "verify"), [1], False),
+        ([LEFT, RIGHT], ("verify", "verify"), [1], True),
+        ([LEFT, RIGHT], ("verify", "deliver"), [1], False),
+        ([LEFT, RIGHT], ("verify",), [0], None),
+        ([LEFT, RIGHT], ("deliver",), [1], False),
+        ([LEFT], (), [0], None),
     ],
 )
-def test_delivery_follows_the_frozen_version_at_the_same_path(
-    tmp_path, monkeypatch, versions, purposes, expected
+def test_new_path_accounts_for_all_steps(
+    tmp_path, monkeypatch, versions, purposes, adopted, expected
 ):
-    _, _, entries = judge(
-        tmp_path,
-        monkeypatch,
-        {PATH: BASE},
-        versions,
-        inputs=[(1, 0)],
-        purposes=purposes,
-        adopted=[1],
-    )
-    assert entries[PATH]["task_id"] == "t1"
+    _, _, entries = judge(tmp_path, monkeypatch, {}, versions, purposes=purposes, adopted=adopted)
+    assert entries[PATH]["task_id"] == f"t{adopted[0]}"
     assert entries[PATH]["verification_only"] is expected
 
 
-@pytest.mark.parametrize(
-    ("base", "versions", "mounts", "expected"),
-    [
-        ({}, [b"CHECK", b"CHECK"], [], False),
-        ({PATH: BASE}, [BASE, RIGHT], [], True),
-        ({}, [b"AAAA", b"BBBB"], [(1, 0)], True),
-    ],
-)
-def test_only_writers_of_selected_bytes_count(
-    tmp_path, monkeypatch, base, versions, mounts, expected
-):
+def test_only_listing_a_verifiers_output_does_not_add_a_writer(tmp_path, monkeypatch):
     _, _, entries = judge(
-        tmp_path, monkeypatch, base, versions, inputs=mounts, purposes=("deliver", "verify")
+        tmp_path,
+        monkeypatch,
+        {},
+        [LEFT, LEFT],
+        inputs=[(1, 0)],
+        adopted=[1],
+        purposes=("verify", "deliver"),
     )
-    entry = entries[PATH]
-    assert entry["verification_only"] is expected
-    if "merged_steps" in entry:
-        assert entry["merged_steps"] == ["t1"]
+    assert entries[PATH]["verification_only"] is True
+
+
+def test_deliver_write_before_a_failed_turn_also_counts(tmp_path, monkeypatch):
+    _, _, entries = judge(
+        tmp_path, monkeypatch, {}, [RIGHT], purposes=("verify",), prior_write=True
+    )
+    assert entries[PATH]["verification_only"] is False
+
+
+def test_verifier_changes_existing_seed(tmp_path, monkeypatch):
+    _, _, entries = judge(
+        tmp_path, monkeypatch, {}, [RIGHT], purposes=("verify",), seed={PATH: "original"}
+    )
+    assert entries[PATH]["verification_only"] is False
 
 
 def test_unchanged_seed_has_no_step_purpose(tmp_path, monkeypatch):

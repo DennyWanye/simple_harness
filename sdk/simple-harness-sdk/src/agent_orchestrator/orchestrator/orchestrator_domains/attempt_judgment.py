@@ -8,9 +8,10 @@ from __future__ import annotations
 
 import logging
 import os
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+import sqlite3
+from collections import defaultdict
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
-from functools import cache
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, cast
 
@@ -29,7 +30,6 @@ from ...artifacts.store import ArtifactStoreError
 from ...artifacts.versioning import ArtifactConflict, UpstreamInput
 from ...artifacts.workspace_base import (
     RESERVED_BASE_PREFIXES,
-    BaseEntry,
     BaseError,
     mission_base_commit,
     workspace_listing,
@@ -232,54 +232,6 @@ def _starts_from_base(store: Store, artifact: Artifact, base: str | None) -> boo
     )
 
 
-def _file_writers(
-    artifact: Artifact,
-    files_for: Callable[[str, str], Mapping[str, Any] | None],
-    get_artifact: Callable[[str], Artifact | None],
-    base_files: Mapping[str, BaseEntry],
-) -> Iterator[str | None]:
-    """沿同一挂载路径的冻结产物追溯写入者。原样转交不增加写入者。"""
-    seen = set()
-    while artifact.id not in seen:
-        seen.add(artifact.id)
-        files = files_for(artifact.attempt_id, artifact.task_id)
-        if files is None:
-            yield None
-            return
-        if artifact.path not in files:
-            entry = base_files.get(artifact.path)
-            if entry is None or entry.sha256 != artifact.content_hash:
-                yield artifact.task_id
-            return
-        source = files[artifact.path]
-        if not isinstance(source, Mapping):
-            break
-        if source.get("kind") == "seed":
-            if not source.get("content_hash"):
-                yield None
-            elif source["content_hash"] != artifact.content_hash:
-                yield artifact.task_id
-            return
-        parent_id = source.get("artifact_id")
-        if source.get("kind") != "artifact" or not isinstance(parent_id, str):
-            break
-        if not source.get("content_hash"):
-            break
-        if artifact.content_hash != source["content_hash"]:
-            # 胜出的是这一步写出的完整版本，原样转交才沿挂载继续追溯。
-            yield artifact.task_id
-            return
-        parent = get_artifact(parent_id)
-        if (
-            parent is None
-            or parent.mission_id != artifact.mission_id
-            or parent.content_hash != source.get("content_hash")
-        ):
-            break
-        artifact = parent
-    yield None
-
-
 class AttemptJudgmentMixin(OrchestratorCore):
     """Judgment inputs, next-attempt selection and criteria evaluation."""
 
@@ -323,7 +275,7 @@ class AttemptJudgmentMixin(OrchestratorCore):
         tasks: Sequence[Task],
         sources: Mapping[str, bytes],
         *,
-        snapshot_refused: dict[str, list[tuple[str, str]]] | None = None,
+        snapshot_refused: dict[str, str] | None = None,
     ) -> tuple[list[JudgmentFile], list[dict[str, Any]], int, set[str]]:
         """只取根结论当前采用的产物。各版本直接从同一底文本起步时才合并；冲突或不能合并时，
         仍按根要求、声明端口、验收次序选版本。根要求引用的原端口证据保留在 SDK 目录。"""
@@ -362,7 +314,7 @@ class AttemptJudgmentMixin(OrchestratorCore):
                 result = self.store.get_result(task.accepted_result_id)
                 if result is not None:
                     for path, reason in result.snapshot_refused.items():
-                        snapshot_refused.setdefault(path, []).append((task_id, reason))
+                        snapshot_refused[path] = reason
             for artifact_id in () if task is None else task.accepted_artifacts:
                 place(task_id, self.store.get_artifact(artifact_id), rank, None)
         for row in semantics.list_acceptance_outputs(mission.id):
@@ -1040,7 +992,7 @@ class AttemptJudgmentMixin(OrchestratorCore):
         if not isinstance(base, Mapping) or new_mode is None:
             return None
         try:
-            snapshot_refused: dict[str, list[tuple[str, str]]] = {}
+            snapshot_refused: dict[str, str] = {}
             tree, superseded, _, _ = self._judgment_tree(
                 mission,
                 new_mode,
@@ -1048,44 +1000,9 @@ class AttemptJudgmentMixin(OrchestratorCore):
                 self._current_source_files(mission),
                 snapshot_refused=snapshot_refused,
             )
-            purposes = {task.id: task.context.get("output_purpose") for task in tasks}
-
-            @cache
-            def frozen_files(attempt_id: str, task_id: str) -> Mapping[str, Any] | None:
-                intent = self.store.get_intent_for_subject(attempt_id)
-                if intent is None or intent.mission_id != mission.id:
-                    return None
-                execution = intent.config.get("attempt_execution")
-                if (
-                    not isinstance(execution, Mapping)
-                    or execution.get("task_id") != task_id
-                    or execution.get("base_commit") != base["commit"]
-                ):
-                    return None
-                files = execution.get("files")
-                return files if isinstance(files, Mapping) else None
-
-            def verification_only(steps: Iterable[str | None]) -> bool | None:
-                declared = [purposes.get(step) if step is not None else None for step in steps]
-                if "deliver" in declared:
-                    return False
-                return True if declared and all(p == "verify" for p in declared) else None
-
-            file_purposes = {
-                path: verification_only(step for step, _ in refusals)
-                for path, refusals in snapshot_refused.items()
-            }
-            base_files = self.assembled.workspaces.bases.manifest(base["commit"])
+            file_purposes = self._delivery_file_purposes(mission, tasks, base)
             produced = []
             for item in tree:
-                # sources 是最终选中的整件或实际合并的各版，落选提议和已扣留草稿不参与。
-                file_purposes[item.path] = verification_only(
-                    writer
-                    for source in (*item.sources, *item.equivalent_sources)
-                    for writer in _file_writers(
-                        source, frozen_files, self.store.get_artifact, base_files
-                    )
-                )
                 artifact = item.artifact
                 produced.append(
                     Produced(
@@ -1107,12 +1024,83 @@ class AttemptJudgmentMixin(OrchestratorCore):
                 superseded={
                     str(row["path"]): list(row["superseded_task_ids"]) for row in superseded
                 },
-                snapshot_refused={path: rows[-1][1] for path, rows in snapshot_refused.items()},
+                snapshot_refused=snapshot_refused,
                 verification_only=file_purposes,
             )
         except (ArtifactConflict, ArtifactStoreError, BaseError) as error:
             logger.debug("change_set_failed", exc_info=True)
             return {"error": f"{type(error).__name__}: {error}"}
+
+    def _delivery_file_purposes(
+        self, mission: Mission, tasks: Sequence[Task], base: Mapping[str, Any]
+    ) -> dict[str, bool | None]:
+        """按全任务的写入路径归类；根结论只决定交付哪些文件。"""
+        purposes = {task.id: task.context.get("output_purpose") for task in tasks}
+        if not any(p in ("deliver", "verify") for p in purposes.values()):
+            return {}
+        writers: dict[str, set[str | None]] = defaultdict(set)
+        incomplete = False
+        for task in tasks:
+            purpose = purposes[task.id]
+            for attempt in self.store.list_attempts(task.id):
+                if attempt.result_id:
+                    result = self.store.get_result(attempt.result_id)
+                    if result is None:
+                        incomplete = True
+                    else:
+                        for path in (
+                            *result.snapshot_refused,
+                            *(result.snapshot_changed_paths or ()),
+                        ):
+                            writers[path].add(purpose)
+                        if result.snapshot_changed_paths is None:
+                            # 旧快照只列产物，无法区分改动与列出的原样输入。
+                            for key in result.artifacts:
+                                artifact = self.store.get_artifact(key)
+                                if artifact is not None:
+                                    writers[artifact.path].add(None)
+                                else:
+                                    incomplete = True
+                # 可能写完就中断，或原样写回输入，产物清单不会总有这一笔。
+                if not attempt.agent_id:
+                    continue
+                pool = self.assembled.pools.get(attempt.runtime_profile_id)
+                try:
+                    uow = pool.runtime.uow if pool else None
+                    if uow is None or uow.read_agent_binding(attempt.agent_id) is None:
+                        incomplete |= purpose != "verify"
+                        continue
+                    effects = uow.list_effects_for_run(attempt.agent_id)
+                except (sqlite3.Error, OSError, ValueError, TypeError, RuntimeError):
+                    logger.debug("写工具回执不可读取", exc_info=True)
+                    incomplete |= purpose != "verify"
+                    continue
+                for effect in effects:
+                    if effect.tool_name != "workspace_write_file" or not isinstance(
+                        effect.arguments, Mapping
+                    ):
+                        continue
+                    path = effect.arguments.get("path")
+                    if isinstance(path, str):
+                        if effect.state == "succeeded":
+                            writers[Path(path).as_posix()].add(purpose)
+                        elif effect.state in ("handed_off", "partial", "unknown"):
+                            writers[Path(path).as_posix()].add(None)
+
+        existing = (
+            set(self.assembled.workspaces.bases.manifest(base["commit"]))
+            | set(base.get("withheld", {}))
+            | set((mission.final_report or {}).get("workspace_seed", {}))
+        )
+        flags = {}
+        for path, declared in writers.items():
+            if "deliver" in declared or path in existing:
+                flags[path] = False
+            elif declared == {"verify"} and not incomplete:
+                flags[path] = True
+            else:
+                flags[path] = None
+        return flags
 
     async def _evaluate_criteria(
         self, mission: Mission, tasks: Sequence[Task]

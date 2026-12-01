@@ -85,7 +85,7 @@ def test_two_independent_steps_deliver_the_judged_file(tmp_path, second):
             expected_flags = {
                 "left.md": True,
                 "right.md": second == "verify",
-                CONFIG: second == "verify",
+                CONFIG: False,
             }
             for files in (change["files"], host.delivery(mission_id)["files"]):
                 assert {r["path"]: r["verification_only"] for r in files} == expected_flags
@@ -142,7 +142,7 @@ def test_ambiguous_delivery_reports_all_three_proposals(tmp_path, names):
                 for name in names
                 for p in rows[name]["refused_proposals"]
             } == expected
-            assert all(rows[name]["verification_only"] is None for name in names)
+            assert all(rows[name]["verification_only"] is False for name in names)
             assert rows["left.md"]["verification_only"] is False
             receipt = host.apply_delivery(mission_id, operation_key="apply")
             assert len(receipt["files"]) == len(rows)

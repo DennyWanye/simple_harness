@@ -169,7 +169,9 @@ def build_change_set(
         if secret is None:
             secret = credential_reason(item.path, item.data, is_secret=detect_secret)
         # 拼写歧义没有胜出字节，凭据也保持扣留。
-        only_verify = None if merge.merge_skipped == "path_spelling" else purposes.get(item.path)
+        only_verify = purposes.get(item.path)
+        if only_verify is True and merge.merge_skipped == "path_spelling":
+            only_verify = None
         if secret is not None:
             files.append({"path": item.path, "refused": secret, "verification_only": only_verify})
             continue

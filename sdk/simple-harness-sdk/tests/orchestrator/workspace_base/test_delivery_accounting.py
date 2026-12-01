@@ -87,7 +87,7 @@ def test_accepted_snapshot_accounting(tmp_path, monkeypatch, check):
                 _mission(host, mid)["final_report"]["change_set"]["files"],
             ):
                 flags = {r["path"]: r["verification_only"] for r in files}
-                assert flags["changed.P12"] is True and flags[template] is False
+                assert flags["changed.P12"] is False and flags[template] is False
             if check == "winner":
                 store = host.orchestrator.store
                 assert any(
