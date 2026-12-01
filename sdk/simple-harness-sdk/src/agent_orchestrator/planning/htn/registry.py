@@ -1397,6 +1397,14 @@ def _check_structure_and_types(
                 f"step {step_spec.local_id!r} is primitive but task type "
                 f"{spec.task_type_ref.id!r} registers no operator",
             )
+        purpose = step_spec.arguments.get("output_purpose")
+        if purpose is not None and (
+            not isinstance(purpose, ConstantValue) or purpose.value not in ("deliver", "verify")
+        ):
+            refuse(
+                RejectionCode.MALFORMED_DEFINITION,
+                f"step {step_spec.local_id!r}: output_purpose must be a deliver or verify constant",
+            )
         for name, argument in step_spec.arguments.items():
             for node in iter_values(argument):
                 if isinstance(node, ParameterValue) and declared and node.name not in declared:

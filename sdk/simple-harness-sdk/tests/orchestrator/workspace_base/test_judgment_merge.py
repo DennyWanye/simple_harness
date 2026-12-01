@@ -42,6 +42,7 @@ def judge(
     versions,
     *,
     inputs=(),
+    purposes=(),
     linked=(),
     path=PATH,
     aliases=(),
@@ -94,6 +95,7 @@ def judge(
         tasks.append(
             SimpleNamespace(
                 id=task,
+                context={"output_purpose": purposes[n]} if n < len(purposes) else {},
                 accepted_artifacts=[key],
                 accepted_result_id=None,
                 status="COMPLETED",
@@ -170,7 +172,11 @@ def judge(
             "task_id": attempt.replace("attempt", "t"),
             "base_commit": report.get("workspace_base", {}).get("commit"),
             "files": {
-                item.path: {"kind": "artifact", "content_hash": item.content_hash}
+                item.path: {
+                    "kind": "artifact",
+                    "artifact_id": item.artifact_id,
+                    "content_hash": item.content_hash,
+                }
                 for item in mounted
             },
             "retry_of": None,
@@ -314,12 +320,31 @@ def test_clean_merge(tmp_path, monkeypatch):
     assert (tree / ".harness/accepted-outputs/t2/out" / PATH).read_bytes() == RIGHT
 
 
+@pytest.mark.parametrize(
+    ("purposes", "expected"),
+    [
+        (("verify",), None),
+        (("deliver",), False),
+        (("verify", "verify"), True),
+    ],
+)
+def test_merge_counts_each_contributors_declared_purpose(tmp_path, monkeypatch, purposes, expected):
+    _, _, entries = judge(tmp_path, monkeypatch, {PATH: BASE}, [LEFT, RIGHT], purposes=purposes)
+    assert entries[PATH]["verification_only"] is expected
+
+
 def test_conflict_uses_original_priority(tmp_path, monkeypatch):
     conflicting = BASE.replace(b"last", b"other")
     tree, event, entries = judge(
-        tmp_path, monkeypatch, {PATH: BASE}, [LEFT, RIGHT, conflicting], linked=[0]
+        tmp_path,
+        monkeypatch,
+        {PATH: BASE},
+        [LEFT, RIGHT, conflicting],
+        linked=[0],
+        purposes=("verify", "deliver", "deliver"),
     )
     assert (tree / PATH).read_bytes() == LEFT
+    assert entries[PATH]["verification_only"] is True
     assert entries[PATH]["artifact_id"] == "a0"
     assert entries[PATH]["merge_conflict"] == ["t1", "t2"]
     assert set(entries[PATH]["overridden_steps"]) == {"t1", "t2"}
@@ -339,6 +364,30 @@ def assert_original(tree, event, entries, data, winner, losers, reason="lineage"
         == set(record["superseded_task_ids"])
         == {f"t{i}" for i in losers}
     )
+
+
+@pytest.mark.parametrize(
+    ("versions", "purposes", "expected"),
+    [
+        ([LEFT, BOTH], ("deliver", "verify"), False),
+        ([LEFT, BOTH], ("verify", "verify"), True),
+        ([LEFT, LEFT], ("verify", "deliver"), True),
+    ],
+)
+def test_delivery_follows_the_frozen_version_at_the_same_path(
+    tmp_path, monkeypatch, versions, purposes, expected
+):
+    _, _, entries = judge(
+        tmp_path,
+        monkeypatch,
+        {PATH: BASE},
+        versions,
+        inputs=[(1, 0)],
+        purposes=purposes,
+        adopted=[1],
+    )
+    assert entries[PATH]["task_id"] == "t1"
+    assert entries[PATH]["verification_only"] is expected
 
 
 def test_successor_uses_original_priority(tmp_path, monkeypatch):

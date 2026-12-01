@@ -114,6 +114,7 @@ def build_change_set(
     superseded: Mapping[str, Sequence[str]] | None = None,
     is_secret: Callable[[str], bool] | None = None,
     snapshot_refused: Mapping[str, str] | None = None,
+    verification_only: Mapping[str, bool | None] | None = None,
 ) -> dict[str, Any]:
     """改动集：``produced`` 里和底提交不同的文件（SDK 自己的保留路径不算交付）。
 
@@ -134,11 +135,12 @@ def build_change_set(
     files: list[dict[str, Any]] = []
     unchanged_facts: list[dict[str, Any]] = []
     changed: dict[str, bytes] = {}
+    purposes = verification_only or {}
     added = tests = 0
     detect_secret = is_secret if is_secret is not None else bases.is_secret
     for path, reason in skipped.items():
         if not under_prefix(path.casefold(), folded_reserved):
-            files.append({"path": path, "refused": reason})
+            files.append({"path": path, "refused": reason, "verification_only": purposes.get(path)})
             added += path not in manifest
             tests += (path in manifest and is_test_path(path)) or is_test_config(path)
     for item in sorted(produced, key=lambda produced_item: produced_item.path):
@@ -166,12 +168,15 @@ def build_change_set(
         secret = delivery_secret_reason(item.path, withheld_reason)
         if secret is None:
             secret = credential_reason(item.path, item.data, is_secret=detect_secret)
+        # 拼写歧义没有胜出字节，凭据也保持扣留。
+        only_verify = None if merge.merge_skipped == "path_spelling" else purposes.get(item.path)
         if secret is not None:
-            files.append({"path": item.path, "refused": secret})
+            files.append({"path": item.path, "refused": secret, "verification_only": only_verify})
             continue
         row = {
             "path": item.path,
             "op": "add" if entry is None else "modify",
+            "verification_only": only_verify,
             "test": is_test,
             "base_blob": entry.blob if entry else None,
             "executable": entry is not None and entry.executable,

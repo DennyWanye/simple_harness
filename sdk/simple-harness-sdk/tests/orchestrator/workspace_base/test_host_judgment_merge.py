@@ -24,7 +24,7 @@ FIRST = BASE.replace("true", "false")
 SECOND = BASE.replace("size = 2", "size = 4")
 
 
-def _planner(request, *, children=("configure",)):
+def _planner(request, *, children=("configure",), purposes=()):
     reply = planner_reply(request)
     if reply is None or "PROPOSE_METHOD" not in reply:
         return reply
@@ -35,6 +35,8 @@ def _planner(request, *, children=("configure",)):
     for index, child in enumerate(children, 1):
         method["steps"].append(dict(method["steps"][0], local_id=child))
         method["composition"]["criterion_links"][index]["child_step"] = child
+    for step, purpose in zip(method["steps"], purposes):
+        step["arguments"] = {"output_purpose": {"op": "constant", "value": purpose}}
     body["payload"]["method_proposal"]["method"] = method
     return "<planning_decision>" + json.dumps(body, ensure_ascii=False) + "</planning_decision>"
 
@@ -59,9 +61,12 @@ def _worker(request, *, names=(CONFIG, CONFIG), distinct=False):
     return "<result_envelope>" + json.dumps(body, ensure_ascii=False) + "</result_envelope>"
 
 
-def test_two_independent_steps_deliver_the_judged_file(tmp_path):
+@pytest.mark.parametrize("second", ["deliver", "verify"])
+def test_two_independent_steps_deliver_the_judged_file(tmp_path, second):
     async def case():
-        provider = LayeredScriptedProvider(planner=_planner, worker=_worker)
+        provider = LayeredScriptedProvider(
+            planner=lambda req: _planner(req, purposes=("verify", second)), worker=_worker
+        )
         async with _host(
             tmp_path, provider=provider, workspace_base=InMemoryBase({CONFIG: BASE.encode()})
         ) as host:
@@ -77,6 +82,13 @@ def test_two_independent_steps_deliver_the_judged_file(tmp_path):
             assert mission["status"] == "COMPLETED", mission["final_report"]
             change = mission["final_report"]["change_set"]
             [entry] = [row for row in change["files"] if row["path"] == CONFIG]
+            expected_flags = {
+                "left.md": True,
+                "right.md": second == "verify",
+                CONFIG: second == "verify",
+            }
+            for files in (change["files"], host.delivery(mission_id)["files"]):
+                assert {r["path"]: r["verification_only"] for r in files} == expected_flags
             expected = FIRST.replace("size = 2", "size = 4").encode()
             assert len(set(entry["merged_steps"])) == 2
             assert entry["artifact_id"] is None and entry["blob"] == git_blob_id(expected)
@@ -130,6 +142,8 @@ def test_ambiguous_delivery_reports_all_three_proposals(tmp_path, names):
                 for name in names
                 for p in rows[name]["refused_proposals"]
             } == expected
+            assert all(rows[name]["verification_only"] is None for name in names)
+            assert rows["left.md"]["verification_only"] is False
             receipt = host.apply_delivery(mission_id, operation_key="apply")
             assert len(receipt["files"]) == len(rows)
             assert {r["path"] for r in receipt["files"]} == set(rows)

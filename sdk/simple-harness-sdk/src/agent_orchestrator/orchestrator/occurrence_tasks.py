@@ -588,6 +588,11 @@ def occurrence_task(
                 CONTEXT_FORM: str(binding.form),
                 CONTEXT_REQUIREDNESS: str(spec.requiredness),
                 CONTEXT_MATERIALISED_BY: MATERIALISER,
+                **(
+                    {"output_purpose": binding.typed_parameters.get("output_purpose", "deliver")}
+                    if primitive and binding.occurrence_binding is not None
+                    else {}
+                ),
             },
         ),
         occurrence_id=str(spec.occurrence_id),

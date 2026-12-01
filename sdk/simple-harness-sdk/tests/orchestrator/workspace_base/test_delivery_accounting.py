@@ -60,7 +60,9 @@ def test_accepted_snapshot_accounting(tmp_path, monkeypatch, check):
         async with _host(
             tmp_path / "host",
             workspace_base=DirectoryBase(target),
-            provider=LayeredScriptedProvider(planner=_planner, worker=worker),
+            provider=LayeredScriptedProvider(
+                planner=lambda req: _planner(req, purposes=("verify", "deliver")), worker=worker
+            ),
             extra_secrets=(draft,),
         ) as host:
             mid = host.create_mission(
@@ -80,6 +82,12 @@ def test_accepted_snapshot_accounting(tmp_path, monkeypatch, check):
             receipt = {
                 r["path"]: r for r in host.apply_delivery(mid, operation_key="review")["files"]
             }
+            for files in (
+                view["files"],
+                _mission(host, mid)["final_report"]["change_set"]["files"],
+            ):
+                flags = {r["path"]: r["verification_only"] for r in files}
+                assert flags["changed.P12"] is True and flags[template] is False
             if check == "winner":
                 store = host.orchestrator.store
                 assert any(

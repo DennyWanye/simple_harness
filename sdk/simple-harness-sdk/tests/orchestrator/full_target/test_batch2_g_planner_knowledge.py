@@ -69,13 +69,14 @@ def test_knowledge_is_the_twelfth_view_and_the_prompt_is_the_new_pair() -> None:
     assert PLANNING_DECISION_PACKAGE_VERSION == 17
     # 2026-10-22：提示词 v33（执行者能力表、人接管记录、human_answers 带选中项 key 与 label）
     # 2026-11-02：提示词 v34（原样重试的能/不能与准入同口径；人工接管总会唤醒运行阻塞）
-    assert PLANNER_HIERARCHICAL.prompt_version == "planner-hierarchical-v34"
-    assert hierarchical_planner_pairing_is_valid("planner-hierarchical-v34", 17)
+    assert PLANNER_HIERARCHICAL.prompt_version == "planner-hierarchical-v35"
+    assert hierarchical_planner_pairing_is_valid("planner-hierarchical-v35", 17)
     assert not hierarchical_planner_pairing_is_valid("planner-hierarchical-v29", 16)
     prompt = PLANNER_HIERARCHICAL.instructions
     assert (
         "views.knowledge：" in prompt and "layer=verified" in prompt and "layer=summary" in prompt
     )
+    assert all(term in prompt for term in ("output_purpose", "verify", "deliver", "临时检查脚本"))
     assert "omitted_counts.knowledge" in prompt and "不要写进 reason_refs" in prompt
     # 规划器仍然没有工具：黑板是作为一节进包的
     assert PLANNER_HIERARCHICAL.tool_names == ()

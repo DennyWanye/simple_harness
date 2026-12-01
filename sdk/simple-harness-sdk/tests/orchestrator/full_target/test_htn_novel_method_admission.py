@@ -79,6 +79,23 @@ def test_a_scripted_proposal_reaches_trial_admission() -> None:
     assert receipt.verdict is AdmissionVerdict.TRIAL_ADMITTED
 
 
+@pytest.mark.parametrize(
+    "expression",
+    [
+        {"op": "constant", "value": "inspect"},
+        {"op": "parameter", "name": "repository"},
+    ],
+)
+def test_step_output_purpose_requires_a_declared_enum_constant(expression):
+    env = code_env()
+    raw = load_proposal("valid")
+    raw["method"]["steps"][0]["arguments"]["output_purpose"] = expression
+    submission = MethodProposal.from_json(raw)
+    receipt = env.registry.admit(submission, author=submission.author, policy=env.policy())
+    assert receipt.verdict is AdmissionVerdict.REJECTED
+    assert any("output_purpose" in problem.detail for problem in receipt.problems)
+
+
 def test_the_status_chain_is_draft_then_valid_then_trial() -> None:
     receipt = admitted(code_env(), "valid")
     assert receipt.transitions == (

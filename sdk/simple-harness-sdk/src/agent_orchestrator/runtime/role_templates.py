@@ -105,7 +105,7 @@ def register_template(template: RoleTemplate) -> None:
 #:   审阅员按任务要求判断，这里不写领域补丁。
 #:
 #: 要改就改这一份并换版本号；不保留历史版本，也不从旧版本拼接。
-PLANNER_HIERARCHICAL_VERSION = "planner-hierarchical-v34"
+PLANNER_HIERARCHICAL_VERSION = "planner-hierarchical-v35"
 PLANNER_HIERARCHICAL = RoleTemplate(
     name="planner",
     prompt_version=PLANNER_HIERARCHICAL_VERSION,
@@ -373,6 +373,9 @@ PLANNER_HIERARCHICAL = RoleTemplate(
         '{"op":"array","items":[多个 {"op":"output",…}]}，数组里的先后就是这些上游产出铺进这一步工作区的先后，'
         "互不依赖的上游可以同时做再在这一步汇合；标为 single 的端口只接一个）、"
         "required_capabilities（照抄该类型的；子目标步骤写 []）、obligation_relation（写 refines_parent）。"
+        '每个写文件的步骤在 arguments 里声明 output_purpose，例如 {"op":"constant","value":"verify"}。'
+        "只为检查而写验证报告、临时检查脚本的步骤用 verify；产生用户要求的交付物（含明确要求的报告、"
+        "测试或检查脚本），或兼做交付与验证的步骤用 deliver。省略按 deliver 处理。"
         "子目标步骤的 arguments 按 subgoal_types 里该类型的 parameters 写，"
         '用 {"op":"constant","value":"…"} 写清这个子目标自己要达成什么；\n'
         '  ordering：[{"before":local_id,"after":local_id}]，必须无环，没有先后就写 []。'
@@ -427,6 +430,7 @@ PLANNER_HIERARCHICAL = RoleTemplate(
         '"required_capabilities":["dom.read"],"obligation_relation":"refines_parent"},'
         '{"local_id":"deliver","task_type_ref":{"id":"dom.deliver","version":1,"content_hash":"__HASH__"},'
         '"form":"primitive","arguments":{"subject":{"op":"parameter","name":"subject"},'
+        '"output_purpose":{"op":"constant","value":"deliver"},'
         '"result":{"op":"output","step":"collect","port":"result"}},'
         '"required_capabilities":["dom.send"],"obligation_relation":"refines_parent"}],'
         '"ordering":[{"before":"collect","after":"deliver"}],"required_capabilities":[],"expected_effects":[],'

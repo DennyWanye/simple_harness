@@ -8,8 +8,9 @@ from __future__ import annotations
 
 import logging
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import replace
+from functools import cache
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, cast
 
@@ -230,6 +231,44 @@ def _starts_from_base(store: Store, artifact: Artifact, base: str | None) -> boo
     )
 
 
+def _file_writers(
+    artifact: Artifact,
+    files_for: Callable[[str, str], Mapping[str, Any] | None],
+    get_artifact: Callable[[str], Artifact | None],
+) -> Iterator[str | None]:
+    """沿同一挂载路径的冻结产物追溯写入者。原样转交不增加写入者。"""
+    seen = set()
+    while artifact.id not in seen:
+        seen.add(artifact.id)
+        files = files_for(artifact.attempt_id, artifact.task_id)
+        if files is None:
+            yield None
+            return
+        if artifact.path not in files:
+            yield artifact.task_id
+            return
+        source = files[artifact.path]
+        if not isinstance(source, Mapping):
+            break
+        if source.get("kind") == "seed":
+            yield artifact.task_id
+            return
+        parent_id = source.get("artifact_id")
+        if source.get("kind") != "artifact" or not isinstance(parent_id, str):
+            break
+        if artifact.content_hash != source.get("content_hash"):
+            yield artifact.task_id
+        parent = get_artifact(parent_id)
+        if (
+            parent is None
+            or parent.mission_id != artifact.mission_id
+            or parent.content_hash != source.get("content_hash")
+        ):
+            break
+        artifact = parent
+    yield None
+
+
 class AttemptJudgmentMixin(OrchestratorCore):
     """Judgment inputs, next-attempt selection and criteria evaluation."""
 
@@ -273,7 +312,7 @@ class AttemptJudgmentMixin(OrchestratorCore):
         tasks: Sequence[Task],
         sources: Mapping[str, bytes],
         *,
-        snapshot_refused: dict[str, str] | None = None,
+        snapshot_refused: dict[str, list[tuple[str, str]]] | None = None,
     ) -> tuple[list[JudgmentFile], list[dict[str, Any]], int, set[str]]:
         """只取根结论当前采用的产物。各版本直接从同一底文本起步时才合并；冲突或不能合并时，
         仍按根要求、声明端口、验收次序选版本。根要求引用的原端口证据保留在 SDK 目录。"""
@@ -311,7 +350,8 @@ class AttemptJudgmentMixin(OrchestratorCore):
             if snapshot_refused is not None and task is not None and task.accepted_result_id:
                 result = self.store.get_result(task.accepted_result_id)
                 if result is not None:
-                    snapshot_refused.update(result.snapshot_refused)
+                    for path, reason in result.snapshot_refused.items():
+                        snapshot_refused.setdefault(path, []).append((task_id, reason))
             for artifact_id in () if task is None else task.accepted_artifacts:
                 place(task_id, self.store.get_artifact(artifact_id), rank, None)
         for row in semantics.list_acceptance_outputs(mission.id):
@@ -989,7 +1029,7 @@ class AttemptJudgmentMixin(OrchestratorCore):
         if not isinstance(base, Mapping) or new_mode is None:
             return None
         try:
-            snapshot_refused: dict[str, str] = {}
+            snapshot_refused: dict[str, list[tuple[str, str]]] = {}
             tree, superseded, _, _ = self._judgment_tree(
                 mission,
                 new_mode,
@@ -997,8 +1037,37 @@ class AttemptJudgmentMixin(OrchestratorCore):
                 self._current_source_files(mission),
                 snapshot_refused=snapshot_refused,
             )
+            purposes = {task.id: task.context.get("output_purpose") for task in tasks}
+
+            @cache
+            def frozen_files(attempt_id: str, task_id: str) -> Mapping[str, Any] | None:
+                intent = self.store.get_intent_for_subject(attempt_id)
+                if intent is None or intent.mission_id != mission.id:
+                    return None
+                execution = intent.config.get("attempt_execution")
+                if not isinstance(execution, Mapping) or execution.get("task_id") != task_id:
+                    return None
+                files = execution.get("files")
+                return files if isinstance(files, Mapping) else None
+
+            def verification_only(steps: Iterable[str | None]) -> bool | None:
+                declared = [purposes.get(step) if step is not None else None for step in steps]
+                if "deliver" in declared:
+                    return False
+                return True if declared and all(p == "verify" for p in declared) else None
+
+            file_purposes = {
+                path: verification_only(step for step, _ in refusals)
+                for path, refusals in snapshot_refused.items()
+            }
             produced = []
             for item in tree:
+                # sources 是最终选中的整件或实际合并的各版，落选提议和已扣留草稿不参与。
+                file_purposes[item.path] = verification_only(
+                    writer
+                    for source in item.sources
+                    for writer in _file_writers(source, frozen_files, self.store.get_artifact)
+                )
                 artifact = item.artifact
                 produced.append(
                     Produced(
@@ -1020,7 +1089,8 @@ class AttemptJudgmentMixin(OrchestratorCore):
                 superseded={
                     str(row["path"]): list(row["superseded_task_ids"]) for row in superseded
                 },
-                snapshot_refused=snapshot_refused,
+                snapshot_refused={path: rows[-1][1] for path, rows in snapshot_refused.items()},
+                verification_only=file_purposes,
             )
         except (ArtifactConflict, ArtifactStoreError, BaseError) as error:
             logger.debug("change_set_failed", exc_info=True)
