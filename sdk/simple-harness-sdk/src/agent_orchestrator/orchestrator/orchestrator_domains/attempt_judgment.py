@@ -29,6 +29,7 @@ from ...artifacts.store import ArtifactStoreError
 from ...artifacts.versioning import ArtifactConflict, UpstreamInput
 from ...artifacts.workspace_base import (
     RESERVED_BASE_PREFIXES,
+    BaseEntry,
     BaseError,
     mission_base_commit,
     workspace_listing,
@@ -235,6 +236,7 @@ def _file_writers(
     artifact: Artifact,
     files_for: Callable[[str, str], Mapping[str, Any] | None],
     get_artifact: Callable[[str], Artifact | None],
+    base_files: Mapping[str, BaseEntry],
 ) -> Iterator[str | None]:
     """沿同一挂载路径的冻结产物追溯写入者。原样转交不增加写入者。"""
     seen = set()
@@ -245,19 +247,28 @@ def _file_writers(
             yield None
             return
         if artifact.path not in files:
-            yield artifact.task_id
+            entry = base_files.get(artifact.path)
+            if entry is None or entry.sha256 != artifact.content_hash:
+                yield artifact.task_id
             return
         source = files[artifact.path]
         if not isinstance(source, Mapping):
             break
         if source.get("kind") == "seed":
-            yield artifact.task_id
+            if not source.get("content_hash"):
+                yield None
+            elif source["content_hash"] != artifact.content_hash:
+                yield artifact.task_id
             return
         parent_id = source.get("artifact_id")
         if source.get("kind") != "artifact" or not isinstance(parent_id, str):
             break
-        if artifact.content_hash != source.get("content_hash"):
+        if not source.get("content_hash"):
+            break
+        if artifact.content_hash != source["content_hash"]:
+            # 胜出的是这一步写出的完整版本，原样转交才沿挂载继续追溯。
             yield artifact.task_id
+            return
         parent = get_artifact(parent_id)
         if (
             parent is None
@@ -1045,7 +1056,11 @@ class AttemptJudgmentMixin(OrchestratorCore):
                 if intent is None or intent.mission_id != mission.id:
                     return None
                 execution = intent.config.get("attempt_execution")
-                if not isinstance(execution, Mapping) or execution.get("task_id") != task_id:
+                if (
+                    not isinstance(execution, Mapping)
+                    or execution.get("task_id") != task_id
+                    or execution.get("base_commit") != base["commit"]
+                ):
                     return None
                 files = execution.get("files")
                 return files if isinstance(files, Mapping) else None
@@ -1060,13 +1075,16 @@ class AttemptJudgmentMixin(OrchestratorCore):
                 path: verification_only(step for step, _ in refusals)
                 for path, refusals in snapshot_refused.items()
             }
+            base_files = self.assembled.workspaces.bases.manifest(base["commit"])
             produced = []
             for item in tree:
                 # sources 是最终选中的整件或实际合并的各版，落选提议和已扣留草稿不参与。
                 file_purposes[item.path] = verification_only(
                     writer
-                    for source in item.sources
-                    for writer in _file_writers(source, frozen_files, self.store.get_artifact)
+                    for source in (*item.sources, *item.equivalent_sources)
+                    for writer in _file_writers(
+                        source, frozen_files, self.store.get_artifact, base_files
+                    )
                 )
                 artifact = item.artifact
                 produced.append(

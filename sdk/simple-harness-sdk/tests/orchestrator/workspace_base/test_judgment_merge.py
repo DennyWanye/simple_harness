@@ -369,7 +369,8 @@ def assert_original(tree, event, entries, data, winner, losers, reason="lineage"
 @pytest.mark.parametrize(
     ("versions", "purposes", "expected"),
     [
-        ([LEFT, BOTH], ("deliver", "verify"), False),
+        # 提交完整新版本时，写入者按冻结输入与产物的哈希确定。
+        ([LEFT, BOTH], ("deliver", "verify"), True),
         ([LEFT, BOTH], ("verify", "verify"), True),
         ([LEFT, LEFT], ("verify", "deliver"), True),
     ],
@@ -388,6 +389,43 @@ def test_delivery_follows_the_frozen_version_at_the_same_path(
     )
     assert entries[PATH]["task_id"] == "t1"
     assert entries[PATH]["verification_only"] is expected
+
+
+@pytest.mark.parametrize(
+    ("base", "versions", "mounts", "expected"),
+    [
+        ({}, [b"CHECK", b"CHECK"], [], False),
+        ({PATH: BASE}, [BASE, RIGHT], [], True),
+        ({}, [b"AAAA", b"BBBB"], [(1, 0)], True),
+    ],
+)
+def test_only_writers_of_selected_bytes_count(
+    tmp_path, monkeypatch, base, versions, mounts, expected
+):
+    _, _, entries = judge(
+        tmp_path, monkeypatch, base, versions, inputs=mounts, purposes=("deliver", "verify")
+    )
+    entry = entries[PATH]
+    assert entry["verification_only"] is expected
+    if "merged_steps" in entry:
+        assert entry["merged_steps"] == ["t1"]
+
+
+def test_unchanged_seed_has_no_step_purpose(tmp_path, monkeypatch):
+    _, _, entries = judge(
+        tmp_path,
+        monkeypatch,
+        {},
+        [b"SEED"],
+        seed={PATH: "SEED"},
+        purposes=("verify",),
+        execution_updates={
+            "attempt0": {
+                "files": {PATH: {"kind": "seed", "content_hash": sha256(b"SEED").hexdigest()}}
+            }
+        },
+    )
+    assert entries[PATH]["verification_only"] is None
 
 
 def test_successor_uses_original_priority(tmp_path, monkeypatch):

@@ -602,8 +602,15 @@ def compile_successor(inputs: PreviewInputs, operation: Any) -> RefinementCompil
         raise ContractError("successor requires a capability unavailable in this deployment")
     if spec.input_ports != old.input_ports or spec.output_ports != old.output_ports:
         raise ContractError("successor ports must preserve the existing DATA contracts")
+    # 用途是规划器声明的步骤元数据。业务参数仍按注册的类型校验。
+    parameters = dict(operation.bindings)
+    purpose = parameters.pop(
+        "output_purpose", old.typed_parameters.get("output_purpose", "deliver")
+    )
+    if purpose not in ("deliver", "verify"):
+        raise ParameterBindingsError("successor output_purpose must be deliver or verify")
     if spec.parameter_schema_ref is None:
-        if operation.bindings:
+        if parameters:
             raise ParameterBindingsError("successor type declares no parameter schema")
     else:
         schema = inputs.schemas.resolve(spec.parameter_schema_ref)
@@ -611,9 +618,10 @@ def compile_successor(inputs: PreviewInputs, operation: Any) -> RefinementCompil
         # as a method step's arguments may (those are not checked against the step
         # type at all, grounding.py) — 2026-10-03: the successor of a step whose
         # arguments were {} could not be written at all.
-        check = None if schema is None else schema.check(operation.bindings)
+        check = None if schema is None else schema.check(parameters)
         if check is None or check.unknown or check.wrong_type:
             raise ParameterBindingsError("successor bindings fail the exact registered schema")
+    parameters["output_purpose"] = purpose
     identity = content_hash_of({"old": old.to_json(), "proposal": inputs.proposal.to_json()})
     task_id, occurrence = (
         TaskRef("task-successor-" + identity),
@@ -626,14 +634,14 @@ def compile_successor(inputs: PreviewInputs, operation: Any) -> RefinementCompil
         contract_hash=content_hash_of(
             {
                 "type": spec.task_type_ref.to_json(),
-                "parameters": dict(operation.bindings),
+                "parameters": parameters,
                 "supersedes": old.to_json(),
                 "decision": inputs.decision_id,
             }
         ),
         form=spec.form,
         goal_signature=spec.goal_signature,
-        typed_parameters=dict(operation.bindings),
+        typed_parameters=parameters,
         requirement_refs=old.requirement_refs,
         input_ports=spec.input_ports,
         output_ports=spec.output_ports,

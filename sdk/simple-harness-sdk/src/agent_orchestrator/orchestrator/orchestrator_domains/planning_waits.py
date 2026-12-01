@@ -20,7 +20,11 @@ from ...contracts import (
 )
 from ...contracts.htn import ObligationId
 from ...contracts.obligations import ObligationLifecycle
-from ...contracts.planning_decisions import PlanningRefKind, PlanningRefV1
+from ...contracts.planning_decisions import (
+    PlanningRefKind,
+    PlanningRefV1,
+    UnsupportedPlanningPackage,
+)
 from ...contracts.resolution import Validity
 from ...contracts.semantic_base import content_hash_of
 from ...governance.budgets import BudgetExhausted
@@ -57,6 +61,14 @@ class PlanningWaitMixin(OrchestratorCore):
 
         try:
             return self._resume_planning_services_now(mission, questions)
+        except UnsupportedPlanningPackage as error:
+            self._stop_planning_round(
+                mission.id,
+                reason="unsupported_planning_package",
+                detail={"error": str(error)},
+                stop_reason=MissionStopReason.PLANNING_FAILED,
+            )
+            return True
         except PointUseRefused as refused:
             return self._planning_round_waits(mission.id, refused, path="service_resume")
 
@@ -542,6 +554,14 @@ class PlanningWaitMixin(OrchestratorCore):
                         "remaining": error.remaining,
                     },
                     stop_reason=MissionStopReason.BUDGET_EXHAUSTED,
+                )
+                progressed = True
+            except UnsupportedPlanningPackage as error:
+                self._stop_planning_round(
+                    listed.id,
+                    reason="unsupported_planning_package",
+                    detail={"error": str(error)},
+                    stop_reason=MissionStopReason.PLANNING_FAILED,
                 )
                 progressed = True
             except RoutingUnavailable:

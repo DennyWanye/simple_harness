@@ -114,14 +114,8 @@ def planning_protocol_for_mission(store: Store, mission_id: str) -> dict[str, An
     return PlanningDecisionStore(store).get_mission_protocol(mission_id)
 
 
-def current_planning_protocol(store: Store, mission_id: str) -> dict[str, Any]:
-    """The binding of a hierarchical Mission, which must be the one this build serves.
-
-    A missing row means the Mission was created under the removed proposal-text
-    protocol; another protocol name or package version means a contract this build no
-    longer has.  Both are refused by name (:class:`UnsupportedPlanningPackage`), so the
-    Mission stops loudly instead of running on a path that no longer exists.
-    """
+def mission_package_binding(store: Store, mission_id: str) -> dict[str, Any]:
+    """核对协议、包和冻结记录的完整性，供在途工作恢复。"""
 
     stored = planning_protocol_for_mission(store, mission_id)
     if stored is None:
@@ -129,15 +123,26 @@ def current_planning_protocol(store: Store, mission_id: str) -> dict[str, Any]:
             f"mission {mission_id} has no planning-protocol binding: it was created under "
             f"the removed {REMOVED_PROPOSAL_PROTOCOL!r} protocol"
         )
-    if (
-        stored["protocol_version"] != PLANNING_DECISION_V1
-        or int(stored["package_version"]) != PLANNING_DECISION_PACKAGE_VERSION
+    conflict = _binding_conflict(stored, mission_id, PLANNING_DECISION_V1)
+    if conflict:
+        raise UnsupportedPlanningPackage(conflict)
+    return stored
+
+
+def require_current_planner_prompt(stored: dict[str, Any]) -> None:
+    """规划回合只能使用任务冻结的提示词。"""
+    if not hierarchical_planner_pairing_is_valid(
+        stored["prompt_version"], stored["package_version"]
     ):
         raise UnsupportedPlanningPackage(
-            f"mission {mission_id} is bound to planning protocol "
-            f"{stored['protocol_version']!r}/package {stored['package_version']}; this build "
-            f"serves only {PLANNING_DECISION_V1!r}/package {PLANNING_DECISION_PACKAGE_VERSION}"
+            f"mission {stored['mission_id']} is bound to prompt {stored['prompt_version']!r}; "
+            f"this build serves {PLANNING_DECISION_PROMPT_VERSION!r}"
         )
+
+
+def current_planning_protocol(store: Store, mission_id: str) -> dict[str, Any]:
+    stored = mission_package_binding(store, mission_id)
+    require_current_planner_prompt(stored)
     return stored
 
 
@@ -155,21 +160,23 @@ def planning_protocol_replay_conflict(
     stored = planning_protocol_for_mission(store, mission_id)
     if stored is None:
         return f"mission {mission_id} has no durable planning protocol binding"
-    # A software upgrade does not rebind an existing Mission to a new prompt.
-    # Validate the stored pair and its digest; the caller only chooses the protocol.
-    frozen = {key: stored[key] for key in ("protocol_version", "package_version", "prompt_version")}
-    valid_pair = hierarchical_planner_pairing_is_valid(
-        str(stored["prompt_version"]), int(stored["package_version"])
-    )
-    valid_hash = (
-        stored.get("binding_hash") == sha256(canonical_json(frozen).encode("utf-8")).hexdigest()
-    )
-    if stored.get("protocol_version") != checked or not valid_pair or not valid_hash:
+    return _binding_conflict(stored, mission_id, checked)
+
+
+def _binding_conflict(stored: dict[str, Any], mission_id: str, checked: str) -> str | None:
+    # 同键查回只校验请求选择的协议和冻结记录的完整性；开启规划回合才检查提示词。
+    if (
+        stored["protocol_version"] != checked
+        or stored["package_version"] != PLANNING_DECISION_PACKAGE_VERSION
+    ):
         return (
-            f"mission {mission_id} is durably bound to protocol"
-            f" {stored['protocol_version']!r}/package {stored['package_version']}, not"
-            f" {checked!r}/package {PLANNING_PROTOCOL_BINDING['package_version']}"
+            f"mission {mission_id} is durably bound to protocol {stored['protocol_version']!r}/"
+            f"package {stored['package_version']}; this build serves only "
+            f"{checked!r}/package {PLANNING_DECISION_PACKAGE_VERSION}"
         )
+    frozen = {key: stored[key] for key in ("protocol_version", "package_version", "prompt_version")}
+    if stored["binding_hash"] != sha256(canonical_json(frozen).encode("utf-8")).hexdigest():
+        return f"mission {mission_id} has an invalid hash for its durably bound planning protocol"
     return None
 
 
@@ -181,6 +188,8 @@ __all__ = (
     "bind_planning_protocol",
     "checked_planning_protocol",
     "current_planning_protocol",
+    "mission_package_binding",
+    "require_current_planner_prompt",
     "planning_protocol_binding_hash",
     "planning_protocol_for_mission",
     "planning_protocol_replay_conflict",

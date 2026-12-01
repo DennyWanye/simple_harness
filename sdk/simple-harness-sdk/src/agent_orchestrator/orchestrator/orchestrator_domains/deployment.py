@@ -33,7 +33,11 @@ from ..hierarchical_dispatch import (
 )
 from ..method_library import record_attribution
 from ..planning_backend_runtime import frozen_deployment_conflict
-from ..planning_protocol_binding import current_planning_protocol
+from ..planning_protocol_binding import (
+    PLANNING_PROTOCOL_BINDING,
+    mission_package_binding,
+    require_current_planner_prompt,
+)
 from ..root_review import RootReviewStatus
 from ..taskgraph_assembly import install_taskgraph
 from ..taskgraph_execution_sources import _document
@@ -429,7 +433,18 @@ class DeploymentMixin(OrchestratorCore):
             return True
 
         try:
-            current_planning_protocol(self.store, mission.id)
+            # 已经落成的工作步骤可以继续；待派发或待收集的规划回合必须使用冻结配对。
+            frozen = mission_package_binding(self.store, mission.id)
+            if frozen["prompt_version"] != PLANNING_PROTOCOL_BINDING["prompt_version"] and (
+                mission.status in (MissionStatus.CREATED, MissionStatus.PLANNING)
+                or any(
+                    intent.mission_id == mission.id and "planning_package" in intent.config
+                    for intent in self.store.list_intents(
+                        "PENDING", "CLAIMED", "AGENT_CREATED", "SUBMITTED"
+                    )
+                )
+            ):
+                require_current_planner_prompt(frozen)
             # The same goes for the planning deployment the Mission froze at its first
             # round: an identity this process does not produce is not replanned.
             conflict = frozen_deployment_conflict(self, mission.id)

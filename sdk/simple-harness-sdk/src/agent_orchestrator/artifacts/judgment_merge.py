@@ -43,6 +43,7 @@ class JudgmentFile:
     sources: tuple[Artifact, ...]
     merged: bytes | None = None
     facts: MergeFacts = MergeFacts()
+    equivalent_sources: tuple[Artifact, ...] = ()
 
     @property
     def artifact(self) -> Artifact | None:
@@ -66,8 +67,17 @@ def _select_file(
     winner = placements[0][2]
 
     def original(reason: str | None = None, conflicts: tuple[str, ...] = ()) -> JudgmentFile:
+        # 判定和端口仍引用原胜出件；独立产出的相同版本单独供交付用途核算。
+        equivalents = {
+            artifact.id: artifact
+            for _, _, artifact, _ in placements
+            if artifact.id != winner.id and artifact.content_hash == winner.content_hash
+        }
         return JudgmentFile(
-            path, (winner,), facts=MergeFacts(merge_skipped=reason, merge_conflict=conflicts)
+            path,
+            (winner,),
+            facts=MergeFacts(merge_skipped=reason, merge_conflict=conflicts),
+            equivalent_sources=tuple(equivalents.values()),
         )
 
     if len({artifact.content_hash for _, _, artifact, _ in placements}) == 1:
@@ -112,6 +122,7 @@ def _select_file(
             )
             return original("conflict", steps)
         merged = result
+    versions = tuple(item for item in versions if contents[item.id] != base)
     steps = tuple(dict.fromkeys(item.task_id for item in versions))
     return JudgmentFile(path, versions, merged, MergeFacts(merged_steps=steps))
 

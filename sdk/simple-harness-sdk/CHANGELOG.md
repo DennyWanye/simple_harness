@@ -3,7 +3,8 @@
 ### 升级注意（相对 opt.232）
 
 - `final_report.change_set.files[]` 和 `host.delivery().files[]` 新增三态 `verification_only`。只由验证步骤产出的文件为 `true`，有交付步骤参与为 `false`，来源不足及旧交付为 `null`。宿主可用该字段筛选自动写回路径。拒写及扣留条目也带此字段。[宿主交付说明](docs/orchestration-host.md#交付改动集与写回)
-- 规划器提示词更新为 `planner-hierarchical-v35`。提案通过 `steps[].arguments.output_purpose` 声明 `deliver` 或 `verify` 常量，新步骤省略时按 `deliver` 处理。规划协议只接受当前提示词配对，升级前请先结束仍需规划的在途任务。
+- `output_purpose` 成为步骤保留参数名。新方法在 `steps[].arguments.output_purpose` 使用 `deliver` 或 `verify` 常量，省略按交付处理。旧提案如果占用该名称传业务值或参数引用，重新准入前须改名。后继步骤可在 `bindings.output_purpose` 显式设用途，省略沿用原步骤。共用在跑或已验收步骤要求两边用途相同。
+- opt.232 的同一请求和幂等键在升级后仍查回原任务并返回 `created=False`。请求规格和冻结绑定摘要仍须匹配。新建任务使用规划包 v17、提示词 `planner-hierarchical-v35`。请在升级前结束仍需规划的旧任务。已建好的工作步骤可以按原计划执行；遇到待执行的旧规划回合、重新规划或服务唤醒时，任务以 `unsupported_planning_package` 结束，并记录冻结提示词与当前提示词。
 
 ## 未发布 — 凭据文件正文从交付中扣留（2026-11-28）
 

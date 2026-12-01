@@ -1,8 +1,8 @@
-最后更新：2026-12-01（SDK opt.233 候选，分支 `sdk/verification-only`）。
+最后更新：2026-12-01（SDK opt.233 候选第二轮，分支 `sdk/verification-only`）。
 
-规划器声明文件用途，SDK 在交付条目中汇总为三态 `verification_only`。脚本模型覆盖验证、交付与混合合并，opt.232 宿主真实生成的旧交付在候选版重开后两处均返回 `null`。部署清单已重生成，861 项来源，发布门 `NOT_RUN`。候选工作树未提交，版本仍为 opt.232。[模块事实源](AGENT_ORCHESTRATION.md) · [升级注意](../sdk/simple-harness-sdk/CHANGELOG.md#升级注意相对-opt232)
+首轮实现已提交为 `63a92ca7a`。第二轮候选已修复交付文件归属、后继步骤与复用的用途约束、opt.232 同键重放及在途规划回合的版本核对。脚本宿主的四个原文件案例已核对最终报告、宿主视图和筛选写回后的目标字节。旧请求重放返回原任务与 `created=False`，需要再规划的旧任务保留原绑定并记录 `unsupported_planning_package`。SDK 包版本仍为 opt.232，部署清单 861 项，发布门 `NOT_RUN`。[模块事实源](AGENT_ORCHESTRATION.md) · [升级注意](../sdk/simple-harness-sdk/CHANGELOG.md#升级注意相对-opt232)
 
-指定范围去重共 1123 通过、37 跳过。公共 API 113 项与验收资产 260 项原样通过。工作区 308 项、规划与 HTN 442 项分别在进程身份测试替身下通过。37 项中，4 项需可运行的隔离区，33 项需 Linux ACL。原生沙箱恢复停在 `recovery_locked`。本地证据索引 `.local-test-evidence/2026-12-01/sdk-verification-only/SHA256SUMS`，SHA-256 `df6c6e3ef50675f6d7e2acf76641c290e172adbc12f2568050cc9f63057806e2`。
+第二轮指定及补充回归共 1204 通过、37 跳过、0 失败。进程身份测试替身用于运行循环；本机原生恢复停在 `recovery_locked`。冻结源码的独立 wheel 校验及 192 个有效改坏锚点通过。原复现 8 项修前失败、修后通过。证据索引 `.local-test-evidence/2026-12-01/sdk-vo-round2/SHA256SUMS`，SHA-256 `64bdb6d02001993ef170d90cdf3d780a24454e93136e17ff3d581c4f11dae301`。
 
 最后更新：2026-11-28（SDK opt.232 候选第四轮，分支 `sdk/withhold-secret-writes`）。
 

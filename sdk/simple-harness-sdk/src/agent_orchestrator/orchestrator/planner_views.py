@@ -107,6 +107,7 @@ def sharing_candidate_rows(
                 "occurrence_id": str(entry.occurrence_id),
                 "task_type": str(entry.signature.goal_type_ref.id),
                 "goal": dict(binding.typed_parameters).get("goal"),
+                "output_purpose": binding.typed_parameters.get("output_purpose", "deliver"),
                 "criteria": sorted(
                     occurrence_criteria(network, world.registry.definition, entry.occurrence_id)
                 ),
