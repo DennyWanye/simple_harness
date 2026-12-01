@@ -1,0 +1,19 @@
+{
+  "artifacts": {
+    "simple_harness_sdk-0.13.0.dev20260925+opt.233-py3-none-any.whl": "80179a5cff048c6416d8667cd15cca8e45984538e224687fed7208094f8767e6"
+  },
+  "commit": "40ec206c6f897cca2bcfb5d9a43a9b58144ec7e8",
+  "development_candidate": true,
+  "planned_tag": null,
+  "provenance": {
+    "release_published": false,
+    "source_commit": "40ec206c6f897cca2bcfb5d9a43a9b58144ec7e8",
+    "source_input_count": 862,
+    "source_inputs_sha256": "ba029aa81fa05999ea013eec020384d2e47b3b31843c375e511f5beb547a2603",
+    "source_root": "/Users/taiwan/PROJECTS/SimplaHarness/simple_harness/sdk/simple-harness-sdk",
+    "version_rewrites": [],
+    "working_tree_dirty": false
+  },
+  "schema": "simple-harness-candidate-manifest-v1",
+  "version": "0.13.0.dev20260925+opt.233"
+}

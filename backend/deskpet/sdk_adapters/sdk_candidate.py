@@ -24,14 +24,14 @@ from deskpet.sdk_adapters.runtime_paths import (
     verify_runtime_identity,
 )
 
-SDK_VERSION = "0.13.0.dev20260925+opt.232"
-SDK_WHEEL_FILENAME = "simple_harness_sdk-0.13.0.dev20260925+opt.232-py3-none-any.whl"
-SDK_WHEEL_SHA256 = "c4c64b30d95e6cabde1aeeac54471f47da212967ba583b6c7048ce087c5774c9"
+SDK_VERSION = "0.13.0.dev20260925+opt.233"
+SDK_WHEEL_FILENAME = "simple_harness_sdk-0.13.0.dev20260925+opt.233-py3-none-any.whl"
+SDK_WHEEL_SHA256 = "80179a5cff048c6416d8667cd15cca8e45984538e224687fed7208094f8767e6"
 SDK_CANDIDATE_MANIFEST_FILENAME = (
-    "simple_harness_sdk-0.13.0.dev20260925+opt.232.candidate-manifest.json"
+    "simple_harness_sdk-0.13.0.dev20260925+opt.233.candidate-manifest.json"
 )
-SDK_CANDIDATE_MANIFEST_SHA256 = "a2041350f5e67abe63d0f52c05cbc9f4462bca7f4a2647d84d0253efc71ce46f"
-SDK_SOURCE_COMMIT = "2410829c9734cada262869b6ac714b397add6cd7"
+SDK_CANDIDATE_MANIFEST_SHA256 = "14a838b806c074a1d5310bc9af85f4dc0e4dac5f1c0120dfc130a740e7ea8fc1"
+SDK_SOURCE_COMMIT = "40ec206c6f897cca2bcfb5d9a43a9b58144ec7e8"
 SDK_CI_RUN_ID = None
 SDK_CI_ARTIFACT_ID = None
 
