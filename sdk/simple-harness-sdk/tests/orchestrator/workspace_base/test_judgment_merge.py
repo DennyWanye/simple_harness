@@ -42,6 +42,7 @@ def judge(
     versions,
     *,
     inputs=(),
+    purposes=(),
     linked=(),
     path=PATH,
     aliases=(),
@@ -53,6 +54,9 @@ def judge(
     reasons=None,
     blocked=False,
     execution_updates=None,
+    prior_write_path=None,
+    missing_links=(),
+    extra_artifacts=(),
 ):
     manager = WorkspaceManager(tmp_path / "workspaces")
     target_dir = tmp_path / "target"
@@ -94,8 +98,9 @@ def judge(
         tasks.append(
             SimpleNamespace(
                 id=task,
+                context={"output_purpose": purposes[n]} if n < len(purposes) else {},
                 accepted_artifacts=[key],
-                accepted_result_id=None,
+                accepted_result_id=f"result-{task}",
                 status="COMPLETED",
                 dependency_ids=[],
             )
@@ -170,7 +175,11 @@ def judge(
             "task_id": attempt.replace("attempt", "t"),
             "base_commit": report.get("workspace_base", {}).get("commit"),
             "files": {
-                item.path: {"kind": "artifact", "content_hash": item.content_hash}
+                item.path: {
+                    "kind": "artifact",
+                    "artifact_id": item.artifact_id,
+                    "content_hash": item.content_hash,
+                }
                 for item in mounted
             },
             "retry_of": None,
@@ -180,13 +189,90 @@ def judge(
         execution.update((execution_updates or {}).get(attempt, {}))
         return SimpleNamespace(mission_id=mission.id, config={"attempt_execution": execution})
 
+    def attempts(task_id):
+        if task_id == "early":
+            return [prior_attempt]
+        missing = task_id in missing_links
+        return [
+            SimpleNamespace(
+                id=f"attempt{task_id[1:]}",
+                agent_id=None if missing else task_id,
+                result_id=None if missing else f"result-{task_id}",
+                runtime_profile_id="pool",
+            )
+        ]
+
+    def stored_result(key):
+        n = int(key.removeprefix("result-t"))
+        artifact = artifacts[f"a{n}"]
+        files = intent(artifact.attempt_id).config["attempt_execution"]["files"]
+        changed = None
+        if files is not None:
+            initial = files.get(artifact.path, {}).get("content_hash")
+            changed = (artifact.path,) if initial != artifact.content_hash else ()
+        return SimpleNamespace(
+            envelope=SimpleNamespace(id=key, task_id=artifact.task_id, summary=""),
+            artifacts=(artifact.id,),
+            snapshot_changed_paths=changed,
+            snapshot_refused={},
+        )
+
+    # 早前尝试已写入工作区，但回合在提交结果前中断。
+    effects = SimpleNamespace(
+        read_agent_binding=lambda _: prior_attempt,
+        list_effects_for_run=lambda agent: (
+            [
+                SimpleNamespace(
+                    tool_name="workspace_write_file",
+                    state="succeeded",
+                    arguments={"path": prior_write_path},
+                )
+            ]
+            if agent == "early"
+            else []
+        ),
+    )
+    prior_attempt = SimpleNamespace(
+        id="early-attempt", agent_id="early", runtime_profile_id="pool", result_id=None
+    )
+    if prior_write_path:
+        tasks.append(
+            SimpleNamespace(
+                id="early",
+                context={"output_purpose": "deliver"},
+                accepted_artifacts=[],
+                accepted_result_id=None,
+                status="FAILED",
+                dependency_ids=[],
+            )
+        )
     commit = Mock()
     commit.record_artifact_merge_not_applicable = (
         ResultCommitsMixin.record_artifact_merge_not_applicable.__get__(commit)
     )
     loop = SimpleNamespace(
-        assembled=SimpleNamespace(workspaces=manager),
-        store=SimpleNamespace(get_artifact=artifacts.get, get_intent_for_subject=intent),
+        assembled=SimpleNamespace(
+            workspaces=manager,
+            pools={"pool": SimpleNamespace(runtime=SimpleNamespace(uow=effects))},
+        ),
+        store=SimpleNamespace(
+            get_artifact=artifacts.get,
+            get_intent_for_subject=intent,
+            get_result=stored_result,
+            find_result_for_attempt=lambda attempt: (
+                None
+                if attempt == "early-attempt"
+                else stored_result("result-t" + attempt.removeprefix("attempt"))
+            ),
+            list_mission_artifacts=lambda _: [
+                *artifacts.values(),
+                *(
+                    replace(artifacts["a0"], id="detached", task_id="unknown", path=p)
+                    for p in extra_artifacts
+                ),
+            ],
+            list_attempts=attempts,
+        ),
         commit=commit,
         _root_review=lambda *_: SimpleNamespace(
             carried_criteria=lambda _: [SimpleNamespace(task_id=tasks[n].id) for n in linked]
@@ -207,7 +293,7 @@ def judge(
         ),
         _executor=None,
     )
-    for name in ("_judgment_tree", "_hierarchical_judgment_inputs"):
+    for name in ("_judgment_tree", "_hierarchical_judgment_inputs", "_delivery_file_purposes"):
         setattr(loop, name, getattr(AttemptJudgmentMixin, name).__get__(loop))
     statements = list(criteria) if criteria else [f"file:{path}"]
     monkeypatch.setattr(attempt_judgment, "current_statements", lambda *_: statements)
@@ -269,6 +355,9 @@ def judge(
         DELIVERY_DIFF_MAX_CHARS=OrchestrationHost.DELIVERY_DIFF_MAX_CHARS,
     )
     public = {row["path"]: row for row in OrchestrationHost.delivery(facade, mission.id)["files"]}
+    assert {p: row["verification_only"] for p, row in public.items()} == {
+        p: row["verification_only"] for p, row in entries.items()
+    }
     committed = manager.bases.files(change["commit"])
     for name, entry in entries.items():
         if entry["refused"] == "path_spelling":
@@ -314,12 +403,25 @@ def test_clean_merge(tmp_path, monkeypatch):
     assert (tree / ".harness/accepted-outputs/t2/out" / PATH).read_bytes() == RIGHT
 
 
+def test_existing_file_changed_by_two_verifiers_is_delivered(tmp_path, monkeypatch):
+    _, _, entries = judge(
+        tmp_path, monkeypatch, {PATH: BASE}, [LEFT, RIGHT], purposes=("verify", "verify")
+    )
+    assert entries[PATH]["verification_only"] is False
+
+
 def test_conflict_uses_original_priority(tmp_path, monkeypatch):
     conflicting = BASE.replace(b"last", b"other")
     tree, event, entries = judge(
-        tmp_path, monkeypatch, {PATH: BASE}, [LEFT, RIGHT, conflicting], linked=[0]
+        tmp_path,
+        monkeypatch,
+        {PATH: BASE},
+        [LEFT, RIGHT, conflicting],
+        linked=[0],
+        purposes=("verify", "deliver", "deliver"),
     )
     assert (tree / PATH).read_bytes() == LEFT
+    assert entries[PATH]["verification_only"] is False
     assert entries[PATH]["artifact_id"] == "a0"
     assert entries[PATH]["merge_conflict"] == ["t1", "t2"]
     assert set(entries[PATH]["overridden_steps"]) == {"t1", "t2"}
@@ -339,6 +441,147 @@ def assert_original(tree, event, entries, data, winner, losers, reason="lineage"
         == set(record["superseded_task_ids"])
         == {f"t{i}" for i in losers}
     )
+
+
+@pytest.mark.parametrize(
+    ("versions", "purposes", "adopted", "expected"),
+    [
+        ([LEFT], ("verify",), [0], True),
+        ([LEFT, LEFT + b"QA checked\n"], ("deliver", "verify"), [1], False),
+        ([LEFT, RIGHT], ("deliver", "verify"), [1], False),
+        ([LEFT, LEFT], ("deliver", "verify"), [1], False),
+        ([LEFT, RIGHT], ("verify", "verify"), [1], True),
+        ([LEFT, RIGHT], ("verify", "deliver"), [1], False),
+        ([LEFT, RIGHT], ("verify",), [0], None),
+        ([LEFT, RIGHT], ("deliver",), [1], False),
+        ([LEFT], (), [0], None),
+    ],
+)
+def test_new_path_accounts_for_all_steps(
+    tmp_path, monkeypatch, versions, purposes, adopted, expected
+):
+    _, _, entries = judge(tmp_path, monkeypatch, {}, versions, purposes=purposes, adopted=adopted)
+    assert entries[PATH]["task_id"] == f"t{adopted[0]}"
+    assert entries[PATH]["verification_only"] is expected
+
+
+@pytest.mark.parametrize(("other_purpose", "expected"), [("deliver", False), (None, None)])
+def test_accepted_writer_survives_missing_attempt_links(
+    tmp_path, monkeypatch, other_purpose, expected
+):
+    _, _, entries = judge(
+        tmp_path,
+        monkeypatch,
+        {},
+        [LEFT, LEFT],
+        adopted=[0],
+        purposes=("verify", other_purpose),
+        missing_links=("t1",),
+    )
+    assert entries[PATH]["verification_only"] is expected
+
+
+@pytest.mark.parametrize(
+    ("unattributed_path", "expected"), [(PATH, None), (PATH.lower(), None), ("other.md", True)]
+)
+def test_artifact_without_a_result_only_affects_its_path(
+    tmp_path, monkeypatch, unattributed_path, expected
+):
+    _, _, entries = judge(
+        tmp_path,
+        monkeypatch,
+        {},
+        [LEFT],
+        purposes=("verify",),
+        extra_artifacts=(unattributed_path,),
+    )
+    assert entries[PATH]["verification_only"] is expected
+
+
+def test_only_listing_a_verifiers_output_does_not_add_a_writer(tmp_path, monkeypatch):
+    _, _, entries = judge(
+        tmp_path,
+        monkeypatch,
+        {},
+        [LEFT, LEFT],
+        inputs=[(1, 0)],
+        adopted=[1],
+        purposes=("verify", "deliver"),
+    )
+    assert entries[PATH]["verification_only"] is True
+
+
+def test_deliver_write_before_a_failed_turn_also_counts(tmp_path, monkeypatch):
+    _, _, entries = judge(
+        tmp_path, monkeypatch, {}, [RIGHT], purposes=("verify",), prior_write_path=PATH
+    )
+    assert entries[PATH]["verification_only"] is False
+
+
+@pytest.mark.parametrize(
+    ("path", "written", "missing_links", "expected"),
+    [
+        ("facts.md", "FACTS.md", ("t0",), False),
+        ("facts.md", "FACTS.md", (), False),
+        ("docs/a.md", "Docs/a.md", (), False),
+        ("café.md", "cafe\u0301.md", (), False),
+        ("docs/a.md", "Docs/b.md", (), True),
+    ],
+)
+def test_deliver_receipt_counts_across_spellings(
+    tmp_path, monkeypatch, path, written, missing_links, expected
+):
+    _, _, entries = judge(
+        tmp_path,
+        monkeypatch,
+        {},
+        [LEFT],
+        path=path,
+        purposes=("verify",),
+        prior_write_path=written,
+        missing_links=missing_links,
+    )
+    assert entries[path]["verification_only"] is expected
+
+
+@pytest.mark.parametrize("existing_in", ["base", "seed"])
+def test_verifier_writes_an_alias_of_an_existing_file(tmp_path, monkeypatch, existing_in):
+    path, alias = "docs/a.md", "Docs/a.md"
+    _, _, entries = judge(
+        tmp_path,
+        monkeypatch,
+        {alias: BASE} if existing_in == "base" else {},
+        [LEFT],
+        path=path,
+        purposes=("verify",),
+        seed={alias: "original"} if existing_in == "seed" else {},
+        criteria={f"file:{path}": False},
+    )
+    assert entries[path]["verification_only"] is False
+
+
+def test_verifier_changes_existing_seed(tmp_path, monkeypatch):
+    _, _, entries = judge(
+        tmp_path, monkeypatch, {}, [RIGHT], purposes=("verify",), seed={PATH: "original"}
+    )
+    assert entries[PATH]["verification_only"] is False
+
+
+def test_unchanged_seed_has_no_step_purpose(tmp_path, monkeypatch):
+    _, _, entries = judge(
+        tmp_path,
+        monkeypatch,
+        {},
+        [b"SEED"],
+        seed={PATH: "SEED"},
+        purposes=("verify",),
+        execution_updates={
+            "attempt0": {
+                "files": {PATH: {"kind": "seed", "content_hash": sha256(b"SEED").hexdigest()}}
+            }
+        },
+    )
+    assert entries[PATH]["verification_only"] is None
 
 
 def test_successor_uses_original_priority(tmp_path, monkeypatch):

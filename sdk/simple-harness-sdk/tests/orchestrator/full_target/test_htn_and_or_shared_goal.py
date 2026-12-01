@@ -17,6 +17,7 @@ branch leaving keeps the edges the other branch still needs.
 from __future__ import annotations
 
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -25,6 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "fixtures" / "htn"))
 
 from agent_orchestrator.contracts.evidence_state import TruthValue  # noqa: E402
 from agent_orchestrator.contracts.htn import (  # noqa: E402
+    ConstantValue,
     ReusePolicy,
     SideEffectKind,
     TaskForm,
@@ -389,6 +391,66 @@ def _entry(
         signature=signature(env),
         acceptance_ref=acceptance,
     )
+
+
+@pytest.mark.parametrize("accepted", [False, True])
+@pytest.mark.parametrize("owner", ["verify", "deliver"])
+@pytest.mark.parametrize("requested", ["verify", "deliver", None])
+def test_shared_slot_retains_one_matching_output_purpose(accepted, owner, requested):
+    env = or_env()
+    env.say("demo.primary-ready", {"subject": "alpha"}, TruthValue.TRUE)
+    env.say("demo.fallback-ready", {"subject": "alpha"}, TruthValue.TRUE)
+
+    def with_purpose(method, purpose):
+        shared, rest = method.steps
+        return replace(
+            method,
+            steps=(
+                replace(
+                    shared, arguments={**shared.arguments, "output_purpose": ConstantValue(purpose)}
+                ),
+                rest,
+            ),
+        )
+
+    first = with_purpose(alternative("demo.first", "demo.primary-ready", "a"), owner)
+    second = alternative(
+        "demo.second", "demo.fallback-ready", "b", goal="demo.goal2", criterion="c-done2"
+    )
+    if requested is not None:
+        second = with_purpose(second, requested)
+    env.admit(first)
+    env.admit(second)
+    one = task_binding(
+        env, "demo.goal", task_id="one", obligation="obl-one", parameters={"subject": "alpha"}
+    )
+    two = task_binding(
+        env, "demo.goal2", task_id="two", obligation="obl-two", parameters={"subject": "alpha"}
+    )
+    draft, built = _refine(env, one, first, two_root_network(env, one, two))
+    slot = next(child for child in draft.child_bindings if child.slot_key == "shared")
+    occurrence = slot.occurrence_id
+    reuse = {
+        "shared": _entry(
+            built.network,
+            occurrence,
+            env,
+            acceptance=acceptance_ref("accepted") if accepted else None,
+        )
+    }
+    if (requested or "deliver") != owner:
+        with pytest.raises(ReuseRefused, match="output_purpose"):
+            _refine(env, two, second, built.network, reuse=reuse)
+    else:
+        shared, result = _refine(env, two, second, built.network, reuse=reuse)
+        assert (
+            next(c for c in shared.child_bindings if c.slot_key == "shared").occurrence_id
+            == occurrence
+        )
+        assert (
+            result.network.binding_for_occurrence(occurrence).typed_parameters["output_purpose"]
+            == owner
+        )
 
 
 def two_consumers(env: Env):

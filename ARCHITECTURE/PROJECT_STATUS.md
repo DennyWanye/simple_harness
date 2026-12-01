@@ -1,3 +1,23 @@
+最后更新：2026-12-01（SDK opt.233 候选第五轮，分支 `sdk/verification-only`）。
+
+SDK 的交付分类已按拼写键核对所有写入、底清单和任务种子。离线宿主复现中，交付步以 `FACTS.md` 原样重写后，最终条目 `facts.md` 标为 `false`，筛选写回得到 `AAAA`。验证尝试的历史关联完整或缺失时均已验证。指定套件 701 通过、37 项环境跳过，另有 102 项规划用途回归通过。SDK 包版本为 opt.232，候选部署清单 861 项源码哈希匹配，发布门 `NOT_RUN`。[模块事实源](AGENT_ORCHESTRATION.md) · [宿主交付契约](../sdk/simple-harness-sdk/docs/orchestration-host.md#交付改动集与写回)
+
+最后更新：2026-12-01（SDK opt.233 候选第四轮，分支 `sdk/verification-only`）。
+
+验收快照证明交付步骤写过文件时，即使尝试缺少结果与执行者关联，交付报告和宿主也给出 `false`。同一路径另有无法归属的写入、且没有已知交付写入时保留 `null`。两个场景都经离线 SDK 宿主实际筛选写回 `sample.txt` 的 6 字节。指定套件 693 通过、37 项环境跳过，另有 102 项规划用途回归通过。SDK 包仍为 opt.232，候选部署清单 861 项匹配，发布门 `NOT_RUN`。[模块事实源](AGENT_ORCHESTRATION.md) · [宿主交付契约](../sdk/simple-harness-sdk/docs/orchestration-host.md#交付改动集与写回)
+
+最后更新：2026-12-01（SDK opt.233 候选第三轮，分支 `sdk/verification-only`）。
+
+候选从第二轮提交 `d3c3dcfff` 改为全任务按路径筛选。交付步写过的文件、验证步修改的底或种子文件均保留写回资格，纯验证新增文件可由宿主跳过。规划后继、复用和 opt.232 同键重放沿用第二轮约束。SDK 包仍为 opt.232。[模块事实源](AGENT_ORCHESTRATION.md) · [升级注意](../sdk/simple-harness-sdk/CHANGELOG.md#升级注意相对-opt232)
+
+本轮指定及补充套件共 1222 通过、37 跳过、0 失败。原追加复现已实际写回 57 字节；部署清单 861 项与源码一致，发布门 `NOT_RUN`。本地证据索引 `.local-test-evidence/2026-12-01/sdk-vo-round3/SHA256SUMS`。
+
+最后更新：2026-12-01（SDK opt.233 候选第二轮，分支 `sdk/verification-only`）。
+
+首轮实现已提交为 `63a92ca7a`。第二轮候选已修复交付文件归属、后继步骤与复用的用途约束、opt.232 同键重放及在途规划回合的版本核对。脚本宿主的四个原文件案例已核对最终报告、宿主视图和筛选写回后的目标字节。旧请求重放返回原任务与 `created=False`，需要再规划的旧任务保留原绑定并记录 `unsupported_planning_package`。SDK 包版本仍为 opt.232，部署清单 861 项，发布门 `NOT_RUN`。[模块事实源](AGENT_ORCHESTRATION.md) · [升级注意](../sdk/simple-harness-sdk/CHANGELOG.md#升级注意相对-opt232)
+
+第二轮指定及补充回归共 1204 通过、37 跳过、0 失败。进程身份测试替身用于运行循环；本机原生恢复停在 `recovery_locked`。冻结源码的独立 wheel 校验及 192 个有效改坏锚点通过。原复现 8 项修前失败、修后通过。证据索引 `.local-test-evidence/2026-12-01/sdk-vo-round2/SHA256SUMS`，SHA-256 `64bdb6d02001993ef170d90cdf3d780a24454e93136e17ff3d581c4f11dae301`。
+
 最后更新：2026-11-28（SDK opt.232 候选第四轮，分支 `sdk/withhold-secret-writes`）。
 
 SDK 交付按判定树最终字节和尝试起始输入核算拒写。公开模板胜出时可写回，哈希相同的凭据名种子无改动或回执。无法核实的种子保留拒写原因。宿主按对象大小分批检查 diff，只取已知二进制和超限对象的元数据。批量失败时逐路径核验。第四轮新增回归 4 项通过，部分恢复的 opt.231 任务可审阅并写回。百文件二进制查看峰值 137.9 MiB，百个普通修改耗时 1.017 秒。指定范围原生 703 通过、37 跳过、24 失败；补恢复身份后 21 项通过，另 3 项在基线与候选均受沙箱执行账本限制。清单 861 项哈希匹配，部署验收状态 `NOT_RUN`。[编排架构与验证边界](AGENT_ORCHESTRATION.md)

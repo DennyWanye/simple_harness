@@ -969,9 +969,27 @@ host.base  # {"enabled": True, "git": "2.54.0"}；没有 git 2.38+ 时 enabled=F
 
 ### 交付：改动集与写回
 
-有底的任务判定时，SDK 把判定树的文件字节与底提交比较，差异写进 `final_report.change_set`；工作仓库中的交付提交以底提交为父提交。任务种子与资料只用于判定。有底任务在运行判定测试前，记下组装完成的判定副本中的相对文件路径。每条 `file:` 都须逐字匹配其中一项。例如副本里只有 `ReadMe.md` 时，`file:ReadMe.md` 满足，`file:readme.md` 判为缺失。列目录出错时，该目录下的条件判为不满足，原因 `file unverifiable` 附相对目录与异常类型。其他目录仍按精确路径判定。
+有底的任务判定时，SDK 把判定树的文件字节与底提交比较，差异写进 `final_report.change_set`；工作仓库中的交付提交以底提交为父提交。任务种子与资料作为判定输入。原样种子只有在步骤将其列为产物、且判定树采纳该产物时才可能进入改动集。有底任务在运行判定测试前，记下组装完成的判定副本中的相对文件路径。每条 `file:` 都须逐字匹配其中一项。例如副本里只有 `ReadMe.md` 时，`file:ReadMe.md` 满足，`file:readme.md` 判为缺失。列目录出错时，该目录下的条件判为不满足，原因 `file unverifiable` 附相对目录与异常类型。其他目录仍按精确路径判定。
 
-干净合并的文件条目以 `merged_steps` 列出来源步骤，`artifact_id` 和 `task_id` 均为 `null`。用条目的 `blob` 识别交付字节。根要求引用的原端口产物仍可在判定副本的 `.harness/accepted-outputs/` 下查验。
+干净合并的文件条目以 `merged_steps` 列出相对共同底提交实际产生差异的步骤，`artifact_id` 和 `task_id` 均为 `null`。用条目的 `blob` 识别交付字节。根要求引用的原端口产物仍可在判定副本的 `.harness/accepted-outputs/` 下查验。
+
+每个 `final_report.change_set.files[]` 和 `host.delivery().files[]` 条目都带 `verification_only`，包括拒写、扣留和省略 diff 的条目。
+
+| 值 | 宿主如何筛选 |
+|---|---|
+| `true` | 可跳过自动写回。路径在任务底和种子中均不存在，写过它的步骤至少有一个，且能确认全部声明为 `verify`。 |
+| `false` | 保留在写回候选中。任一 `deliver` 步骤写过该路径，或这是对底或种子已有路径的改动。 |
+| `null` | 保留在写回候选中。只列出原样种子、来源不足，或路径拼写有歧义而无法确认是纯验证文件。opt.232 及更早的交付记录也取此值。 |
+
+规划器在方法提案的 `steps[].arguments.output_purpose` 声明常量，例如 `{"op":"constant","value":"verify"}`。只为检查而生成验证报告、临时检查脚本的步骤用 `verify`。用户要求交付的报告、测试脚本以及同时负责交付和验证的步骤用 `deliver`。新建步骤省略声明时默认 `deliver`。后继步骤可在 `bindings.output_purpose` 写字符串 `verify` 或 `deliver`，省略沿用原步骤用途。在跑步骤和已验收步骤都只能由用途一致的槽位复用。
+
+SDK 用拼写守卫的规则汇总同一路径的写入，并检查底清单、底中扣留的路径和任务种子。文件名及任一级目录名只差大小写或 Unicode 规范化形式时，计为同一路径。例如交付步写过 `Docs/FACTS.md`，最终条目 `docs/facts.md` 就标为 `false`，报告保留最终拼写。落选、被覆盖、参与合并的步骤及修复前后的步骤都计入。快照记录改动和扣留路径，写工具回执还覆盖同字节写入和产物提交前的中断。单纯把原样输入列为证据不会增加写入者。
+
+历史尝试缺少关联字段时，SDK 仍核对步骤的已验收结果。快照能确认交付步写过的路径标为 `false`。新路径还有来源不明的产物时，保留 `null`。若非验证步骤缺执行者关联，其写工具回执无法核对，其他本来可跳过的新文件也保留 `null`。已确认的交付写入始终为 `false`。
+
+宿主可用 `item["verification_only"] is not True` 选择传给 `apply_delivery(paths=...)` 的路径。`test` 和 `refused` 分别描述测试文件和写回限制。
+
+**已知限制**　验证步骤改动交付文件或已有文件时，宿主仍按交付写回，与 opt.232 一致。比如交付步生成 `facts.md` 后，验证步追加检查记录或整件覆盖，两种情形都会写回判定树选中的完整文件。若检查内容需要单独跳过，验证步骤应另写一个新路径。
 
 拼写歧义按路径列一条 `refused: "path_spelling"`。判定事件、改动集和 `host.delivery()` 都在 `refused_proposals` 数组中逐项给出被拒提议的 `task_id` 和 `artifact_id`。底里已有的条目报告原 blob、SHA-256 和大小，新增拼写的这三个字段均为 `null`。宿主省略这些条目的 diff，每个点名或全量写回的路径各有一条拒写回执。其他文件照常交付。
 
@@ -980,11 +998,12 @@ host.base  # {"enabled": True, "git": "2.54.0"}；没有 git 2.38+ 时 enabled=F
 ```python
 view = host.delivery(mission_id)
 # files 中可能出现以下条目（摘录字段）
+# {"path": "check-report.md", "op": "add", "test": False, "verification_only": True, "refused": None}
 # {"path": "conftest.py", "op": "add", "test": True, "size": 200012, "readable": True,
-#  "refused": None, "diff": None, "diff_omitted": "too_large"}
+#  "verification_only": False, "refused": None, "diff": None, "diff_omitted": "too_large"}
 # {"path": "asset.bin", "op": "add", "test": False, "size": 8, "readable": False,
-#  "refused": None, "diff": None, "diff_omitted": "binary_or_large"}
-# {"path": ".envrc", "refused": "secret_name", "diff": None, "diff_omitted": "secret_name"}
+#  "verification_only": None, "refused": None, "diff": None, "diff_omitted": "binary_or_large"}
+# {"path": ".envrc", "verification_only": True, "refused": "secret_name", "diff": None, "diff_omitted": "secret_name"}
 # 旧交付中原先允许写回的 .envrc 仍是 refused=None，diff_omitted="secret_name"。
 
 receipt = host.apply_delivery(mission_id, operation_key="apply-123", paths=None)  # 或只写几个文件
@@ -995,8 +1014,8 @@ receipt = host.apply_delivery(mission_id, operation_key="apply-123", paths=None)
 | 事 | 说明 |
 |---|---|
 | 改动集里有什么 | 判定树里和底提交内容不同的文件：新增（`add`）或修改（`modify`）。拼写歧义的提议也逐条列出并计入 `refused`。其余没动的底文件、SDK 自己的路径（`.harness/` 下的资料、草稿、落选产出）不在里面。`test: true` = 改了底里**已有的**测试文件，或新增 / 修改测试配置（`conftest.py`、`pytest.ini`、`tox.ini`、`.coveragerc`、`pyproject.toml`、`setup.cfg`）；新写的测试文件不算。交付时单列给人看，自动写回的规则不要放过它们 |
-| 不能写回的 | 拍底与交付构建对全部文本检查通用密钥模式及宿主显式配置的密钥值，包括模型 API key。检查覆盖全文，超过 512 KiB 仍检查。前 8192 字节含 NUL 或全文无法按 UTF-8 解码时，按二进制处理，只按凭据名扣留。命中的提议只记录 `path`、`refused`，取值为 `secret_name`、`secret_content` 或对应的 `withheld:` 原因。快照核对尝试起始输入的 SHA-256。已有凭据名种子以非阻塞方式打开，只对普通文件计算哈希。哈希相同则无改动和回执；无法打开、不是普通文件或读取失败，均保留 `secret_name`。该项被采纳且没有同路径胜出产物时，底提交清单未收录该路径就计新增，已收录就计修改，同时计一次拒写并产生拒写回执。若判定树为同一路径选中了产物，交付按最终字节检查；落选草稿的扣留原因仍在原步骤结果中。其余已采纳的快照拒写项按路径去重计入 `counts.files`、`counts.refused`，写回该项会得到原因相同的 `refused` 回执。交付提交保留底中的原版本。其他扣留路径按 `withheld:<原因>` 记录，拼写歧义按 `path_spelling` 记录。非法路径只列出，不进交付提交。 |
-| 看 diff | `delivery()` 对所有新旧改动集先查名字和已记录的凭据原因。其余条目通常按底和交付提交各读一次树。从精确路径核对模式、对象号与大小，已知二进制（可读性记录与实际对象号相符）和超过 512 KiB 的对象只查元数据。待检查的正文按对象号去重，每批最多 1 MiB。批量读取失败时逐路径重新核验两侧，只对受影响的路径省略正文。新增文件在底中确实没有树项时视为空。任一侧命中密钥则 `diff_omitted: secret_content`，对象读取失败为 `unreadable`，二进制或任一侧超过 512 KiB 为 `binary_or_large`，diff 超过 20 万字符为 `too_large`。省略正文时保留原条目的全部审核字段，包括 `op`、`test`、`size`、`readable` 和原 `refused`；新凭据拒写项本身只存路径和原因。`diff_omitted` 只解释 `diff: null`。历史条目的计数、写回资格和回执沿用原记录，展示检查使用当前宿主配置。 |
+| 不能写回的 | 拍底与交付构建对全部文本检查通用密钥模式及宿主显式配置的密钥值，包括模型 API key。检查覆盖全文，超过 512 KiB 仍检查。前 8192 字节含 NUL 或全文无法按 UTF-8 解码时，按二进制处理，只按凭据名扣留。命中的提议只记录 `path`、`verification_only` 和 `refused`。其中 `refused` 取值为 `secret_name`、`secret_content` 或对应的 `withheld:` 原因。快照核对尝试起始输入的 SHA-256。已有凭据名种子以非阻塞方式打开，只对普通文件计算哈希。哈希相同则无改动和回执；无法打开、不是普通文件或读取失败，均保留 `secret_name`。该项被采纳且没有同路径胜出产物时，底提交清单未收录该路径就计新增，已收录就计修改，同时计一次拒写并产生拒写回执。若判定树为同一路径选中了产物，交付按最终字节检查；落选草稿的扣留原因仍在原步骤结果中。其余已采纳的快照拒写项按路径去重计入 `counts.files`、`counts.refused`，写回该项会得到原因相同的 `refused` 回执。交付提交保留底中的原版本。其他扣留路径按 `withheld:<原因>` 记录，拼写歧义按 `path_spelling` 记录。非法路径只列出，不进交付提交。 |
+| 看 diff | `delivery()` 对所有新旧改动集先查名字和已记录的凭据原因。其余条目通常按底和交付提交各读一次树。从精确路径核对模式、对象号与大小，已知二进制（可读性记录与实际对象号相符）和超过 512 KiB 的对象只查元数据。待检查的正文按对象号去重，每批最多 1 MiB。批量读取失败时逐路径重新核验两侧，只对受影响的路径省略正文。新增文件在底中确实没有树项时视为空。任一侧命中密钥则 `diff_omitted: secret_content`，对象读取失败为 `unreadable`，二进制或任一侧超过 512 KiB 为 `binary_or_large`，diff 超过 20 万字符为 `too_large`。省略正文时保留原条目的全部审核字段，包括 `op`、`test`、`size`、`readable` 和原 `refused`；新凭据拒写项只存路径、用途分类和原因。`diff_omitted` 只解释 `diff: null`。历史条目的计数、写回资格和回执沿用原记录，展示检查使用当前宿主配置。 |
 | 谁能写回 | 只有宿主：人点了，或宿主自己的档位规则。模型没有这个工具。任务完成（`COMPLETED`）后才能写，否则 `delivery_not_ready` |
 | 怎么写 | 逐文件三方比对。读到交付 blob 时，须确认读取前后文件与各级目录项均为精确拼写且未变化，才回 `already`。现状与底不同回 `conflict`。现状仍等于底时，先核对可在空暂存文件上检查的元数据，再写正文、扫描拼写并读取最终 blob。目录元数据变化时，逐级复核精确条目、设备号和 inode，对已存在的目标从打开的文件句柄复读内容。只增删兄弟文件仍可正常写回。最终核对后原子改名。POSIX 仍有最后一次核对完成到执行改名之间的竞态；同时编辑同一文件的宿主须自行协调这两个操作。写后逐文件复核，路径或 blob 核不上记 `failed/verify_mismatch`，枚举或读取出错只将该文件记为 `failed/verify_failed`。已知限制：建缺失目录期间若外部进程把上级目录换成只差大小写的别名，写回会拒写，但替代目录里可能留下本次建的空目录。 |
 | 写到哪 | `GitRepoBase` 和 `DirectoryBase` 只写工作目录，按原文件的模式位设置暂存文件。Git 写回产生未提交的工作树改动，索引和分支保持原状。暂存名形如 `.<32 位小写十六进制数>.harness`。两种底都按各自通常的拍底规则收录同形文件，用户在拍底后删除原件时，修改交付回 `conflict`。暂存文件绑定创建它的父目录，改名和清理前均核对暂存条目的设备号与 inode。软链报 `symlink`，大小写折叠即相同报 `case_conflict`，还需 Unicode 规范化才相同报 `spelling_alias`。上级是文件报 `not_a_directory`，目标是目录记 `conflict`。复核期间发现条目变动可拒写为 `path_changed`，暂存父目录被同拼写目录替换可报 `parent_changed`。写回中途拒绝或失败时，先截断暂存正文再尝试删除。清理失败的暂存文件会以 0 字节文件留在目录里，需要使用方手动删除。SDK 通过创建句柄逐个移除已复制的扩展属性，包括 macOS 资源分叉。若截断或属性删除也失败，正文或对应属性可能残留。逐文件回执保留原 `status` 和 `reason`，另以 `cleanup_error` 记录各项清理错误，属性删除错误含属性名。已知限制：属性写调用已落盘却报错时，这个属性不会登记进清理名单，若暂存文件又删不掉，可能残留该属性；写回进行中另行拍底，快照可能同时收到旧目标和带交付正文的暂存文件（写回完成后目录与再次拍底均正常）。 |

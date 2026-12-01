@@ -67,7 +67,9 @@ def _select_file(
 
     def original(reason: str | None = None, conflicts: tuple[str, ...] = ()) -> JudgmentFile:
         return JudgmentFile(
-            path, (winner,), facts=MergeFacts(merge_skipped=reason, merge_conflict=conflicts)
+            path,
+            (winner,),
+            facts=MergeFacts(merge_skipped=reason, merge_conflict=conflicts),
         )
 
     if len({artifact.content_hash for _, _, artifact, _ in placements}) == 1:
@@ -112,6 +114,7 @@ def _select_file(
             )
             return original("conflict", steps)
         merged = result
+    versions = tuple(item for item in versions if contents[item.id] != base)
     steps = tuple(dict.fromkeys(item.task_id for item in versions))
     return JudgmentFile(path, versions, merged, MergeFacts(merged_steps=steps))
 

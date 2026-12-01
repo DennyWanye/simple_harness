@@ -83,6 +83,7 @@ from ...graph.projection_validation import (
 from ...graph.task_network import DEFAULT_PROJECTION_BUDGET, TaskNetworkSnapshot
 from .grounding import (
     GroundingError,
+    ReuseRefused,
     SharedGoalEntry,
     SlotPlan,
     child_task_bindings,
@@ -346,6 +347,14 @@ def compile_refinement_bundle(
             raise CompilationRefused(
                 f"slot {plan.identity.slot_key!r} binds shared occurrence "
                 f"{plan.bound_occurrence_id!s}, which this network does not contain"
+            )
+        owner = current.binding_for_occurrence(plan.bound_occurrence_id)
+        if plan.arguments.get("output_purpose", "deliver") != owner.typed_parameters.get(
+            "output_purpose", "deliver"
+        ):
+            raise ReuseRefused(
+                f"slot {plan.identity.slot_key!r} and shared occurrence {plan.bound_occurrence_id} "
+                "must have the same output_purpose",
             )
         if plan.reuse_policy is ReusePolicy.REUSE_ACCEPTED and plan.acceptance_ref is None:
             raise CompilationRefused(

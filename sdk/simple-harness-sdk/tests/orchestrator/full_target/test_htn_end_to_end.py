@@ -342,13 +342,18 @@ class _Pinned:
             del query, params
             if self._package_version is None:
                 return self._Result(None)
+            from agent_orchestrator.contracts.models import sha256_hex
+
+            frozen = {
+                "protocol_version": "planning-decision-v1",
+                "package_version": self._package_version,
+                "prompt_version": self._bound_prompt,
+            }
             return self._Result(
                 {
                     "mission_id": "m-1",
-                    "protocol_version": "planning-decision-v1",
-                    "package_version": self._package_version,
-                    "prompt_version": self._bound_prompt,
-                    "binding_hash": "a" * 64,
+                    **frozen,
+                    "binding_hash": sha256_hex(frozen),
                     "created_at": 0.0,
                 }
             )
@@ -379,9 +384,7 @@ class _Pinned:
 
 
 def test_a_pin_never_changes_the_hierarchical_prompt_and_a_historical_package_is_refused() -> None:
-    """There is one hierarchical Planner prompt.  Whatever a deployment pins ``planner``
-    to and whatever prompt name the stored binding carries, the current package is
-    served on it; a Mission bound to a historical package is refused loudly."""
+    """部署固定值不能覆盖任务配对，历史提示词和历史包都不能开启新规划回合。"""
 
     from agent_orchestrator.contracts.planning_decisions import UnsupportedPlanningPackage
     from agent_orchestrator.runtime.role_templates import (
@@ -391,10 +394,14 @@ def test_a_pin_never_changes_the_hierarchical_prompt_and_a_historical_package_is
 
     current = PLANNING_DECISION_PACKAGE_VERSION
     for pin in (None, "planner-v4", "planner-hierarchical-v7"):
-        for bound in ("planner-hierarchical-v11", PLANNER_HIERARCHICAL.prompt_version):
-            assert _Pinned(pin, package_version=current, bound_prompt=bound).choose() is (
-                PLANNER_HIERARCHICAL
-            )
+        assert (
+            _Pinned(
+                pin, package_version=current, bound_prompt=PLANNER_HIERARCHICAL.prompt_version
+            ).choose()
+            is PLANNER_HIERARCHICAL
+        )
+        with pytest.raises(UnsupportedPlanningPackage, match="planner-hierarchical-v11"):
+            _Pinned(pin, package_version=current, bound_prompt="planner-hierarchical-v11").choose()
     with pytest.raises(UnsupportedPlanningPackage):
         _Pinned(None, package_version=4).choose()
 

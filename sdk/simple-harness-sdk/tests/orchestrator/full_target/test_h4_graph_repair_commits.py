@@ -132,6 +132,49 @@ def _successor_of(
     )
 
 
+@pytest.mark.parametrize("explicit", [None, "verify", "deliver", "invalid"])
+def test_successor_preserves_or_explicitly_sets_purpose(tmp_path, explicit):
+    def planner(request):
+        reply = chain_planner(request)
+        if reply and "PROPOSE_METHOD" in reply:
+            body = json.loads(
+                reply.removeprefix("<planning_decision>").removesuffix("</planning_decision>")
+            )
+            step = body["payload"]["method_proposal"]["method"]["steps"][0]
+            step["arguments"]["output_purpose"] = {"op": "constant", "value": "verify"}
+            return "<planning_decision>" + json.dumps(body) + "</planning_decision>"
+        return reply
+
+    async def case():
+        async with enabled_world(
+            tmp_path,
+            key="successor-purpose",
+            planner=planner,
+            criteria=CHAIN_CRITERIA,
+            hold_worker=True,
+        ) as world:
+            await world.commit_seed()
+            old, _, _ = _chain(world.dispatch.network(world.mission.id))
+            round_ = _Round(await world.open_planner_round())
+            proposal = _successor_of(round_, world, old)
+            if explicit is not None:
+                proposal["payload"]["bindings"]["output_purpose"] = explicit
+            await world.answer(round_.intent, proposal)
+            row = await _settled(world, round_.intent)
+            assert world.store.get_task(str(old.task_id)).context["output_purpose"] == "verify"
+            if explicit == "invalid":
+                assert row["status"] == "REJECTED" and "output_purpose" in row["detail"]["detail"]
+                return
+            assert row["status"] == "COMMITTED", row["detail"]
+            successor, _, _ = _chain(world.dispatch.network(world.mission.id))
+            assert successor.typed_parameters["output_purpose"] == (explicit or "verify")
+            assert world.store.get_task(str(successor.task_id)).context["output_purpose"] == (
+                explicit or "verify"
+            )
+
+    asyncio.run(case())
+
+
 @pytest.mark.parametrize(
     "wrong",
     (

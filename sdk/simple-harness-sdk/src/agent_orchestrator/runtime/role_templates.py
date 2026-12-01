@@ -105,7 +105,7 @@ def register_template(template: RoleTemplate) -> None:
 #:   审阅员按任务要求判断，这里不写领域补丁。
 #:
 #: 要改就改这一份并换版本号；不保留历史版本，也不从旧版本拼接。
-PLANNER_HIERARCHICAL_VERSION = "planner-hierarchical-v34"
+PLANNER_HIERARCHICAL_VERSION = "planner-hierarchical-v35"
 PLANNER_HIERARCHICAL = RoleTemplate(
     name="planner",
     prompt_version=PLANNER_HIERARCHICAL_VERSION,
@@ -284,6 +284,7 @@ PLANNER_HIERARCHICAL = RoleTemplate(
         "还没核对、结果已被接受。这两条由准入核对，你不必替它判。\n"
         "      PROPOSE_SUCCESSOR：用一个同类型的后继步骤接替旧步骤；payload 为 repair_kind、old_task_ref、"
         "obligation_ref、goal_type_ref（从 successor_types 照抄）、bindings，subject 是旧步骤。"
+        "bindings 里的 output_purpose 可显式写字符串 deliver 或 verify，省略沿用原步骤用途。"
         "旧步骤已接受的结果和花费保留。读旧步骤产出、还没通过的下游会改读后继步骤的产出重做；"
         "下游已经通过（含只按旧版要求通过）时，单换这一步会被退回（REPAIR_NOT_ALLOWED，要连同下游一起换）："
         "这时改用 REPLACE_METHOD 换做法，新做法里仍想要的步骤用 reuse 点名，其余新做。被几个分支共用的步骤，"
@@ -306,7 +307,7 @@ PLANNER_HIERARCHICAL = RoleTemplate(
         "按旧版要求通过等审阅员按新版重审的 accepted_under_old_requirements），每行有它的类型、"
         "负责的要求（criteria）、写出的文件（writes）、读哪些步骤的产出（reads_from）、状态。是不是同一件事由你判断；"
         "系统只核秩序，对不上整份退回（原因代码 REUSE_NOT_ALLOWED 或 TaskGraph 共享检查的代码，并写明哪一条）："
-        "只能点名普通步骤，不能点名子目标；类型要相同；你的做法交给这一步的要求必须是它已经负责的要求"
+        "只能点名普通步骤，不能点名子目标；类型和 output_purpose 必须相同；你的做法交给这一步的要求必须是它已经负责的要求"
         "（共用不会让一步多负责别的要求）；它读别的步骤的产出（reads_from 不为空）时，那些上游也要在同一个 reuse 里"
         "一并点名，输入才对得上；有对外副作用的步骤不能共用。共用的步骤只做一次、花费只记一份；"
         "以后某个分支换做法，只要还有别的分支用着它，它不会被取消。\n"
@@ -373,6 +374,9 @@ PLANNER_HIERARCHICAL = RoleTemplate(
         '{"op":"array","items":[多个 {"op":"output",…}]}，数组里的先后就是这些上游产出铺进这一步工作区的先后，'
         "互不依赖的上游可以同时做再在这一步汇合；标为 single 的端口只接一个）、"
         "required_capabilities（照抄该类型的；子目标步骤写 []）、obligation_relation（写 refines_parent）。"
+        '每个写文件的步骤在 arguments 里声明 output_purpose，例如 {"op":"constant","value":"verify"}。'
+        "只为检查而写验证报告、临时检查脚本的步骤用 verify；产生用户要求的交付物（含明确要求的报告、"
+        "测试或检查脚本），或兼做交付与验证的步骤用 deliver。省略按 deliver 处理。"
         "子目标步骤的 arguments 按 subgoal_types 里该类型的 parameters 写，"
         '用 {"op":"constant","value":"…"} 写清这个子目标自己要达成什么；\n'
         '  ordering：[{"before":local_id,"after":local_id}]，必须无环，没有先后就写 []。'
@@ -427,6 +431,7 @@ PLANNER_HIERARCHICAL = RoleTemplate(
         '"required_capabilities":["dom.read"],"obligation_relation":"refines_parent"},'
         '{"local_id":"deliver","task_type_ref":{"id":"dom.deliver","version":1,"content_hash":"__HASH__"},'
         '"form":"primitive","arguments":{"subject":{"op":"parameter","name":"subject"},'
+        '"output_purpose":{"op":"constant","value":"deliver"},'
         '"result":{"op":"output","step":"collect","port":"result"}},'
         '"required_capabilities":["dom.send"],"obligation_relation":"refines_parent"}],'
         '"ordering":[{"before":"collect","after":"deliver"}],"required_capabilities":[],"expected_effects":[],'

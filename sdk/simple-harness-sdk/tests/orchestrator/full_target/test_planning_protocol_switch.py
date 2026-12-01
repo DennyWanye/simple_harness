@@ -291,6 +291,46 @@ def test_replay_is_idempotent_and_keeps_exactly_one_binding_row(tmp_path) -> Non
     asyncio.run(case())
 
 
+def test_prompt_upgrade_replays_the_request_and_refuses_a_new_round(tmp_path, monkeypatch):
+    from agent_orchestrator.orchestrator.planning_protocol_binding import PLANNING_PROTOCOL_BINDING
+
+    async def case():
+        async with _world(tmp_path) as world:
+            # 创建时冻结旧提示词，随后恢复本次部署的唯一提示词。
+            with monkeypatch.context() as older:
+                older.setitem(
+                    PLANNING_PROTOCOL_BINDING, "prompt_version", "planner-hierarchical-v34"
+                )
+                mission = _create(world, "same-key")
+            request = {
+                "goal": "写一份 NOTES.md",
+                "success_criteria": ["file:NOTES.md"],
+                "idempotency_key": "same-key",
+            }
+            for status in (MissionStatus.CREATED, MissionStatus.FAILED):
+                replay = world.create(request)
+                assert replay["mission_id"] == mission.id and replay["created"] is False
+                assert world.store.get_mission(mission.id).status is status
+                if status is MissionStatus.CREATED:
+                    await _until(
+                        world,
+                        lambda: world.store.get_mission(mission.id).status is MissionStatus.FAILED,
+                    )
+            failure = world.store.get_mission(mission.id).final_report["planning_failure"]
+            assert failure["reason"] == "unsupported_planning_package"
+            assert "planner-hierarchical-v34" in failure["error"]
+            assert (
+                world.store.connection.execute(
+                    "SELECT COUNT(*) FROM planning_requests WHERE mission_id=?", (mission.id,)
+                ).fetchone()[0]
+                == 0
+            )
+            with pytest.raises(FacadeError, match="different request"):
+                world.create({**request, "goal": "换一个目标"})
+
+    asyncio.run(case())
+
+
 def test_a_replay_against_a_tampered_binding_is_a_conflict(tmp_path) -> None:
     async def case() -> None:
         async with _world(tmp_path) as world:

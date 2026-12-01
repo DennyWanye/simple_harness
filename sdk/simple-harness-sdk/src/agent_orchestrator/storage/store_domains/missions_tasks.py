@@ -13,6 +13,17 @@ from .core import StoreCore
 from .records import _loads
 
 
+def _read_mission(raw: str) -> Mission:
+    data = _loads(raw)
+    report = data.get("final_report")
+    change = report.get("change_set") if isinstance(report, dict) else None
+    if isinstance(change, dict) and isinstance(change.get("files"), list):
+        for item in change["files"]:
+            if isinstance(item, dict):
+                item.setdefault("verification_only", None)
+    return Mission.from_json(data)
+
+
 class StoreMissionTaskMixin(StoreCore):
     """Missions, tasks and attempts."""
 
@@ -54,14 +65,14 @@ class StoreMissionTaskMixin(StoreCore):
         row = self._connection.execute(
             "SELECT json FROM missions WHERE mission_id = ?", (mission_id,)
         ).fetchone()
-        return None if row is None else Mission.from_json(_loads(row[0]))
+        return None if row is None else _read_mission(row[0])
 
     def find_mission(self, tenant_id: str, idempotency_key: str) -> tuple[Mission, str] | None:
         row = self._connection.execute(
             "SELECT json, spec_hash FROM missions WHERE tenant_id = ? AND idempotency_key = ?",
             (tenant_id, idempotency_key),
         ).fetchone()
-        return None if row is None else (Mission.from_json(_loads(row[0])), str(row[1]))
+        return None if row is None else (_read_mission(row[0]), str(row[1]))
 
     def list_missions(self, *, statuses: tuple[str, ...] | None = None) -> list[Mission]:
         if statuses:
@@ -74,7 +85,7 @@ class StoreMissionTaskMixin(StoreCore):
             rows = self._connection.execute(
                 "SELECT json FROM missions ORDER BY created_at"
             ).fetchall()
-        return [Mission.from_json(_loads(row[0])) for row in rows]
+        return [_read_mission(row[0]) for row in rows]
 
     # ------------------------------------------------------------------ tasks
     def insert_task(self, task: Task, *, ordinal: int) -> None:

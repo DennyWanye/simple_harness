@@ -348,6 +348,10 @@ class VerificationMixin(OrchestratorCore):
                 turn_id=result.turn_id,
                 artifacts=referenced,
                 snapshot_refused=snapshot_refused,
+                # 复用快照已有的起始哈希，区分工作区改动和只列为证据的输入。
+                snapshot_changed_paths=tuple(
+                    sorted(a.path for a in referenced if a.content_hash != initial.get(a.path))
+                ),
                 usage_refs=tuple(result.usage_refs),
                 port_claims=self._attempts.port_claims.get(envelope.id, ()),
             )

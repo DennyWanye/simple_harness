@@ -78,6 +78,7 @@ class StoredResult:
     artifacts: tuple[str, ...]
     usage_refs: tuple[str, ...]
     snapshot_refused: Mapping[str, str] = field(default_factory=dict)
+    snapshot_changed_paths: tuple[str, ...] | None = None
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -89,6 +90,11 @@ class StoredResult:
             "artifacts": list(self.artifacts),
             "usage_refs": list(self.usage_refs),
             **({"snapshot_refused": dict(self.snapshot_refused)} if self.snapshot_refused else {}),
+            **(
+                {"snapshot_changed_paths": list(self.snapshot_changed_paths)}
+                if self.snapshot_changed_paths is not None
+                else {}
+            ),
         }
 
 
@@ -217,6 +223,9 @@ def _stored_result(data: Mapping[str, Any]) -> StoredResult:
             artifacts=tuple(data.get("artifacts", ())),
             usage_refs=tuple(data.get("usage_refs", ())),
             snapshot_refused=dict(data.get("snapshot_refused", {})),
+            snapshot_changed_paths=tuple(data["snapshot_changed_paths"])
+            if "snapshot_changed_paths" in data
+            else None,
         )
     except (KeyError, ContractError) as error:
         raise StoredResultCorrupt(f"corrupt stored result: {error}") from error

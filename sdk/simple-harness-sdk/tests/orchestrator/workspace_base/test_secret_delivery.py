@@ -115,7 +115,7 @@ def test_delivery_commit_omits_credential_bytes_and_records_only_reasons(tmp_pat
         "unreadable.txt": "secret_content",
     }
     for path, reason in reasons.items():
-        assert rows[path] == {"path": path, "refused": reason}
+        assert rows[path] == {"path": path, "refused": reason, "verification_only": None}
     assert change["counts"] == {"files": 7, "added": 6, "modified": 1, "tests": 0, "refused": 6}
     receipts = {row["path"]: row for row in apply_change_set(adapter, repo, change)}
     assert receipts["example.txt"]["status"] == "applied"
@@ -185,6 +185,9 @@ def test_reopened_host_skips_sensitive_diffs(tmp_path, monkeypatch, historical):
 
             monkeypatch.setattr(repo, "_run_git", observe)
             view = reopened.delivery(mid)
+            report = reopened.orchestrator.store.get_mission(mid).final_report
+            for files in (report["change_set"]["files"], view["files"]):
+                assert all(item["verification_only"] is None for item in files)
             assert calls == ["example.txt"]
             assert MARKER.decode().strip() not in json.dumps(view)
             assert KEY_TEXT.decode().strip() not in json.dumps(view)
@@ -361,6 +364,7 @@ def test_skipped_snapshot_files_reach_host_receipts(tmp_path, monkeypatch):
                 "settings.txt": "secret_content",
             }
             assert {r["path"]: r["refused"] for r in view["files"] if r["refused"]} == reasons
+            assert all(r["verification_only"] is False for r in view["files"])
             assert view["counts"] == {
                 "files": 5,
                 "added": 4,
@@ -438,6 +442,7 @@ def test_opt231_host_delivery_reopens_without_secret_diff(tmp_path):
                 r["path"]: r for r in host.delivery((tmp_path / "mission-id").read_text())["files"]
             }
             row = rows["ledger/cli.py"]
+            assert all(r["verification_only"] is None for r in rows.values())
             assert row["refused"] == "withheld:symlink"
             assert row["diff"] is None and row["diff_omitted"] == "secret_content"
             assert "+    return round" in rows["ledger/money.py"]["diff"]

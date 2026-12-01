@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import logging
 import os
+import sqlite3
+from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path, PurePosixPath
@@ -311,7 +313,8 @@ class AttemptJudgmentMixin(OrchestratorCore):
             if snapshot_refused is not None and task is not None and task.accepted_result_id:
                 result = self.store.get_result(task.accepted_result_id)
                 if result is not None:
-                    snapshot_refused.update(result.snapshot_refused)
+                    for path, reason in result.snapshot_refused.items():
+                        snapshot_refused[path] = reason
             for artifact_id in () if task is None else task.accepted_artifacts:
                 place(task_id, self.store.get_artifact(artifact_id), rank, None)
         for row in semantics.list_acceptance_outputs(mission.id):
@@ -997,6 +1000,7 @@ class AttemptJudgmentMixin(OrchestratorCore):
                 self._current_source_files(mission),
                 snapshot_refused=snapshot_refused,
             )
+            file_purposes = self._delivery_file_purposes(mission, tasks, base, tree)
             produced = []
             for item in tree:
                 artifact = item.artifact
@@ -1021,10 +1025,108 @@ class AttemptJudgmentMixin(OrchestratorCore):
                     str(row["path"]): list(row["superseded_task_ids"]) for row in superseded
                 },
                 snapshot_refused=snapshot_refused,
+                verification_only=file_purposes,
             )
         except (ArtifactConflict, ArtifactStoreError, BaseError) as error:
             logger.debug("change_set_failed", exc_info=True)
             return {"error": f"{type(error).__name__}: {error}"}
+
+    def _delivery_file_purposes(
+        self,
+        mission: Mission,
+        tasks: Sequence[Task],
+        base: Mapping[str, Any],
+        tree: Sequence[JudgmentFile],
+    ) -> dict[str, bool | None]:
+        """按全任务的写入路径归类；根结论只决定交付哪些文件。"""
+        purposes = {task.id: task.context.get("output_purpose") for task in tasks}
+        if not any(p in ("deliver", "verify") for p in purposes.values()):
+            return {}
+        writers: dict[str, set[str | None]] = defaultdict(set)
+        # 验收结果独立于尝试上的反向引用，修复前后的步骤都要保留。
+        result_ids = {task.accepted_result_id for task in tasks if task.accepted_result_id}
+        incomplete = False
+        for task in tasks:
+            purpose = purposes[task.id]
+            for attempt in self.store.list_attempts(task.id):
+                if attempt.result_id:
+                    result_ids.add(attempt.result_id)
+                elif result := self.store.find_result_for_attempt(attempt.id):
+                    result_ids.add(result.envelope.id)
+                # 可能写完就中断，或原样写回输入，产物清单不会总有这一笔。
+                if not attempt.agent_id:
+                    incomplete |= purpose != "verify"
+                    continue
+                pool = self.assembled.pools.get(attempt.runtime_profile_id)
+                try:
+                    uow = pool.runtime.uow if pool else None
+                    if uow is None or uow.read_agent_binding(attempt.agent_id) is None:
+                        incomplete |= purpose != "verify"
+                        continue
+                    effects = uow.list_effects_for_run(attempt.agent_id)
+                except (sqlite3.Error, OSError, ValueError, TypeError, RuntimeError):
+                    logger.debug("写工具回执不可读取", exc_info=True)
+                    incomplete |= purpose != "verify"
+                    continue
+                for effect in effects:
+                    if effect.tool_name != "workspace_write_file" or not isinstance(
+                        effect.arguments, Mapping
+                    ):
+                        continue
+                    path = effect.arguments.get("path")
+                    if isinstance(path, str):
+                        if effect.state == "succeeded":
+                            writers[Path(path).as_posix()].add(purpose)
+                        elif effect.state in ("handed_off", "partial", "unknown"):
+                            writers[Path(path).as_posix()].add(None)
+
+        accounted_artifacts = set()
+        for result_id in result_ids:
+            result = self.store.get_result(result_id)
+            if result is None:
+                incomplete = True
+                continue
+            owner = result.envelope.task_id
+            for path in (*result.snapshot_refused, *(result.snapshot_changed_paths or ())):
+                writers[path].add(purposes.get(owner))
+            if result.snapshot_changed_paths is not None:
+                # 快照已区分实际改动和只列为证据的原样输入。
+                accounted_artifacts.update((owner, key) for key in result.artifacts)
+            elif any(self.store.get_artifact(key) is None for key in result.artifacts):
+                incomplete = True
+
+        # 缺快照或来源对不上的产物，只能保留该路径的写回资格。
+        for artifact in self.store.list_mission_artifacts(mission.id):
+            if (artifact.task_id, artifact.id) not in accounted_artifacts:
+                writers[artifact.path].add(None)
+        for item in tree:
+            writers[item.path].update(purposes.get(step) for step in item.facts.merged_steps)
+
+        existing_keys = {
+            spelling_key(path)
+            for paths in (
+                self.assembled.workspaces.bases.manifest(base["commit"]),
+                base.get("withheld", {}),
+                (mission.final_report or {}).get("workspace_seed", {}),
+            )
+            for path in paths
+        }
+        # 用完整相对路径的拼写键归集写入，交付条目仍用原拼写。
+        writers_by_key: dict[str, set[str | None]] = defaultdict(set)
+        for path, declared in writers.items():
+            writers_by_key[spelling_key(path)].update(declared)
+        flags = {}
+        for path, exact_writers in writers.items():
+            key = spelling_key(path)
+            declared = writers_by_key[key]
+            if "deliver" in declared or (declared and key in existing_keys):
+                flags[path] = False
+            # 别名可以阻止跳过，只有别名证据不能把原本未知的条目判为纯验证。
+            elif exact_writers and declared == {"verify"} and not incomplete:
+                flags[path] = True
+            else:
+                flags[path] = None
+        return flags
 
     async def _evaluate_criteria(
         self, mission: Mission, tasks: Sequence[Task]
