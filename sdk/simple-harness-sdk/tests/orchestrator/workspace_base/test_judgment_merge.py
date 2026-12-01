@@ -55,6 +55,8 @@ def judge(
     blocked=False,
     execution_updates=None,
     prior_write=False,
+    missing_links=(),
+    extra_artifacts=(),
 ):
     manager = WorkspaceManager(tmp_path / "workspaces")
     target_dir = tmp_path / "target"
@@ -98,7 +100,7 @@ def judge(
                 id=task,
                 context={"output_purpose": purposes[n]} if n < len(purposes) else {},
                 accepted_artifacts=[key],
-                accepted_result_id=None,
+                accepted_result_id=f"result-{task}",
                 status="COMPLETED",
                 dependency_ids=[],
             )
@@ -190,26 +192,47 @@ def judge(
     def attempts(task_id):
         if task_id == "early":
             return [prior_attempt]
-        return [SimpleNamespace(agent_id=None, result_id=f"result-{task_id}")]
+        missing = task_id in missing_links
+        return [
+            SimpleNamespace(
+                id=f"attempt{task_id[1:]}",
+                agent_id=None if missing else task_id,
+                result_id=None if missing else f"result-{task_id}",
+                runtime_profile_id="pool",
+            )
+        ]
 
-    def result(key):
+    def stored_result(key):
         n = int(key.removeprefix("result-t"))
         artifact = artifacts[f"a{n}"]
         files = intent(artifact.attempt_id).config["attempt_execution"]["files"]
-        initial = files.get(artifact.path, {}).get("content_hash")
-        changed = (artifact.path,) if initial != artifact.content_hash else ()
-        return SimpleNamespace(snapshot_changed_paths=changed, snapshot_refused={})
+        changed = None
+        if files is not None:
+            initial = files.get(artifact.path, {}).get("content_hash")
+            changed = (artifact.path,) if initial != artifact.content_hash else ()
+        return SimpleNamespace(
+            envelope=SimpleNamespace(id=key, task_id=artifact.task_id, summary=""),
+            artifacts=(artifact.id,),
+            snapshot_changed_paths=changed,
+            snapshot_refused={},
+        )
 
     # 早前尝试已写入工作区，但回合在提交结果前中断。
     effects = SimpleNamespace(
         read_agent_binding=lambda _: prior_attempt,
-        list_effects_for_run=lambda _: [
-            SimpleNamespace(
-                tool_name="workspace_write_file", state="succeeded", arguments={"path": path}
-            )
-        ],
+        list_effects_for_run=lambda agent: (
+            [
+                SimpleNamespace(
+                    tool_name="workspace_write_file", state="succeeded", arguments={"path": path}
+                )
+            ]
+            if agent == "early"
+            else []
+        ),
     )
-    prior_attempt = SimpleNamespace(agent_id="early", runtime_profile_id="pool", result_id=None)
+    prior_attempt = SimpleNamespace(
+        id="early-attempt", agent_id="early", runtime_profile_id="pool", result_id=None
+    )
     if prior_write:
         tasks.append(
             SimpleNamespace(
@@ -233,7 +256,19 @@ def judge(
         store=SimpleNamespace(
             get_artifact=artifacts.get,
             get_intent_for_subject=intent,
-            get_result=result,
+            get_result=stored_result,
+            find_result_for_attempt=lambda attempt: (
+                None
+                if attempt == "early-attempt"
+                else stored_result("result-t" + attempt.removeprefix("attempt"))
+            ),
+            list_mission_artifacts=lambda _: [
+                *artifacts.values(),
+                *(
+                    replace(artifacts["a0"], id="detached", task_id="unknown", path=p)
+                    for p in extra_artifacts
+                ),
+            ],
             list_attempts=attempts,
         ),
         commit=commit,
@@ -425,6 +460,37 @@ def test_new_path_accounts_for_all_steps(
 ):
     _, _, entries = judge(tmp_path, monkeypatch, {}, versions, purposes=purposes, adopted=adopted)
     assert entries[PATH]["task_id"] == f"t{adopted[0]}"
+    assert entries[PATH]["verification_only"] is expected
+
+
+@pytest.mark.parametrize(("other_purpose", "expected"), [("deliver", False), (None, None)])
+def test_accepted_writer_survives_missing_attempt_links(
+    tmp_path, monkeypatch, other_purpose, expected
+):
+    _, _, entries = judge(
+        tmp_path,
+        monkeypatch,
+        {},
+        [LEFT, LEFT],
+        adopted=[0],
+        purposes=("verify", other_purpose),
+        missing_links=("t1",),
+    )
+    assert entries[PATH]["verification_only"] is expected
+
+
+@pytest.mark.parametrize(("unattributed_path", "expected"), [(PATH, None), ("other.md", True)])
+def test_artifact_without_a_result_only_affects_its_path(
+    tmp_path, monkeypatch, unattributed_path, expected
+):
+    _, _, entries = judge(
+        tmp_path,
+        monkeypatch,
+        {},
+        [LEFT],
+        purposes=("verify",),
+        extra_artifacts=(unattributed_path,),
+    )
     assert entries[PATH]["verification_only"] is expected
 
 

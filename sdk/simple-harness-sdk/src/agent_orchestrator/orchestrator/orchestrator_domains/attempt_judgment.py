@@ -1000,7 +1000,7 @@ class AttemptJudgmentMixin(OrchestratorCore):
                 self._current_source_files(mission),
                 snapshot_refused=snapshot_refused,
             )
-            file_purposes = self._delivery_file_purposes(mission, tasks, base)
+            file_purposes = self._delivery_file_purposes(mission, tasks, base, tree)
             produced = []
             for item in tree:
                 artifact = item.artifact
@@ -1032,37 +1032,30 @@ class AttemptJudgmentMixin(OrchestratorCore):
             return {"error": f"{type(error).__name__}: {error}"}
 
     def _delivery_file_purposes(
-        self, mission: Mission, tasks: Sequence[Task], base: Mapping[str, Any]
+        self,
+        mission: Mission,
+        tasks: Sequence[Task],
+        base: Mapping[str, Any],
+        tree: Sequence[JudgmentFile],
     ) -> dict[str, bool | None]:
         """按全任务的写入路径归类；根结论只决定交付哪些文件。"""
         purposes = {task.id: task.context.get("output_purpose") for task in tasks}
         if not any(p in ("deliver", "verify") for p in purposes.values()):
             return {}
         writers: dict[str, set[str | None]] = defaultdict(set)
+        # 验收结果独立于尝试上的反向引用，修复前后的步骤都要保留。
+        result_ids = {task.accepted_result_id for task in tasks if task.accepted_result_id}
         incomplete = False
         for task in tasks:
             purpose = purposes[task.id]
             for attempt in self.store.list_attempts(task.id):
                 if attempt.result_id:
-                    result = self.store.get_result(attempt.result_id)
-                    if result is None:
-                        incomplete = True
-                    else:
-                        for path in (
-                            *result.snapshot_refused,
-                            *(result.snapshot_changed_paths or ()),
-                        ):
-                            writers[path].add(purpose)
-                        if result.snapshot_changed_paths is None:
-                            # 旧快照只列产物，无法区分改动与列出的原样输入。
-                            for key in result.artifacts:
-                                artifact = self.store.get_artifact(key)
-                                if artifact is not None:
-                                    writers[artifact.path].add(None)
-                                else:
-                                    incomplete = True
+                    result_ids.add(attempt.result_id)
+                elif result := self.store.find_result_for_attempt(attempt.id):
+                    result_ids.add(result.envelope.id)
                 # 可能写完就中断，或原样写回输入，产物清单不会总有这一笔。
                 if not attempt.agent_id:
+                    incomplete |= purpose != "verify"
                     continue
                 pool = self.assembled.pools.get(attempt.runtime_profile_id)
                 try:
@@ -1086,6 +1079,29 @@ class AttemptJudgmentMixin(OrchestratorCore):
                             writers[Path(path).as_posix()].add(purpose)
                         elif effect.state in ("handed_off", "partial", "unknown"):
                             writers[Path(path).as_posix()].add(None)
+
+        accounted_artifacts = set()
+        for result_id in result_ids:
+            result = self.store.get_result(result_id)
+            if result is None:
+                incomplete = True
+                continue
+            owner = result.envelope.task_id
+            for path in (*result.snapshot_refused, *(result.snapshot_changed_paths or ())):
+                writers[path].add(purposes.get(owner))
+            if result.snapshot_changed_paths is not None:
+                # 快照已区分实际改动和只列为证据的原样输入。
+                accounted_artifacts.update((owner, key) for key in result.artifacts)
+            elif any(self.store.get_artifact(key) is None for key in result.artifacts):
+                incomplete = True
+
+        # 缺快照或来源对不上的产物，只能保留该路径的写回资格。
+        for artifact in self.store.list_mission_artifacts(mission.id):
+            if (artifact.task_id, artifact.id) not in accounted_artifacts:
+                writers[artifact.path].add(None)
+        for item in tree:
+            for step in item.facts.merged_steps:
+                writers[item.path].add(purposes.get(step))
 
         existing = (
             set(self.assembled.workspaces.bases.manifest(base["commit"]))
