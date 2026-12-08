@@ -155,8 +155,15 @@ class AttemptDispatchMixin(OrchestratorCore):
                 agent_id=agent_id, input_id=claimed.input_id
             )
             self._fault("after_agent_created", claimed.kind)
+            profile_id = self.profile_of(claimed)
+            database = self.assembled.pool(profile_id).execution_db
+            root = self._config.data_root or self._config.evidence_root
             claimed = self.commit.record_agent_created(
-                claimed.intent_id, agent_id=agent_id, expected_turn_id=expected
+                claimed.intent_id,
+                agent_id=agent_id,
+                expected_turn_id=expected,
+                store_id=database.resolve().relative_to(root.resolve()).as_posix(),
+                profile_id=profile_id,
             )
             if claimed.kind == "critic" or self._assured_review_intent(claimed):
                 self._bind_critic(agent_id, config)

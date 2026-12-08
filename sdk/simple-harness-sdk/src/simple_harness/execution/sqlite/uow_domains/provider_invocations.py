@@ -9,11 +9,19 @@ import hashlib
 import json
 import sqlite3
 import time
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, cast
 
 from simple_harness.contracts import JsonValue, RequestId, RunId, canonical_json
-from simple_harness.execution.budget import BudgetCharge, BudgetPolicy, BudgetSnapshot
+from simple_harness.execution.admission_audit import AdmissionAudit
+from simple_harness.execution.budget import (
+    BudgetCharge,
+    BudgetExceededError,
+    BudgetPolicy,
+    BudgetSnapshot,
+    BudgetUnknownError,
+)
 from simple_harness.execution.context_authority import (
     ProviderProjectionReceipt,
     ToolCatalogSnapshot,
@@ -293,6 +301,28 @@ class ProviderInvocationMixin(ExecutionUnitOfWorkCore, ProviderAccountingMixin):
         ).fetchall()
         return tuple(_provider_projection_receipt(row) for row in rows)
 
+    @contextmanager
+    def _claim_budget_boundary(self, record: ProviderInvocationRecord) -> Iterator[None]:
+        # 拒绝须经过原事务回滚后单独落账，保留原准入快照，不能事后重算余额。
+        try:
+            yield
+        except (BudgetExceededError, BudgetUnknownError) as error:
+            AdmissionAudit(
+                self.database,
+                record,
+                "sdk_budget",
+                read_request_max_output_tokens(
+                    self.database, record.request_ref, record.request_fingerprint
+                ),
+            ).write(
+                "denied",
+                str(error.code),
+                dimension="billing_currency_micros",
+                requested=record.budget_charge.amount_micros,
+                remaining=error.remaining_micros,
+            )
+            raise
+
     def claim_provider_invocation(
         self,
         record: ProviderInvocationRecord,
@@ -302,7 +332,10 @@ class ProviderInvocationMixin(ExecutionUnitOfWorkCore, ProviderAccountingMixin):
         context_use_grant=None,
     ) -> ProviderInvocationRecord:
 
-        with self.database.transaction() as connection:
+        with (
+            self._claim_budget_boundary(record),
+            self.database.transaction() as connection,
+        ):
             existing_row = connection.execute(
                 "SELECT * FROM provider_invocations WHERE run_id = ? AND request_id = ?",
                 (record.run_id.value, record.request_id.value),
@@ -917,7 +950,11 @@ class ProviderInvocationMixin(ExecutionUnitOfWorkCore, ProviderAccountingMixin):
                 original = self.read_provider_invocation(invocation_id)
                 assert original is not None
                 receipt = self.read_provider_accounting_receipt(invocation_id)
-                record = original if receipt is None else effective_accounting(original, receipt)
+                record = (
+                    original
+                    if receipt is None
+                    else effective_accounting(original, receipt, self._accounting_leaf(original))
+                )
                 amount = record.budget_charge.amount_micros
                 in_flight = record.state in {
                     ProviderInvocationState.CLAIMED,

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
-import math
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import cast
@@ -64,6 +64,12 @@ class BudgetCharge:
     def unknown(cls) -> BudgetCharge:
         return cls(BudgetChargeKind.UNKNOWN, None)
 
+    @classmethod
+    def from_physical_cost(cls, cost: Mapping) -> BudgetCharge:
+        if cost.get("source") == "sdk_frozen_price":
+            return cls(BudgetChargeKind.TRUSTED_USAGE, cost["amount_micros"], cost["snapshot_id"])
+        return cls.unknown()
+
     def to_json(self) -> dict[str, str | int | None]:
         return {
             "kind": self.kind.value,
@@ -99,7 +105,8 @@ class BudgetSnapshot:
 
 
 class BudgetExceededError(HarnessError):
-    def __init__(self) -> None:
+    def __init__(self, remaining_micros: int | None = None) -> None:
+        self.remaining_micros = remaining_micros
         super().__init__(
             "provider_budget_exceeded",
             "Provider budget limit reached.",
@@ -108,7 +115,8 @@ class BudgetExceededError(HarnessError):
 
 
 class BudgetUnknownError(HarnessError):
-    def __init__(self) -> None:
+    def __init__(self, remaining_micros: int | None = None) -> None:
+        self.remaining_micros = remaining_micros
         super().__init__(
             "provider_budget_unknown",
             "Provider cost is unknown; further invocation was refused.",
@@ -134,6 +142,11 @@ class BudgetPolicy:
             raise ValueError("hard caps must refuse unknown provider cost")
 
     def authorize(self, snapshot: BudgetSnapshot, *, reservation_micros: int | None) -> None:
+        remaining = (
+            None
+            if self.hard_cap_micros is None
+            else self.hard_cap_micros - snapshot.committed_micros - snapshot.reserved_micros
+        )
         if self.refuse_on_unknown and snapshot.has_unknown_charge:
             logger.warning(
                 "budget.refused_on_unknown",
@@ -143,17 +156,14 @@ class BudgetPolicy:
                     "hard_cap_micros": self.hard_cap_micros,
                 },
             )
-            raise BudgetUnknownError()
+            raise BudgetUnknownError(remaining)
         if reservation_micros is None:
             if self.hard_cap_micros is not None:
-                raise BudgetUnknownError()
+                raise BudgetUnknownError(remaining)
             return
         if isinstance(reservation_micros, bool) or reservation_micros < 0:
             raise ValueError("reservation_micros must be non-negative or None")
-        if self.hard_cap_micros is not None and (
-            snapshot.committed_micros + snapshot.reserved_micros + reservation_micros
-            > self.hard_cap_micros
-        ):
+        if remaining is not None and reservation_micros > remaining:
             logger.warning(
                 "budget.exceeded",
                 extra={
@@ -163,7 +173,7 @@ class BudgetPolicy:
                     "hard_cap_micros": self.hard_cap_micros,
                 },
             )
-            raise BudgetExceededError()
+            raise BudgetExceededError(remaining)
 
 
 @dataclass(frozen=True, slots=True)
@@ -181,6 +191,7 @@ class FrozenPriceEstimator:
     fixed_request_overhead_tokens: int = 0
     per_message_overhead_tokens: int = 0
     per_tool_overhead_tokens: int = 0
+    admission_placeholder: bool = False
 
     def __post_init__(self) -> None:
         if not self.snapshot_id.strip() or not self.pricing_key.strip():
@@ -198,7 +209,7 @@ class FrozenPriceEstimator:
 
     @staticmethod
     def _priced(tokens: int, rate: int) -> int:
-        return math.ceil(tokens * rate / 1_000_000)
+        return (tokens * rate + 999_999) // 1_000_000
 
     def snapshot_json(self) -> dict[str, JsonValue]:
         return {
@@ -210,6 +221,7 @@ class FrozenPriceEstimator:
             "fixed_request_overhead_tokens": self.fixed_request_overhead_tokens,
             "per_message_overhead_tokens": self.per_message_overhead_tokens,
             "per_tool_overhead_tokens": self.per_tool_overhead_tokens,
+            **({"admission_placeholder": True} if self.admission_placeholder else {}),
         }
 
     @property
@@ -226,7 +238,9 @@ class FrozenPriceEstimator:
             usage.input_tokens, self.input_micros_per_million_tokens
         ) + self._priced(usage.output_tokens, self.output_micros_per_million_tokens)
         return BudgetCharge(
-            BudgetChargeKind.TRUSTED_USAGE,
+            BudgetChargeKind.ESTIMATED_UPPER_BOUND
+            if self.admission_placeholder
+            else BudgetChargeKind.TRUSTED_USAGE,
             amount,
             self.snapshot_id,
         )
@@ -273,6 +287,57 @@ class FrozenPriceEstimator:
             amount,
             self.snapshot_id,
         )
+
+
+def physical_cost(
+    snapshot: Mapping | None,
+    snapshot_digest: str | None,
+    frozen_target: Mapping,
+    actual_target: Mapping,
+    requested_model: str | None,
+    reported_model: str | None,
+    usage: object,
+) -> dict[str, JsonValue]:
+    # 普通 Agent 的默认零价只供旧准入协议使用，不能作为已知价格出现在审计中。
+    if (
+        not snapshot
+        or snapshot.get("admission_placeholder")
+        or snapshot.get("protocol") != "simple-harness-price-estimator-v1"
+    ):
+        return {"amount_micros": None, "source": "unknown", "reason": "price_unavailable"}
+    price: dict[str, JsonValue] = {
+        "pricing_key": snapshot["pricing_key"],
+        "snapshot_id": snapshot["snapshot_id"],
+        "snapshot_digest": snapshot_digest,
+        "unit": "billing_currency_micros",
+        "currency": None,
+        "input_micros_per_million_tokens": snapshot["input_micros_per_million_tokens"],
+        "output_micros_per_million_tokens": snapshot["output_micros_per_million_tokens"],
+    }
+    if (
+        actual_target != frozen_target
+        or requested_model != frozen_target.get("model")
+        or reported_model != requested_model
+        or actual_target.get("pricing_key") != snapshot["pricing_key"]
+    ):
+        return {**price, "amount_micros": None, "source": "unknown", "reason": "model_mismatch"}
+    if not isinstance(usage, dict) or not all(
+        type(usage.get(k)) is int and cast(int, usage[k]) >= 0
+        for k in ("input_tokens", "output_tokens")
+    ):
+        return {**price, "amount_micros": None, "source": "unknown", "reason": "usage_unknown"}
+    amount = FrozenPriceEstimator._priced(
+        cast(int, usage["input_tokens"]), snapshot["input_micros_per_million_tokens"]
+    )
+    amount += FrozenPriceEstimator._priced(
+        cast(int, usage["output_tokens"]), snapshot["output_micros_per_million_tokens"]
+    )
+    return {
+        **price,
+        "source": "sdk_frozen_price",
+        "rule": "ceil_each_per_million",
+        "amount_micros": amount,
+    }
 
 
 def budget_policy_fingerprint(policy: BudgetPolicy, estimator: FrozenPriceEstimator | None) -> str:

@@ -1,4 +1,6 @@
-最后更新：2026-12-09（`sdk/audit-export` 工作区源码，审计导出单元 3）。
+最后更新：2026-12-09（`sdk/audit-export`，审计导出单元 4）。
+
+SDK 源码使用第 2 版数据根与第 50 版任务库。运行审计补齐执行库相对路径、引擎回合、实际角色、压缩引用和准入状态。物理费用复用冻结价格；缺模型或价格证据时保留未知。当前工作树的部署清单按 wheel 实际文件生成，正式发布门仍为 `NOT_RUN`。[SDK 架构与验证](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)
 
 SDK 的 `ToolContext.report_output_part()` 与编排层 `ToolCallContext.report_output_part()` 将增量绑定到当前工具调用及其尝试。一次性工具在返回处自动采集。普通效果的原值与公开全文相同时共用一个内容引用，原值含凭据时分开保存私有原值和脱敏投影。本工作树的候选部署清单含 872 个源码条目。[SDK 编排边界与验收证据](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)
 

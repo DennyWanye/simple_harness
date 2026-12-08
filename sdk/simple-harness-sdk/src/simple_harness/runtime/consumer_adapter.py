@@ -424,7 +424,9 @@ async def _build_consumer_runtime(
 
     # Build provider coordinator
     provider_adapter = _ConsumerProviderAdapter(ports.provider, ports.model)
-    estimator = ports.policies.estimator or FrozenPriceEstimator("consumer-v1", "consumer", 0, 0)
+    estimator = ports.policies.estimator or FrozenPriceEstimator(
+        "consumer-v1", "consumer", 0, 0, admission_placeholder=True
+    )
     budget_policy = ports.policies.budget_policy
     provider_coordinator = ProviderInvocationCoordinator(
         uow=uow,

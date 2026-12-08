@@ -97,6 +97,14 @@ def attempt_run_key(default_run_id: str) -> tuple[object, str]:
     return getattr(database, "path", id(scope.writer)), scope.run_id
 
 
+def current_handoff_record():
+    # 无外部 guard 的 Agent 在 SDK 交接之后才等线路槽；从调用作用域取得确切交接编号。
+    scope = _invocation.get()
+    if scope is None:
+        return None
+    return scope.writer.read_provider_invocation(scope.invocation_id)
+
+
 def last_attempt_id() -> int | None:
     return _last.get()
 

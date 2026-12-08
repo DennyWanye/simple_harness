@@ -5,10 +5,10 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
 
-from simple_harness.contracts import canonical_json
+from simple_harness.contracts import JsonValue, canonical_json
 from simple_harness.providers import (
     ProviderAccountingIdentity,
     ProviderAccountingObservation,
@@ -16,7 +16,7 @@ from simple_harness.providers import (
     ProviderUsage,
 )
 
-from .budget import BudgetCharge, FrozenPriceEstimator
+from .budget import BudgetCharge, FrozenPriceEstimator, physical_cost
 from .provider_invocations import ProviderInvocationRecord, ProviderInvocationState
 from .uow import UnitOfWorkConflict
 
@@ -39,8 +39,18 @@ def needs_accounting(record: ProviderInvocationRecord) -> bool:
     return values is None
 
 
+@dataclass(frozen=True)
+class AccountingLeaf:
+    attempt_id: int
+    target: Mapping
+    requested_model: str | None
+    reported_model: str | None
+
+
 def accounting_payload(
-    record: ProviderInvocationRecord, observation: ProviderAccountingObservation
+    record: ProviderInvocationRecord,
+    observation: ProviderAccountingObservation,
+    leaf: AccountingLeaf | None = None,
 ):
     if not isinstance(observation, ProviderAccountingObservation):
         raise TypeError("accounting requires typed observation")
@@ -52,6 +62,11 @@ def accounting_payload(
         raise UnitOfWorkConflict("provider accounting requires terminal missing usage")
     snapshot = record.estimator_snapshot
     charge = BudgetCharge.unknown()
+    cost: dict[str, JsonValue] = {
+        "amount_micros": None,
+        "source": "unknown",
+        "reason": "physical_identity_unknown",
+    }
     if snapshot is not None:
         if not isinstance(snapshot, Mapping):
             raise UnitOfWorkConflict("provider accounting frozen price is invalid")
@@ -62,18 +77,36 @@ def accounting_payload(
         if estimator.snapshot_digest != record.estimator_digest:
             raise UnitOfWorkConflict("provider accounting frozen price digest differs")
         estimator.bind(record.target)
-        charge = estimator.charge_usage(observation.usage)
+        if estimator.admission_placeholder:
+            # 准入占位值仍维持既有额度语义；实际费用在独立 cost 字段保持 unknown。
+            charge = estimator.charge_usage(observation.usage)
+    if leaf is not None:
+        cost = physical_cost(
+            snapshot,
+            record.estimator_digest,
+            asdict(record.target),
+            leaf.target,
+            leaf.requested_model,
+            leaf.reported_model,
+            asdict(observation.usage),
+        )
+        if cost.get("source") == "sdk_frozen_price":
+            charge = BudgetCharge.from_physical_cost(cost)
     payload = dict(
         schema_version=1,
         identity=observation.identity.to_json(),
         evidence_ref=observation.evidence_ref,
         usage=asdict(observation.usage),
         budget=charge.to_json(),
+        physical_attempt_id=leaf.attempt_id if leaf is not None else None,
+        cost=cost,
     )
     return {**payload, "receipt_hash": sha256(canonical_json(payload).encode()).hexdigest()}
 
 
-def effective_accounting(record: ProviderInvocationRecord, payload) -> ProviderInvocationRecord:
+def effective_accounting(
+    record: ProviderInvocationRecord, payload, leaf: AccountingLeaf | None = None
+) -> ProviderInvocationRecord:
     """Validate the receipt against raw identity/price, then expose effective facts.
 
     No raw row field changes: response, execution state/version, request and
@@ -86,7 +119,7 @@ def effective_accounting(record: ProviderInvocationRecord, payload) -> ProviderI
             payload["evidence_ref"],
             ProviderUsage(**payload["usage"]),
         )
-        expected = accounting_payload(record, observation)
+        expected = accounting_payload(record, observation, leaf)
         if canonical_json(expected) != canonical_json(payload):
             raise UnitOfWorkConflict("provider accounting receipt content differs")
     except (KeyError, TypeError, ValueError) as exc:

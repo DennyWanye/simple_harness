@@ -20,10 +20,11 @@ import sqlite3
 from dataclasses import replace
 
 from simple_harness.contracts import JsonValue, Message, MessageRole
+from simple_harness.execution.admission_audit import AdmissionAudit
 from simple_harness.execution.response_objects import read_replay_continuation
 from simple_harness.execution.sqlite.database import Database
 from simple_harness.providers import ProviderRequest, ProviderResponse
-from simple_harness.providers.attempts import invoke_provider
+from simple_harness.providers.attempts import current_handoff_record, invoke_provider
 from simple_harness.providers.base import (
     PROVIDER_REASONING_KEY,
     ProviderContinuationCapability,
@@ -274,6 +275,7 @@ class AgentProviderWire:
         self._guard = request_guard
         self._replay_reasoning = replays_reasoning(inner)
         self._requests_prepared = requests_prepared
+        self._slot_limit = max_concurrent
         self._semaphore = None if max_concurrent is None else asyncio.Semaphore(max_concurrent)
         self.fallback_total = 0
         self.last_request: ProviderRequest | None = None
@@ -323,8 +325,33 @@ class AgentProviderWire:
         if self._semaphore is None:
             response = await self._invoke_counted(wire_request, cancel=cancel)
         else:
-            async with self._semaphore:  # FIFO across Agents (BA35)
+            record = current_handoff_record()
+            audit = (
+                None
+                if record is None
+                else AdmissionAudit(
+                    self._database,
+                    record,
+                    "agent_wire",
+                    wire_request.max_output_tokens,
+                    handoff_ordinal=record.handoff_attempt,
+                    slot_limit=self._slot_limit,
+                )
+            )
+            if audit is not None and self._semaphore.locked():
+                audit.wait()
+            try:
+                await self._semaphore.acquire()
+            except asyncio.CancelledError:
+                if audit is not None:
+                    audit.write("denied", "cancelled")
+                raise
+            try:
+                if audit is not None:
+                    audit.write("granted", "slot_available")
                 response = await self._invoke_counted(wire_request, cancel=cancel)
+            finally:
+                self._semaphore.release()
         if _is_empty_final(response):
             finish = getattr(response, "finish_reason", None)
             usage = getattr(response, "usage", None)

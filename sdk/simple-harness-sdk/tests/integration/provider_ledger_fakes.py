@@ -5,11 +5,11 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-from dataclasses import replace
+from dataclasses import asdict, replace
 
 from simple_harness.contracts import JsonValue, RunId
 from simple_harness.contracts.messages import Message, MessageRole
-from simple_harness.execution.budget import BudgetSnapshot
+from simple_harness.execution.budget import BudgetCharge, BudgetSnapshot, physical_cost
 from simple_harness.execution.provider_invocations import (
     ProviderInvocationRecord,
     ProviderInvocationState,
@@ -64,6 +64,22 @@ class FakeProviderInvocationUnitOfWork(InMemoryProviderRequests):
             dict(fields, invocation_id=invocation_id, handoff_attempt=handoff_attempt)
         )
         return len(self.attempts)
+
+    def latest_attempt_charge(self, invocation_id, handoff_attempt):
+        record = self.records[invocation_id]
+        for row in reversed(self.attempts):
+            if row["invocation_id"] == invocation_id and row["handoff_attempt"] == handoff_attempt:
+                cost = physical_cost(
+                    record.estimator_snapshot,
+                    record.estimator_digest,
+                    asdict(record.target),
+                    row["target"],
+                    row["requested_model"],
+                    row.get("reported_model"),
+                    row.get("usage"),
+                )
+                return BudgetCharge.from_physical_cost(cost)
+        return BudgetCharge.unknown()
 
     def latest_attempt_target(self, invocation_id, handoff_attempt):
         for row in reversed(self.attempts):

@@ -119,7 +119,7 @@ def test_replacement_survives_host_restart_and_happens_once(tmp_path):
     _run(case())
 
 
-def test_stop_does_not_touch_a_running_delegation(tmp_path):
+def test_stop_does_not_touch_a_running_delegation(tmp_path, recovery_owner_identity):
     """停止一句闲聊不影响同会话里在跑的后台任务：任务照常进收件箱。"""
 
     from agent_orchestrator.host import Session

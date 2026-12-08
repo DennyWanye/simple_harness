@@ -10,7 +10,7 @@ import tempfile
 from pathlib import Path
 from uuid import UUID, uuid4
 
-DATA_ROOT_VERSION = 1
+DATA_ROOT_VERSION = 2
 _MARKER = ".simple-harness-root.json"
 _TEMP_PREFIX = _MARKER + ".tmp-"
 

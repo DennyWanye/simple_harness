@@ -253,6 +253,14 @@ class ActionTools:
             return
         with nullcontext() if root_store.connection.in_transaction else root_store.transaction():
             if root_store.get("action_followups", input_id) is None:
+                if row["state"] == "approved":
+                    root_store.link(
+                        "authorized_by",
+                        input_id,
+                        row["request_id"],
+                        source_session_id=self.session.session_id,
+                        target_session_id=root_store.session_id,
+                    )
                 root_store.put(
                     "action_followups",
                     input_id,

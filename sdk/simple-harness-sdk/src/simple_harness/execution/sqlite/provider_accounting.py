@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 
 from simple_harness.execution.provider_accounting import (
     ACCOUNTING_KIND,
+    AccountingLeaf,
     accounting_event_id,
     accounting_payload,
     effective_accounting,
@@ -33,6 +34,18 @@ class ProviderAccountingMixin:
         ) -> ProviderInvocationRecord | None: ...
         def _insert_event(self, connection, *, event_id, run_id, kind, payload, now) -> None: ...
 
+    def _accounting_leaf(self, record: ProviderInvocationRecord) -> AccountingLeaf | None:
+        # 迟到回执只给逻辑交接身份。一次交接有多个物理尝试时不能猜其中哪次产生费用。
+        rows = self.database.connection.execute(
+            "SELECT attempt_id,target_json,requested_model,reported_model FROM provider_attempts "
+            "WHERE invocation_id=? AND handoff_attempt=? LIMIT 2",
+            (record.invocation_id, record.handoff_attempt),
+        ).fetchall()
+        if len(rows) != 1:
+            return None
+        attempt_id, target, requested, reported = rows[0]
+        return AccountingLeaf(attempt_id, json.loads(target), requested, reported)
+
     def read_provider_accounting_receipt(self, invocation_id: str):
         original = self.read_provider_invocation(invocation_id)
         if original is None:
@@ -47,7 +60,7 @@ class ProviderAccountingMixin:
             raise UnitOfWorkConflict("provider accounting event identity collision")
         try:
             payload = json.loads(row["payload_json"])
-            effective_accounting(original, payload)
+            effective_accounting(original, payload, self._accounting_leaf(original))
         except (TypeError, ValueError) as exc:
             raise UnitOfWorkConflict("provider accounting event payload is invalid") from exc
         return payload
@@ -59,7 +72,32 @@ class ProviderAccountingMixin:
         if original is None:
             return None
         payload = self.read_provider_accounting_receipt(invocation_id)
-        return original if payload is None else effective_accounting(original, payload)
+        return (
+            original
+            if payload is None
+            else effective_accounting(original, payload, self._accounting_leaf(original))
+        )
+
+    def effective_invocations_for_turns(
+        self, engine_turn_ids: list[str]
+    ) -> tuple[ProviderInvocationRecord, ...]:
+        if not engine_turn_ids:
+            return ()
+        placeholders = ",".join("?" for _ in engine_turn_ids)
+        with self.database.transaction(read_only=True) as connection:
+            rows = connection.execute(
+                "SELECT invocation_id FROM provider_invocations "
+                f"WHERE engine_turn_id IN ({placeholders})"
+                " AND handoff_attempt > 0 ORDER BY claimed_at, invocation_id",
+                engine_turn_ids,
+            ).fetchall()
+            records = []
+            for (invocation_id,) in rows:
+                record = self.read_effective_provider_invocation(invocation_id)
+                if record is None:
+                    raise UnitOfWorkNotFound(invocation_id)
+                records.append(record)
+            return tuple(records)
 
     def list_pending_provider_accounting(self) -> tuple[ProviderInvocationRecord, ...]:
         rows = self.database.connection.execute(
@@ -87,7 +125,7 @@ class ProviderAccountingMixin:
     ):
         if isinstance(now, bool) or not math.isfinite(now) or now < 0:
             raise ValueError("accounting receipt time must be finite and nonnegative")
-        payload = accounting_payload(record, observation)
+        payload = accounting_payload(record, observation, self._accounting_leaf(record))
         with self.database.transaction() as connection:
             current = self.read_provider_invocation(record.invocation_id)
             if current is None:

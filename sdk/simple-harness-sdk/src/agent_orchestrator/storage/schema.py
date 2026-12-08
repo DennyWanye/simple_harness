@@ -14,6 +14,9 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass
+from pathlib import Path
+
+from .chat_turn_bindings import DDL as CHAT_TURN_DDL
 
 from ..governance.budget_tail_schema import DDL as DDL_V13
 from ..governance.mission_system_tail_schema import DDL as DDL_V15
@@ -1649,6 +1652,22 @@ ALTER TABLE budget_reservations ADD COLUMN reserved_search_calls INTEGER NOT NUL
 ALTER TABLE budget_reservations ADD COLUMN settled_search_calls INTEGER;
 """
 
+# 创建执行者之前可能崩溃，此时没有已确认的物理库绑定。历史缺失也保留为空。
+DDL_V49 = """
+ALTER TABLE dispatch_intents ADD COLUMN role TEXT;
+ALTER TABLE dispatch_intents ADD COLUMN store_id TEXT;
+ALTER TABLE dispatch_intents ADD COLUMN profile_id TEXT;
+CREATE TRIGGER dispatch_binding_fixed BEFORE UPDATE ON dispatch_intents
+WHEN OLD.store_id IS NOT NULL AND (
+ NEW.store_id IS NOT OLD.store_id OR NEW.profile_id IS NOT OLD.profile_id OR
+ NEW.agent_id IS NOT OLD.agent_id OR NEW.expected_turn_id IS NOT OLD.expected_turn_id OR
+ NEW.role IS NOT OLD.role)
+BEGIN SELECT RAISE(ABORT, 'dispatch execution binding is immutable'); END;
+CREATE TRIGGER dispatch_binding_no_delete BEFORE DELETE ON dispatch_intents
+WHEN OLD.store_id IS NOT NULL
+BEGIN SELECT RAISE(ABORT, 'dispatch execution binding is immutable'); END;
+"""
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, "orchestrator-step02", DDL_V1),
     Migration(2, "orchestrator-step04", DDL_V2),
@@ -1698,6 +1717,13 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(46, "orchestrator-recovery-protocol-and-sandbox-identity", DDL_V46),
     Migration(47, "orchestrator-drop-assurance-dependency-index", DDL_V47),
     Migration(48, "orchestrator-budget-agents-and-search-calls", DDL_V48),
+    Migration(49, "orchestrator-dispatch-store-binding", DDL_V49),
+    Migration(
+        50,
+        "orchestrator-budget-reservation-denials",
+        Path(__file__).with_name("budget_reservation_denials_v50.sql").read_text(encoding="utf-8")
+        + CHAT_TURN_DDL,
+    ),
 )
 SCHEMA_VERSION = MIGRATIONS[-1].version
 SCHEMA_NAME = MIGRATIONS[-1].name

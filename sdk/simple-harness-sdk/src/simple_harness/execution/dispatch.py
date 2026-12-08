@@ -56,6 +56,7 @@ from simple_harness.providers.base import (
 )
 from simple_harness.providers.reasoning import project_response
 
+from .admission_audit import AdmissionAudit
 from .budget import (
     BudgetCharge,
     BudgetPolicy,
@@ -64,7 +65,7 @@ from .budget import (
     budget_policy_fingerprint,
 )
 from .context_use import ProviderContextUseAttemptV1, ProviderContextUseGrantV1, _text
-from .provider_admission import ProviderAdmissionPort
+from .provider_admission import ProviderAdmissionDenied, ProviderAdmissionPort
 from .provider_invocations import (
     ProviderInvocationRecord,
     ProviderInvocationState,
@@ -105,6 +106,8 @@ class ProviderInvocationUnitOfWork(Protocol):
     ) -> ProviderInvocationRecord: ...
 
     def read_provider_invocation(self, invocation_id: str) -> ProviderInvocationRecord | None: ...
+
+    def latest_attempt_charge(self, invocation_id: str, handoff_attempt: int) -> BudgetCharge: ...
 
     def latest_attempt_target(
         self, invocation_id: str, handoff_attempt: int
@@ -640,10 +643,25 @@ class ProviderInvocationCoordinator:
             request if self._request_preparer is None else self._request_preparer(request)
         )
         capacity = getattr(binding.provider, "deployment_capacity", None)
+        capacity_audit = None
         if capacity is not None:
             capacity.recover(self._uow)
+            database = getattr(self._uow, "database", None)
+            if database is not None:
+                capacity_audit = AdmissionAudit(
+                    database,
+                    record,
+                    "deployment_capacity",
+                    wire_request.max_output_tokens,
+                    slot_limit=capacity.ledger.max_slots,
+                )
         async with (
-            capacity.guard(wire_request, cancel=cancel, key=capacity.record_key(self._uow, record))
+            capacity.guard(
+                wire_request,
+                cancel=cancel,
+                key=capacity.record_key(self._uow, record),
+                audit=capacity_audit,
+            )
             if capacity is not None
             else nullcontext(None)
         ) as capacity_handle:
@@ -698,6 +716,14 @@ class ProviderInvocationCoordinator:
                         execution_lease=execution_lease,
                         workflow_lease=workflow_lease,
                     )
+            except ProviderAdmissionDenied as error:
+                # 已拿到名额，但交接前的取消或权限栅栏拒绝，仍是一次未出站的状态变化。
+                database = getattr(self._uow, "database", None)
+                if database is not None:
+                    AdmissionAudit(
+                        database, record, "handoff", wire_request.max_output_tokens
+                    ).write("denied", error.admission_detail.reason_code)
+                raise
             except ValueError as exc:
                 current = self._uow.read_provider_invocation(record.invocation_id)
                 if current is not None and current.state is ProviderInvocationState.HANDED_OFF:
@@ -731,21 +757,28 @@ class ProviderInvocationCoordinator:
                 # its observed usage for the next admission and eventual import.
                 detail = getattr(exc, "detail", None)
                 observed = detail.get("usage") if isinstance(detail, Mapping) else None
+                failed_charge = self._uow.latest_attempt_charge(
+                    handed_off.invocation_id, handed_off.handoff_attempt
+                )
                 if isinstance(observed, Mapping):
-                    usage = ProviderUsage(
-                        input_tokens=observed["input_tokens"],
-                        output_tokens=observed["output_tokens"],
-                        total_tokens=observed["total_tokens"],
-                        reasoning_tokens=observed.get("reasoning_tokens"),
-                    )
-                    failed_charge = (
-                        binding.estimator.charge_usage(usage)
-                        if binding.estimator is not None
-                        else BudgetCharge.unknown()
-                    )
+                    if binding.estimator is not None and binding.estimator.admission_placeholder:
+                        failed_charge = binding.estimator.charge_usage(
+                            ProviderUsage(
+                                input_tokens=observed["input_tokens"],
+                                output_tokens=observed["output_tokens"],
+                                total_tokens=observed["total_tokens"],
+                                reasoning_tokens=observed.get("reasoning_tokens"),
+                            )
+                        )
                     failed = replace(
                         failed,
                         usage_json={"usage": dict(observed), "budget": failed_charge.to_json()},
+                        budget_charge=failed_charge,
+                    )
+                elif not failed_charge.is_unknown:
+                    failed = replace(
+                        failed,
+                        usage_json={"budget": failed_charge.to_json()},
                         budget_charge=failed_charge,
                     )
                 self._uow.settle_provider_invocation(failed, expected_version=handed_off.version)
@@ -766,7 +799,7 @@ class ProviderInvocationCoordinator:
                 )
                 raise ProviderInvocationUnknownError(unknown) from exc
 
-            charge = self._response_charge(response, handed_off.budget_charge, binding=binding)
+            charge = self._response_charge(response, handed_off, binding=binding)
             usage_json = {
                 "usage": (
                     None
@@ -858,18 +891,19 @@ class ProviderInvocationCoordinator:
     def _response_charge(
         self,
         response: ProviderResponse,
-        reservation: BudgetCharge,
+        record: ProviderInvocationRecord,
         *,
         binding: ProviderBinding,
     ) -> BudgetCharge:
-        if (
-            response.usage is not None
-            and binding.estimator is not None
-            and response.model == binding.provider.target.model
-        ):
-            return binding.estimator.charge_usage(response.usage)
-        if response.usage is None and not reservation.is_unknown:
-            return reservation
+        # 叶子费用使用原始回报模型；逻辑回复可能已被主备路由或适配器归一。
+        if response.usage is not None and binding.estimator is not None:
+            if binding.estimator.admission_placeholder and response.model == record.target.model:
+                return binding.estimator.charge_usage(response.usage)
+            physical = self._uow.latest_attempt_charge(record.invocation_id, record.handoff_attempt)
+            if not physical.is_unknown:
+                return physical
+        if response.usage is None and not record.budget_charge.is_unknown:
+            return record.budget_charge
         if response.usage is not None:
             logger.warning(
                 "provider.usage_untrusted",
@@ -985,7 +1019,7 @@ class ProviderInvocationCoordinator:
                     target=target or record.target,
                     redactor=getattr(binding.provider, "audit_redactor", None),
                 )
-                charge = self._response_charge_for_record(response, record)
+                charge = self._response_charge_for_record(response, record, target=target)
                 usage_json = {
                     "usage": (
                         None
@@ -1057,7 +1091,11 @@ class ProviderInvocationCoordinator:
         return settled
 
     def _response_charge_for_record(
-        self, response: ProviderResponse, record: ProviderInvocationRecord
+        self,
+        response: ProviderResponse,
+        record: ProviderInvocationRecord,
+        *,
+        target: ProviderTarget | None,
     ) -> BudgetCharge:
         if response.usage is None:
             return (
@@ -1068,7 +1106,12 @@ class ProviderInvocationCoordinator:
         snapshot = record.estimator_snapshot
         if not isinstance(snapshot, Mapping):
             return BudgetCharge.unknown()
+        if not snapshot.get("admission_placeholder") and (
+            target != record.target or response.model != record.target.model
+        ):
+            return BudgetCharge.unknown()
         estimator = FrozenPriceEstimator(
+            admission_placeholder=bool(snapshot.get("admission_placeholder")),
             snapshot_id=str(snapshot["snapshot_id"]),
             pricing_key=str(snapshot["pricing_key"]),
             input_micros_per_million_tokens=int(snapshot["input_micros_per_million_tokens"]),

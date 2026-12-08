@@ -24,6 +24,7 @@ from simple_harness.providers import ProviderRequest
 from simple_harness.providers.attempts import invoke_provider
 from simple_harness.providers.errors import ProviderError
 
+from .admission_audit import AdmissionAudit
 from .provider_admission import ProviderAdmissionDenied, ProviderAdmissionFailure
 from .provider_invocations import provider_request_fingerprint
 from .shared_capacity import CapacityLedger, CapacityLedgerError
@@ -151,22 +152,40 @@ class DeploymentCapacity:
         return any(key.startswith(request_prefix) for key in self._waiting)
 
     @asynccontextmanager
-    async def guard(self, request: ProviderRequest, *, cancel: Any, key: str | None = None):
+    async def guard(
+        self,
+        request: ProviderRequest,
+        *,
+        cancel: Any,
+        key: str | None = None,
+        audit: AdmissionAudit | None = None,
+    ):
         fingerprint = provider_request_fingerprint(request)
         active = self._active.get()
         task = asyncio.current_task()
         if active is not None and active[:2] == (task, fingerprint):
             yield active[2]
             return
+        requested = None
         try:
             weight = self.estimate(request)
             if type(weight) is not int or weight <= 0:
                 raise ValueError("invalid capacity estimate")
+            requested = weight
             identity = key or f"direct|{uuid4().hex}"
             ticket = self.ledger.enqueue(
                 identity, weight=weight, owner=f"{self.owner}:{uuid4().hex}", pid=os.getpid()
             )
         except (ValueError, TypeError, CapacityLedgerError) as error:
+            if audit is not None:
+                exceeds = requested is not None and requested > self.ledger.max_tokens
+                audit.write(
+                    "denied",
+                    "capacity_tokens_exceeded" if exceeds else "capacity_unavailable",
+                    requested=requested,
+                    remaining=self.ledger.max_tokens if exceeds else None,
+                    dimension="per_request_capacity_tokens" if exceeds else "capacity_tokens",
+                )
             raise ProviderAdmissionDenied(
                 admission_detail=ProviderAdmissionFailure(reason_code="capacity_unavailable")
             ) from error
@@ -180,6 +199,13 @@ class DeploymentCapacity:
                 if cancel.is_cancelled:
                     raise asyncio.CancelledError()
                 if time.monotonic() >= deadline:
+                    if audit is not None:
+                        audit.write(
+                            "expired",
+                            "capacity_wait_timeout",
+                            requested=weight,
+                            dimension="capacity_tokens",
+                        )
                     raise ProviderAdmissionDenied(
                         admission_detail=ProviderAdmissionFailure(
                             reason_code="capacity_wait_timeout"
@@ -187,11 +213,24 @@ class DeploymentCapacity:
                     )
                 if self.ledger.try_acquire(ticket):
                     acquired = True
+                    if audit is not None:
+                        audit.write(
+                            "granted",
+                            "slot_available",
+                            requested=weight,
+                            dimension="capacity_tokens",
+                        )
                     break
+                if audit is not None:
+                    audit.wait(requested=weight, dimension="capacity_tokens")
                 await asyncio.sleep(0.02)
             self._waiting.discard(request.request_id.value)
             token = self._active.set((task, fingerprint, handle))
             yield handle
+        except asyncio.CancelledError:
+            if audit is not None and not acquired:
+                audit.write("denied", "cancelled", requested=weight, dimension="capacity_tokens")
+            raise
         finally:
             self._waiting.discard(request.request_id.value)
             if token is not None:

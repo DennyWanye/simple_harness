@@ -49,7 +49,7 @@ def _obligations(status: dict) -> list[tuple[int, str, str]]:
 def test_migration_46_adds_the_three_runtime_tables_and_the_inventory_knows_them(tmp_path):
     store = Store.open(tmp_path / "o.db")
     try:
-        assert schema.SCHEMA_VERSION == 48  # 48 预算补执行者数、搜索次数（推后第 3 批 H08）
+        assert schema.SCHEMA_VERSION == 50  # 49 执行库绑定，50 预算准入
         for table in ("recovery_runs", "recovery_obligations", "sandbox_executions"):
             assert store.has_table(table), table
         check_inventory(store)

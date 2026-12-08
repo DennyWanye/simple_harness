@@ -1,4 +1,6 @@
-最后更新：2026-12-09（`sdk/audit-export` 工作区源码，审计导出单元 3）。
+最后更新：2026-12-09（`sdk/audit-export`，审计导出单元 4）。
+
+SDK 的用户回合现在通过只增绑定定位实际执行库与引擎回合。任务派发意图保留角色、profile、Agent 和预计回合，结果消费及获批续办按两端的会话号与记录号关联。正常聊天和恢复结算共用按引擎回合读取 effective usage 的查询。[字段关系与验证记录](../plans/2026-12-09-agent-audit-export/step4-delivery.md)
 
 ReAct 在效果建立前记录模型工具提议，在上下文写入时记录实际模型投影。registry 和 domain runner 在 1 MiB 返回校验前记录全文。超时后的迟到值、连接器 execute/lookup 和对账分别追加观察，效果结算仍由既有确定性规则决定。Session 账本使用相同的观察格式保存直达工具以及人工命令的输入和决定。[SDK 编排边界与验收证据](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)
 
@@ -6,7 +8,7 @@ OpenAI-compatible 流式提供方在 SSE 解码时发布安全正文预览，Hos
 
 ReAct 的引擎回合号随逻辑调用落库，模型回退在目标模型名规范化前分别记录主备出站。BaseAgent 两个不同引擎回合的成功和 HTTP 400 均核对到唯一物理尝试。非流式正文和可读思考由适配器处理，逻辑账、物理尝试和 ReAct 检查点引用同一份正文和同一组思考块。执行器取得原始工具参数，同目标续接从一个独立私有对象取回原始字符串。子工作流完成后，父 ReAct 可恢复含内联公开回复的 v1 检查点，并将子完成消息追加一次。[SDK 编排边界与验收证据](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)
 
-新数据根使用 `.simple-harness-root.json` 的格式版本 1 和持久代次 UUID。Host 在获取实例锁前拒绝无标记的非空目录及错误标记；独立执行库也先只读验证版本描述符。任务池和 Session 聊天池共用根下 `content/`，各执行库的根内相对路径划分物理对象域。ReAct 在 claim 前保存可独立解析的请求信封，重开后按 checkpoint 引用和语义指纹恢复。实际 Host 打开任务池和 Session 池的大对象隔离测试、claim 前子进程中断及恢复都通过。[SDK 表结构与验证记录](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)
+新数据根使用 `.simple-harness-root.json` 的格式版本 2 和持久代次 UUID。Host 在获取实例锁前拒绝无标记的非空目录及错误标记；独立执行库也先只读验证版本描述符。任务池和 Session 聊天池共用根下 `content/`，各执行库的根内相对路径划分物理对象域。ReAct 在 claim 前保存可独立解析的请求信封，重开后按 checkpoint 引用和语义指纹恢复。实际 Host 打开任务池和 Session 池的大对象隔离测试、claim 前子进程中断及恢复都通过。[SDK 表结构与验证记录](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)
 
 最后更新：2026-12-01（SDK opt.233 候选第五轮，交付文件的大小写与 Unicode 别名）。
 

@@ -212,7 +212,7 @@ def test_concurrent_public_same_key_waits_then_replays_and_new_key_creates(tmp_p
     asyncio.run(case())
 
 
-def test_durable_agent_result_is_reused_even_if_agent_was_closed(tmp_path):
+def test_durable_agent_result_is_reused_even_if_agent_was_closed(tmp_path, recovery_owner_identity):
     from test_chat import _chat_script
 
     from agent_orchestrator.host import Principal
@@ -363,7 +363,9 @@ def test_old_configuration_requires_new_data_root(tmp_path):
         Session(host, session_id="s")
 
 
-def test_replacement_agent_replays_completed_mission_and_reports_drift(tmp_path):
+def test_replacement_agent_replays_completed_mission_and_reports_drift(
+    tmp_path, recovery_owner_identity
+):
     from test_chat import _chat_script
 
     from agent_orchestrator.host import HostSettings, Principal
@@ -412,6 +414,13 @@ def test_replacement_agent_replays_completed_mission_and_reports_drift(tmp_path)
         try:
             reply = await session.send("Write a report", key="k")
             assert reply["state"] == "committed"
+            bindings = session._store.connection.execute(
+                "SELECT agent_id,engine_turn_id FROM chat_turn_bindings WHERE session_turn_id=? "
+                "ORDER BY seq",
+                (reply["turn_id"],),
+            ).fetchall()
+            assert len(bindings) == len({row[0] for row in bindings}) == 2
+            assert bindings[-1][1] == reply["engine_turn_id"]
             [intent] = reply["delegations"]
             assert intent["mission_id"] == notice["mission_id"]
             assert intent["intent_binding"] == "replayed" and intent["spec_drift"] is True
@@ -429,4 +438,8 @@ def test_replacement_agent_replays_completed_mission_and_reports_drift(tmp_path)
 
 
 if __name__ == "__main__":
-    asyncio.run(process_retry(Path(sys.argv[1]), sys.argv[2], len(sys.argv) > 3))
+    from recovery_fixture import install_recovery_identity
+
+    with pytest.MonkeyPatch.context() as patch:
+        install_recovery_identity(patch)
+        asyncio.run(process_retry(Path(sys.argv[1]), sys.argv[2], len(sys.argv) > 3))

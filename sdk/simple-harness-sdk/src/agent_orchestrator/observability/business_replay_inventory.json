@@ -370,6 +370,23 @@
    "rebuild": "fold",
    "silent_ok": "预算账户的预留与追加额度是记账：行本身就是事实，消费者（预算面板、准入）读行；结账释放另有 BudgetReleased 告诉保证通道收尾"
   },
+  "budget_reservation_denials": {
+   "class": "business",
+   "fields": [
+    "seq",
+    "mission_id",
+    "subject_id",
+    "account_id",
+    "state",
+    "reason",
+    "dimension",
+    "requested",
+    "remaining",
+    "observed_at"
+   ],
+   "rebuild": "immutable_source",
+   "silent_ok": "原准入事务观察到的预算边界，逐行点名，无需发出任务状态变更事件"
+  },
   "budget_reservations": {
    "class": "business",
    "fields": [
@@ -389,6 +406,25 @@
    ],
    "rebuild": "fold",
    "silent_ok": "每次调用的预留与追加（grow）是记账：行本身就是事实，准入与面板读行；结清另有 BudgetReleased / ReservationCountedAtUpperBound"
+  },
+  "chat_turn_bindings": {
+   "class": "global",
+   "fields": [
+    "seq",
+    "session_id",
+    "session_turn_id",
+    "store_id",
+    "profile_id",
+    "agent_id",
+    "engine_input_id",
+    "engine_turn_id",
+    "subject_id",
+    "may_nudge",
+    "observed_at"
+   ],
+   "note": "独立聊天的提交和结算归属由预登记行确定，随部署账本保存",
+   "rebuild": "fold",
+   "silent_ok": "普通聊天在任务派发之外运行，每次预登记只追加一行，按部署时间线折叠。"
   },
   "budget_tail_holds": {
    "class": "business",
@@ -518,7 +554,10 @@
     "lease_expires_at",
     "replays",
     "created_at",
-    "updated_at"
+    "updated_at",
+    "role",
+    "store_id",
+    "profile_id"
    ],
    "note": "派发意图队列（租约/认领状态）"
   },
@@ -581,7 +620,9 @@
     "input_tokens",
     "output_tokens",
     "unknown",
-    "imported_at"
+    "imported_at",
+    "store_id",
+    "invocation_id"
    ],
    "rebuild": "fold",
    "silent_ok": "导入的用量行就是消费回执（执行侧编号 + 当时按多少算 + 是否未知，偏差裁决 1 第四节 G-4）；没有消费者等这条事件，结账由 BudgetReleased / IntentSettled 告诉消费者"
@@ -1201,6 +1242,33 @@
    ],
    "note": "策略版本；归部署时间线，由整行变化折叠",
    "rebuild": "fold"
+  },
+  "provider_admission_decisions": {
+   "class": "business",
+   "fields": [
+    "seq",
+    "run_id",
+    "engine_turn_id",
+    "invocation_id",
+    "handoff_ordinal",
+    "gate",
+    "state",
+    "reason",
+    "mission_id",
+    "intent_id",
+    "subject_id",
+    "input_upper",
+    "prior_output_upper",
+    "output_ceiling",
+    "slot_limit",
+    "profile_slot_limit",
+    "dimension",
+    "requested",
+    "remaining",
+    "observed_at"
+   ],
+   "rebuild": "immutable_source",
+   "silent_ok": "原准入事务观察到的预算边界，逐行点名，无需发出任务状态变更事件"
   },
   "provider_token_grants": {
    "class": "runtime",

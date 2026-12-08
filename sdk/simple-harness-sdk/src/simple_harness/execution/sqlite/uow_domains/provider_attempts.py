@@ -12,6 +12,7 @@ from contextlib import closing
 from typing import Literal
 
 from simple_harness.contracts import JsonValue, canonical_json
+from simple_harness.execution.budget import BudgetCharge, physical_cost
 from simple_harness.execution.content_store import put_object
 from simple_harness.execution.request_envelope import store_request_envelope
 from simple_harness.execution.response_objects import store_public_response_objects
@@ -216,6 +217,16 @@ class ProviderAttemptMixin(ExecutionUnitOfWorkCore):
                     ),
                 )
 
+    def latest_attempt_charge(self, invocation_id: str, handoff_attempt: int) -> BudgetCharge:
+        row = self.database.connection.execute(
+            "SELECT cost_json FROM provider_attempts WHERE invocation_id=? AND handoff_attempt=? "
+            "ORDER BY physical_ordinal DESC LIMIT 1",
+            (invocation_id, handoff_attempt),
+        ).fetchone()
+        return (
+            BudgetCharge.from_physical_cost(json.loads(row[0])) if row else BudgetCharge.unknown()
+        )
+
     def latest_attempt_target(
         self, invocation_id: str, handoff_attempt: int
     ) -> ProviderTarget | None:
@@ -253,15 +264,33 @@ class ProviderAttemptMixin(ExecutionUnitOfWorkCore):
             content_ref, reasoning_ref = store_public_response_objects(
                 self.database, content, reasoning
             )
+            budget = connection.execute(
+                "SELECT i.estimator_json,i.estimator_digest,i.target_json,a.target_json,"
+                "a.requested_model FROM provider_attempts a JOIN provider_invocations i "
+                "USING(invocation_id) WHERE a.attempt_id=? AND a.status='started'",
+                (attempt_id,),
+            ).fetchone()
+            if budget is None:
+                raise UnitOfWorkConflict("physical attempt is missing or already finished")
+            cost = physical_cost(
+                json.loads(budget[0]) if budget[0] is not None else None,
+                budget[1],
+                json.loads(budget[2]),
+                json.loads(budget[3]),
+                budget[4],
+                reported_model,
+                usage,
+            )
             changed = connection.execute(
                 """UPDATE provider_attempts SET reported_model=?, provider_request_id=?,
-                      usage_json=?, finish_reason=?, content_ref=?, reasoning_ref=?, error_ref=?,
-                      finished_at=?, status=?
+                      usage_json=?, cost_json=?, finish_reason=?, content_ref=?, reasoning_ref=?,
+                      error_ref=?, finished_at=?, status=?
                    WHERE attempt_id=? AND status='started'""",
                 (
                     reported_model,
                     provider_request_id,
                     None if usage is None else canonical_json(usage),
+                    canonical_json(cost),
                     finish_reason,
                     content_ref,
                     reasoning_ref,

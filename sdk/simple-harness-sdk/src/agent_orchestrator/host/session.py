@@ -1154,8 +1154,7 @@ class Session:
                             [] if row.get("source") == "continuation" else row["inbox_ids"]
                         ):
                             notice = self._store.get("inbox", event_id)
-                            notice["applied_turn_id"] = row["turn_id"]
-                            self._store.put("inbox", event_id, notice)
+                            self._store.apply_notice(notice, row["turn_id"])
                             result = self._store.get("continuation_results", event_id)
                             if result is not None:
                                 result.update(state="applied", applied_turn_id=row["turn_id"])
@@ -1594,21 +1593,26 @@ class Session:
         self._check_owner()
         with self._store.transaction():
             binding = self._store.get("command_routes", binding_key)
-            if binding is not None:
-                slot = binding["slot"]
-            else:
+            if binding is None:
                 slot = sum(
                     row["kind"] == kind
                     and row["turn_id"] == turn_id
                     and row["attempt_id"] == attempt_id
                     for row in self._store.rows("command_routes")
                 )
-                self._store.put(
-                    "command_routes",
-                    binding_key,
-                    {"kind": kind, "turn_id": turn_id, "attempt_id": attempt_id, "slot": slot},
+                binding = {
+                    "kind": kind,
+                    "turn_id": turn_id,
+                    "attempt_id": attempt_id,
+                    "call_id": call_id,
+                    "slot": slot,
+                }
+            if "command_id" not in binding:
+                binding["command_id"] = "command-" + digest(
+                    [self.session_id, turn_id, kind, binding["slot"]]
                 )
-        return "command-" + digest([self.session_id, turn_id, kind, slot])
+                self._store.put("command_routes", binding_key, binding)
+            return binding["command_id"]
 
     def command_receipt(self, command_id: str) -> dict[str, Any]:
         row = self._store.get("commands", str(command_id))

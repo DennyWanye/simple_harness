@@ -196,7 +196,9 @@ def assemble_runtime(
     continuation_capability = continuation_capability_of(ports.provider)
     replay_reasoning = replays_reasoning(ports.provider)
     # The consumer provider adapter reports pricing_key "consumer"; the estimator must match.
-    estimator = ports.policies.estimator or FrozenPriceEstimator("consumer-v1", "consumer", 0, 0)
+    estimator = ports.policies.estimator or FrozenPriceEstimator(
+        "consumer-v1", "consumer", 0, 0, admission_placeholder=True
+    )
     budget_policy = ports.policies.budget_policy
     provider_coordinator = ProviderInvocationCoordinator(
         uow=uow,

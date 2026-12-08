@@ -228,12 +228,20 @@ class JournalContextPort:
                     "seqs": list(assembly.selected_seqs),
                     "dropped": [list(r) for r in assembly.dropped_ranges],
                     "tools": tool_tokens,
+                    "summary": assembly.summary.to_dict() if assembly.summary else None,
                 }
             ).encode("utf-8")
         ).hexdigest()
         selection_id = (
             f"{agent_id}:selection:{highwater}:{self.policy_hash[:12]}:{assembly_hash[:12]}"
         )
+        summary: dict[str, JsonValue] | None = None
+        if assembly.summary is not None:
+            summary = {
+                "text": assembly.summary.to_dict()["content"],
+                "dropped_ranges": [list(r) for r in assembly.dropped_ranges],
+                "units": len(assembly.dropped_units),
+            }
         self._uow.record_agent_context_selection(
             selection_id=selection_id,
             agent_id=agent_id,
@@ -248,23 +256,12 @@ class JournalContextPort:
             budget_tokens=budget,
             policy_hash=self.policy_hash,
             tokenizer_fingerprint=self._tokenizer.fingerprint,
+            summary_source_hash=assembly.summary_source_hash,
+            summary_json=summary,
+            # 该路径只读 Journal。原生检索的编号已固化在 ARP 请求的 retrieval_receipt_ref。
+            recall_ref=None,
             now=self._clock(),
         )
-        if assembly.summary is not None and assembly.summary_source_hash is not None:
-            self._uow.upsert_agent_summary(
-                agent_id=agent_id,
-                scope="dropped_history",
-                from_seq=assembly.dropped_ranges[0][0],
-                to_seq=assembly.dropped_ranges[-1][1],
-                source_hash=assembly.summary_source_hash,
-                summary_json={
-                    "text": assembly.summary.content,
-                    "dropped_ranges": [list(r) for r in assembly.dropped_ranges],
-                    "units": len(assembly.dropped_units),
-                },
-                generated_by="structural:v1",
-                now=self._clock(),
-            )
         return ContextSnapshot(highwater, messages)
 
     def _read_bounded(

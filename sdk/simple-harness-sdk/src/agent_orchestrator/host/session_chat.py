@@ -197,16 +197,14 @@ class SessionChatService(ChatService):
         await super()._recover_pending_turns()
 
     def _reconcile_reservations(self) -> None:
-        budget_store, budget_ledger = self._ledger()
-        with budget_store.transaction():
-            for subject in self.session._store.rows("budget_attempts"):
-                if not subject.startswith(self.reservation_prefix):
-                    continue
-                reservation = budget_store.connection.execute(
+        budget_store, _ = self._ledger()
+        for subject in set(self.session._store.rows("budget_attempts")):
+            with budget_store.read_view():
+                row = budget_store.connection.execute(
                     "SELECT state FROM budget_reservations WHERE subject_id=?", (subject,)
                 ).fetchone()
-                if reservation is not None and reservation[0] == "RESERVED":
-                    budget_ledger.settle_at_upper_bound(subject_id=subject)
+            if row is not None and row[0] == "RESERVED":
+                self._reconcile_subject(subject)
         for row in self.session._store.rows("voice_budget"):
             if row["state"] in {"reserving", "reserved"}:
                 budget_store, _ = self._ledger()
@@ -219,55 +217,9 @@ class SessionChatService(ChatService):
                 with self.session._store.transaction():
                     row.update(state="settled", unknown=True)
                     self.session._store.put("voice_budget", row["subject"], row)
-        pool = self._pool()
-        store, _ = self._ledger()
-        attempts = self.session._store.connection.execute(
-            "SELECT key FROM records WHERE namespace='budget_attempts'"
-        ).fetchall()
-        for (engine_key,) in attempts:
-            subject = self.session._store.get("budget_attempts", engine_key)
-            if not subject.startswith("session-result:"):
-                continue
-            with store.read_view():
-                row = store.connection.execute(
-                    "SELECT state FROM budget_reservations WHERE subject_id=?", (subject,)
-                ).fetchone()
-            if row is None or row[0] != "RESERVED":
-                continue
-            agent_id, _, input_id = engine_key.partition(":")
-            binding = pool.runtime.binding(agent_id)
-            turn = pool.runtime.uow.read_agent_turn_by_input(agent_id, input_id)
-            # Unclaimed allowances and attempts not yet submitted remain available.
-            if binding is None or turn is None:
-                continue
-            baseline = self.session._store.get("invocation_baselines", engine_key)
-            if baseline is None:
-                continue
-            cutoff = int(baseline)
-            seen: set[str] = set()
-            lower = turn.provider_turn_ordinal_from or 0
-            upper = turn.provider_turn_ordinal_to
-            if upper is None:
-                later = [
-                    candidate.provider_turn_ordinal_from
-                    for candidate in pool.runtime.uow.list_agent_turns(agent_id)
-                    if candidate.seq > turn.seq and candidate.provider_turn_ordinal_from is not None
-                ]
-                upper = min(later) if later else None
-            prefix = f"{binding.run_id}:provider-turn:"
-            # 回合开始前的调用（rowid 不超过基线水位）不算这回合；同一个 Agent 上更晚的回合也不算。
-            for rowid, invocation_id, request_id, _ in self._invocation_rows(pool, binding.run_id):
-                ordinal = request_id.removeprefix(prefix)
-                if (
-                    rowid <= cutoff
-                    or not request_id.startswith(prefix)
-                    or not ordinal.isdecimal()
-                    or int(ordinal) <= lower
-                    or (upper is not None and int(ordinal) > upper)
-                ):
-                    seen.add(invocation_id)
-            facts, _, unknown = self._usage(pool, binding.run_id, seen)
-            self._settle(subject, facts, unknown or turn.phase not in ("committed", "failed"), 0)
+
+    def _binding_transaction(self):
+        return self.session._store.transaction()
 
     def _profile_id(self, profile_id: str) -> str:
         return (
@@ -419,7 +371,7 @@ class SessionChatService(ChatService):
         if active is not None:
             agent_id = self.session._store.get("turn_agents", active["turn_id"])
             runtime = self._pool().runtime
-            if agent_id is not None:
+            if agent_id is not None and runtime.binding(agent_id) is not None:
                 agent = await runtime.open(agent_id)
                 stored = runtime.uow.read_agent_turn_result(agent.turn_id_for(active["turn_id"]))
                 if stored and str(agent.get_result(stored.turn_id).state) == "committed":
@@ -453,22 +405,9 @@ class SessionChatService(ChatService):
     def _rows(self) -> list[dict[str, Any]]:
         return self.session._store.rows("chat_receipts")
 
-    def _seen_before(self, pool: Any, agent: Any, input_id: str) -> set[str]:
-        # 基线是回合开始时这个 Agent 调用记录的最大 rowid：之前的调用不算这回合的用量。
-        # 存一个数而不是整份编号清单，历史再长也不涨。
-        key = f"{agent.agent_id}:{input_id}"
-        with self.session._store.transaction():
-            cutoff = self.session._store.get("invocation_baselines", key)
-            if cutoff is None:
-                cutoff = self._last_invocation_rowid(pool, agent.run_id)
-                self.session._store.put("invocation_baselines", key, cutoff)
-        return {
-            row[1] for row in self._invocation_rows(pool, agent.run_id) if row[0] <= int(cutoff)
-        }
-
     def _budget_subject(self, agent: Any, input_id: str) -> str:
         active = self.session._current_input
-        engine_key = f"{agent.agent_id}:{input_id}"
+        engine_key = encoded([self._store_id(), agent.agent_id, input_id])
         with self.session._store.transaction():
             subject = self.session._store.get("budget_attempts", engine_key)
             if subject is None:

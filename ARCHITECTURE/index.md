@@ -1,4 +1,6 @@
-最后更新：2026-12-09（`sdk/audit-export` 工作区源码，审计导出单元 3）。
+最后更新：2026-12-09（`sdk/audit-export`，审计导出单元 4）。
+
+SDK 审计导出单元 4 已在真实 Session 和执行池上验证提交身份、跨 profile 委派、按引擎回合结算、上下文引用与准入事实。字段关系和本地验证记录见[单元 4 交付报告](../plans/2026-12-09-agent-audit-export/step4-delivery.md)。
 
 工具执行与人工控制已接入 SDK 审计。执行库和 Session 账本按调用追加脱敏观察，可分别查看返回全文、实际交给模型的内容和迟到值。四组定向回归共 627 项通过，14 项可选依赖跳过。[SDK 编排边界与验收证据](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)
 

@@ -222,6 +222,9 @@ def owner_of(connection: sqlite3.Connection, table: str, content: Mapping[str, A
         return DEPLOYMENT_TIMELINE
     if content.get("mission_id"):
         return str(content["mission_id"])
+    # 准入可能在识别任务之前已被拒绝。未绑定的真实决定直接记部署时间线。
+    if table == "provider_admission_decisions":
+        return DEPLOYMENT_TIMELINE
     rule = owner_rule(table)
     if rule is None:
         return None

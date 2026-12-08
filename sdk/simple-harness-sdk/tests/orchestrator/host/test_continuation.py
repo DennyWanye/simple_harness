@@ -195,14 +195,15 @@ def test_settings_and_capabilities(tmp_path):
     assert set(caps["unsupported"]) == {"steer_running_mission"}
 
 
-def test_real_host_summary_narrows_tools_and_search_without_authorizing_result(tmp_path):
+def test_real_host_summary_narrows_tools_and_search_without_authorizing_result(
+    tmp_path, recovery_owner_identity
+):
     from test_chat import _chat_script
 
     from agent_orchestrator.host import Principal
     from agent_orchestrator.host.offline import FixtureWordCounter, ScriptedProvider
 
     sentinel = tmp_path / "keep.txt"
-    sentinel.write_text("keep")
     script = _chat_script(
         [
             ("tool_search", {"query": "delegate_task"}),
@@ -226,6 +227,7 @@ def test_real_host_summary_narrows_tools_and_search_without_authorizing_result(t
             settings=HostSettings(continuation_merge_window_seconds=0),
         )
         try:
+            sentinel.write_text("keep")
             await parent.create_child("a", command_id="create")
             child = parent.child("a")
             mission = await parent._delegations.delegate(
@@ -284,7 +286,7 @@ def test_real_host_summary_narrows_tools_and_search_without_authorizing_result(t
     asyncio.run(case())
 
 
-def test_real_host_continuation_model_call_limit(tmp_path):
+def test_real_host_continuation_model_call_limit(tmp_path, recovery_owner_identity):
     from test_chat import _chat_script
 
     from agent_orchestrator.host import Principal, SessionPolicy
@@ -638,7 +640,9 @@ def test_policy_that_never_returns_is_held_at_five_second_deadline(tmp_path):
     asyncio.run(case())
 
 
-def test_real_consumer_child_task_completes_and_parent_summarizes_automatically(tmp_path):
+def test_real_consumer_child_task_completes_and_parent_summarizes_automatically(
+    tmp_path, recovery_owner_identity
+):
     from test_chat import _chat_script
 
     from agent_orchestrator.host import Principal, SessionPolicy
@@ -868,7 +872,7 @@ def test_voice_reconnect_after_first_response_exposes_unknown_followup(tmp_path,
     asyncio.run(case())
 
 
-def test_d2_followup_user_sees_summary_on_the_same_main_agent(tmp_path):
+def test_d2_followup_user_sees_summary_on_the_same_main_agent(tmp_path, recovery_owner_identity):
     from test_chat import _chat_script
 
     from agent_orchestrator.host import Principal, SessionPolicy
@@ -1267,7 +1271,11 @@ def test_d2_idle_pump_does_not_retry_a_synchronous_failure_without_new_input(tmp
 
 
 if __name__ == "__main__":
-    import sys
-    from pathlib import Path
+    from recovery_fixture import install_recovery_identity
 
-    asyncio.run(process_continuation(Path(sys.argv[1]), sys.argv[2], len(sys.argv) > 3))
+    with pytest.MonkeyPatch.context() as patch:
+        install_recovery_identity(patch)
+        import sys
+        from pathlib import Path
+
+        asyncio.run(process_continuation(Path(sys.argv[1]), sys.argv[2], len(sys.argv) > 3))

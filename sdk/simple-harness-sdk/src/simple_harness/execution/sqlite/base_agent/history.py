@@ -185,6 +185,8 @@ def _selection(row: sqlite3.Row) -> AgentContextSelectionRecord:
         dropped_ranges=tuple(
             (int(a), int(b)) for a, b in json.loads(str(row["dropped_ranges_json"]))
         ),
+        summary_id=row["summary_id"],
+        recall_ref=row["recall_ref"],
         required_over_budget=bool(row["required_over_budget"]),
         message_tokens=int(row["message_tokens"]),
         tool_tokens=int(row["tool_tokens"]),
@@ -224,6 +226,9 @@ def record_selection(
     now: float,
     query_hash: str | None = None,
     index_generation: str | None = None,
+    recall_ref: str | None = None,
+    summary_source_hash: str | None = None,
+    summary_json: Mapping[str, JsonValue] | None = None,
 ) -> AgentContextSelectionRecord:
     """Idempotent by ``selection_id``: a replay returns the stored row unchanged."""
 
@@ -232,12 +237,29 @@ def record_selection(
     ).fetchone()
     if row is not None:
         return _selection(row)
+    summary_id = None
+    if summary_json is not None:
+        if summary_source_hash is None or not dropped_ranges:
+            raise ValueError("context summary requires its sources")
+        # 与选择同一事务，崩溃重试时总能沿固定编号读到当时使用的摘要。
+        summary_id = upsert_summary(
+            connection,
+            agent_id=agent_id,
+            scope="dropped_history",
+            from_seq=dropped_ranges[0][0],
+            to_seq=dropped_ranges[-1][1],
+            source_hash=summary_source_hash,
+            summary_json=summary_json,
+            generated_by="structural:v1",
+            now=now,
+        ).summary_id
     connection.execute(
         "INSERT INTO base_agent_context_selections_v1(selection_id,agent_id,turn_id,revision,"
         "source_highwater,selected_seqs_json,dropped_ranges_json,required_over_budget,"
         "message_tokens,tool_tokens,budget_tokens,policy_hash,tokenizer_fingerprint,"
         "query_hash,index_generation,provider_request_id,request_hash,request_tokens,"
-        "created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL,NULL,?,?)",
+        "summary_id,recall_ref,created_at,updated_at) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL,NULL,?,?,?,?)",
         (
             selection_id,
             agent_id,
@@ -254,6 +276,8 @@ def record_selection(
             tokenizer_fingerprint,
             query_hash,
             index_generation,
+            summary_id,
+            recall_ref,
             float(now),
             float(now),
         ),
@@ -344,7 +368,11 @@ def upsert_summary(
     generated_by: str,
     now: float,
 ) -> AgentSummaryRecord:
-    summary_id = f"{agent_id}:summary:{from_seq}:{to_seq}:{source_hash[:16]}"
+    # 同一源范围可能渲染为完整或紧凑文本，引用必须区分实际入选的版本。
+    body = canonical_json(dict(summary_json))
+    identity = canonical_json([source_hash, body])
+    digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()
+    summary_id = f"{agent_id}:summary:{from_seq}:{to_seq}:{digest}"
     row = connection.execute(
         "SELECT * FROM base_agent_session_summaries_v1 WHERE summary_id=?", (summary_id,)
     ).fetchone()
@@ -361,7 +389,7 @@ def upsert_summary(
             int(from_seq),
             int(to_seq),
             source_hash,
-            canonical_json(dict(summary_json)),
+            body,
             generated_by,
             float(now),
         ),

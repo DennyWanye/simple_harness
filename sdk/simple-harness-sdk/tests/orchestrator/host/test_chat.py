@@ -194,6 +194,12 @@ def test_exhausted_monthly_budget_refuses_before_calling_the_model(tmp_path):
             with pytest.raises(Exception, match="budget_exhausted"):
                 await host.chat({"session_id": "s5", "text": "你好", "idempotency_key": "s5-1"})
             assert script.asked == []
+            row = host.store.connection.execute(
+                "SELECT d.requested,d.remaining FROM chat_turn_bindings b "
+                "JOIN budget_reservation_denials d USING(subject_id) "
+                "WHERE b.session_id='s5' AND b.session_turn_id='s5-1'"
+            ).fetchone()
+            assert row is not None and row[0] > row[1]
         finally:
             await host.close()
 

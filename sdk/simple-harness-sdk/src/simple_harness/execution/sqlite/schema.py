@@ -102,6 +102,22 @@ ALTER TABLE provider_invocations ADD COLUMN public_response_hash TEXT
 ALTER TABLE provider_invocations ADD COLUMN engine_turn_id TEXT;
 CREATE INDEX provider_invocations_engine_turn_idx ON provider_invocations(engine_turn_id)
     WHERE engine_turn_id IS NOT NULL;
+CREATE TABLE provider_admission_decisions (
+    seq INTEGER PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(run_id), engine_turn_id TEXT,
+    invocation_id TEXT NOT NULL, handoff_ordinal INTEGER NOT NULL CHECK(handoff_ordinal >= 1),
+    gate TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('wait_started','granted','denied','expired')),
+    reason TEXT NOT NULL, mission_id TEXT, intent_id TEXT, subject_id TEXT,
+    input_upper INTEGER, prior_output_upper INTEGER, output_ceiling INTEGER, slot_limit INTEGER,
+    profile_slot_limit INTEGER, dimension TEXT, requested INTEGER, remaining INTEGER,
+    observed_at REAL NOT NULL
+) STRICT;
+CREATE INDEX admission_by_invocation ON provider_admission_decisions(invocation_id,handoff_ordinal);
+CREATE INDEX admission_by_turn ON provider_admission_decisions(run_id,engine_turn_id);
+CREATE TRIGGER provider_admission_decisions_no_update BEFORE UPDATE ON provider_admission_decisions
+BEGIN SELECT RAISE(ABORT,'admission decision is immutable'); END;
+CREATE TRIGGER provider_admission_decisions_no_delete BEFORE DELETE ON provider_admission_decisions
+BEGIN SELECT RAISE(ABORT,'admission decision is immutable'); END;
 CREATE TABLE provider_attempts (
     attempt_id INTEGER PRIMARY KEY,
     invocation_id TEXT NOT NULL REFERENCES provider_invocations(invocation_id) ON DELETE CASCADE,
@@ -123,6 +139,9 @@ CREATE TABLE provider_attempts (
     redaction_rules_json TEXT
         CHECK(redaction_rules_json IS NULL OR json_valid(redaction_rules_json)),
     usage_json TEXT CHECK(usage_json IS NULL OR json_valid(usage_json)),
+    cost_json TEXT NOT NULL
+        DEFAULT '{"amount_micros":null,"source":"unknown","reason":"usage_unknown"}'
+        CHECK(json_valid(cost_json)),
     finish_reason TEXT,
     content_ref TEXT REFERENCES request_objects(object_ref),
     reasoning_ref TEXT REFERENCES request_objects(object_ref),
