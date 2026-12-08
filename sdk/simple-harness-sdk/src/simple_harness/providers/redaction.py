@@ -20,9 +20,11 @@ _deployment_values: ContextVar[tuple[str, ...]] = ContextVar(
     "provider_deployment_secrets", default=()
 )
 SECRET_ENV_NAMES = ("SH_APIKEY", "APIKEY", "DEEPSEEK_APIKEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY")
+_SK_CHARS = r"[A-Za-z0-9_-]"
+_BEARER_CHARS = r"[a-z0-9._~+/=-]"
 SECRET_PATTERNS = (
-    ("api_key_sk", re.compile(r"\bsk-[A-Za-z0-9_-]{8,}")),
-    ("bearer_token", re.compile(r"\bbearer\s+[a-z0-9._~+/=-]{8,}", re.I)),
+    ("api_key_sk", re.compile(rf"\bsk-{_SK_CHARS}{{8,}}")),
+    ("bearer_token", re.compile(rf"\bbearer\s+{_BEARER_CHARS}{{8,}}", re.I)),
     ("aws_access_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
     (
         "private_key_block",
@@ -137,10 +139,19 @@ class SecretRedactor:
         finally:
             _deployment_values.reset(token)
 
-    def _spans(self, value: str) -> list[tuple[int, int, str]]:
+    def _spans(
+        self, value: str, *, left_word: bool = False, right_word: bool = False
+    ) -> list[tuple[int, int, str]]:
         spans: list[tuple[int, int, str]] = []
+        # 上一个已经发布的字母仍决定本片首字母有没有词边界。哨兵只参加模式匹配。
+        contextual = "x" + value if left_word else value
+        if right_word:
+            contextual += "字"  # 单词字符但不在凭据字符集中，只供末尾词边界断言。
         for name, pattern in SECRET_PATTERNS:
-            spans.extend((m.start(), m.end(), name) for m in pattern.finditer(value))
+            spans.extend(
+                (m.start() - left_word, min(len(value), m.end() - left_word), name)
+                for m in pattern.finditer(contextual)
+            )
         for label, values in (
             ("env_value", environment_secrets()),
             ("injected_secret", set(self._values + _deployment_values.get())),
@@ -154,9 +165,17 @@ class SecretRedactor:
                     start = value.find(secret, start + len(secret))
         return spans
 
-    def text_parts_with_rules(self, parts: Sequence[str]) -> list[tuple[str, tuple[str, ...]]]:
+    def text_parts_with_rules(
+        self,
+        parts: Sequence[str],
+        *,
+        prefix_limit: int | None = None,
+        left_word: bool = False,
+        right_word: bool = False,
+    ) -> list[tuple[str, tuple[str, ...]]]:
         """一次投影整个可读通道；跨块凭据的每个受影响块都带掩码和规则。"""
-        spans = self._spans("".join(parts))
+        whole = "".join(parts)
+        spans = self._spans(whole, left_word=left_word, right_word=right_word)
         if len(parts) > 1:
             # 各块也可独立展示，因此块首、块尾的词边界同样有效。
             offset = 0
@@ -175,6 +194,10 @@ class SecretRedactor:
                 groups[-1] = left, max(right, end), rules
             else:
                 groups.append((start, end, [rule]))
+        if prefix_limit is not None:
+            for left, right, names in groups:
+                if len(whole[left:right].encode("utf-8", "surrogatepass")) > prefix_limit:
+                    names.insert(0, _OVERFLOW)
         result: list[tuple[str, tuple[str, ...]]] = []
         position = 0
         index = 0
@@ -260,14 +283,17 @@ class SecretRedactor:
                     key = json.loads(match.group().rsplit(":", 1)[0])
                 except ValueError:
                     continue
-                if not _auth_field(key):
+                mode = _field_mode(None, key)
+                if mode not in {"authentication_field", "json_string"}:
                     continue
                 parts.extend((text[end : match.end()], json.dumps(REDACTED)))
                 try:
                     _, end = decoder.raw_decode(text, match.end())
                 except (ValueError, RecursionError):
                     end = len(text)
-                found["/" + key] = ["authentication_field"]
+                found["/" + key] = [
+                    "authentication_field" if mode == "authentication_field" else "incomplete_json"
+                ]
             cleaned, rules = self.text_with_rules("".join((*parts, text[end:])))
             if rules:
                 found[""] = list(rules)
@@ -358,3 +384,310 @@ class SecretRedactor:
 
 def _marker(rule: str) -> str:
     return REDACTED if rule == "injected_secret" else f"<redacted:{rule}>"
+
+
+# 这里只识别仍可能延长的末尾。替换区间、规则名称及掩码均来自完整文本的规则。
+_PREFIX_LIMIT = 4096
+_OVERFLOW = "sensitive_prefix_overflow"
+_TOKEN_TAIL = re.compile(
+    rf"\b(?:sk-{_SK_CHARS}*|(?i:bearer\s+{_BEARER_CHARS}*)|AKIA[0-9A-Z]{{0,16}})\Z"
+)
+_PEM_HEADER = re.compile(r"-----BEGIN [A-Z ]*-{0,4}\Z")
+_BEARER_REST = re.compile(rf"(?i:{_BEARER_CHARS}*)")
+_SK_REST = re.compile(rf"{_SK_CHARS}*")
+
+
+def _prefix_size(text: str, literal: str) -> int:
+    """找结尾仍是字面量真前缀的最长后缀。"""
+    start = text.find(literal[0], max(0, len(text) - len(literal) + 1))
+    while start >= 0:
+        if literal.startswith(text[start:]):
+            return len(text) - start
+        start = text.find(literal[0], start + 1)
+    return 0
+
+
+def _word(char: str) -> bool:
+    return char == "_" or char.isalnum()
+
+
+class _TextStream:
+    def __init__(self, redactor: SecretRedactor) -> None:
+        self.redactor = redactor
+        self.literals = tuple(
+            filter(None, (*redactor._values, *_deployment_values.get(), *environment_secrets()))
+        )
+        self.pending = ""
+        self.left_word = False
+        self.skip_token: re.Pattern[str] | None = None
+        self.skip_space = False
+        self.skip_marker = ""
+        self.skip_unbounded_pem = False
+        self.skip_exact = 0
+
+    def _cut(self, text: str) -> int:
+        cut = len(text)
+        for literal in self.literals:
+            cut = min(cut, len(text) - _prefix_size(text, literal))
+        for size in (
+            _prefix_size(text, "sk-"),
+            _prefix_size(text, "AKIA"),
+            _prefix_size(text[-6:].lower(), "bearer "),
+        ):
+            if size:
+                start = len(text) - size
+                before_word = self.left_word if not start else _word(text[start - 1])
+                if not before_word:
+                    cut = min(cut, start)
+        contextual = "x" + text if self.left_word else text
+        if m := _TOKEN_TAIL.search(contextual):
+            cut = min(cut, m.start() - self.left_word)
+        if m := _PEM_HEADER.search(text):
+            cut = min(cut, m.start())
+        pem_prefix = _prefix_size(text, "-----BEGIN ")
+        if "-----BEGIN " in text:
+            for m in SECRET_PATTERNS[-1][1].finditer(text):
+                if not m.group().endswith(f"-----END {m[1]}-----"):
+                    cut = min(cut, m.start())
+                elif m.end() == len(text):
+                    pem_prefix = 0  # 整个 END 已匹配，末尾横线属于结束标记。
+        cut = min(cut, len(text) - pem_prefix)
+        # 一个已命中的凭据可能与另一个未决凭据相交。两者都安全后才能发布。
+        if cut < len(text):
+            for start, end, _ in sorted(
+                self.redactor._spans(text, left_word=self.left_word), reverse=True
+            ):
+                if start < cut < end:
+                    cut = start
+        return cut
+
+    def _overflow(self, tail: str) -> None:
+        # 超长注入值可能含空格、引号或换行，不能按常规 token 边界提前放行。
+        self.skip_exact = max(
+            (len(s) - _prefix_size(tail, s) for s in self.literals if _prefix_size(tail, s)),
+            default=0,
+        )
+        if "-----BEGIN " in tail:
+            # 只有完整且有界的标签才能验证对应 END。异常长且尚未识别的标签保守遮盖到流尾。
+            header = re.search(r"-----BEGIN ([A-Z ]*PRIVATE KEY)-----", tail)
+            if header is None or len(header[1]) + 14 > _PREFIX_LIMIT:
+                self.skip_unbounded_pem = True
+            else:
+                self.skip_marker = f"-----END {header[1]}-----"
+                size = _prefix_size(tail, self.skip_marker)
+                self.pending = tail[-size:] if size else ""
+        elif token := _TOKEN_TAIL.search(tail):
+            if token.group().lower().startswith("bearer"):
+                self.skip_space = token.group()[6:].isspace()
+                self.skip_token = _BEARER_REST
+            elif token.group().startswith("sk-"):
+                self.skip_token = _SK_REST
+
+    def feed(self, part: str) -> tuple[str, tuple[str, ...]]:
+        if self.skip_unbounded_pem:
+            return "", ()
+        if self.skip_exact:
+            consumed = min(len(part), self.skip_exact)
+            part = part[consumed:]
+            self.skip_exact -= consumed
+        if self.skip_marker:
+            joined = self.pending + part
+            self.pending = ""
+            index = joined.find(self.skip_marker)
+            if index < 0:
+                size = _prefix_size(joined, self.skip_marker)
+                self.pending = joined[-size:] if size else ""
+                return "", ()
+            part = joined[index + len(self.skip_marker) :]
+            self.skip_marker = ""
+        if self.skip_token:
+            if self.skip_space:
+                part = part.lstrip()
+                self.skip_space = not part
+            end = self.skip_token.match(part)
+            assert end is not None
+            part = part[end.end() :]
+            if not part:
+                return "", ()
+            self.skip_token = None
+        if not part:
+            return "", ()
+        text = self.pending + part
+        cut = self._cut(text)
+        public, rules = self.redactor.text_parts_with_rules(
+            (text[:cut],),
+            prefix_limit=_PREFIX_LIMIT,
+            left_word=self.left_word,
+            right_word=cut < len(text) and _word(text[cut]),
+        )[0]
+        if cut:
+            self.left_word = _word(text[cut - 1])
+        tail = text[cut:]
+        if len(tail.encode("utf-8", errors="surrogatepass")) <= _PREFIX_LIMIT:
+            self.pending = tail
+            return public, rules
+        self.pending = ""
+        self._overflow(tail)
+        return public + _marker(_OVERFLOW), (*rules, _OVERFLOW)
+
+    def finish(self, *, interrupted: bool = False) -> tuple[str, tuple[str, ...]]:
+        tail, self.pending = self.pending, ""
+        if not tail or self.skip_marker:
+            return "", ()
+        public, names = self.redactor.text_parts_with_rules(
+            (tail,), prefix_limit=_PREFIX_LIMIT, left_word=self.left_word
+        )[0]
+        if interrupted and public == tail:
+            return REDACTED, ("sensitive_prefix_incomplete",)
+        return public, names
+
+
+# 转义与连续文本整段解码；结构符号只用于识别认证字段值的边界。
+_JSON_LEXEME = re.compile(
+    r"\\u[dD][89aAbB][0-9A-Fa-f]{2}(?:\\u[dD][c-fC-F][0-9A-Fa-f]{2})?"
+    r'|\\u[0-9A-Fa-f]{0,4}|\\.?|["{}\[\]:,]|\s+|[^"\\{}\[\]:,\s]+'
+)
+
+
+class _ArgumentStream:
+    """工具执行保留原字节；审计按解码后的 JSON 词元应用同一组凭据与字段规则。"""
+
+    def __init__(self, redactor: SecretRedactor) -> None:
+        self.text = _TextStream(redactor)
+        self.escape = ""
+        self.quoted = False
+        self.key = ""
+        self.field_mode = self.value_mode = "ordinary"
+        self.embedded: str | None = None
+        self.hidden_depth = 0
+        self.hidden_string = False
+        self.hidden_atom = False
+
+    def feed(self, data: str) -> tuple[str, tuple[str, ...]]:
+        data, self.escape = self.escape + data, ""
+        output: list[str] = []
+        rules: list[str] = []
+
+        def emit(part: tuple[str, tuple[str, ...]]) -> None:
+            value, names = part
+            output.append(json.dumps(value)[1:-1] if self.quoted else value)
+            rules.extend(names)
+
+        for piece in _JSON_LEXEME.finditer(data):
+            token = piece.group()
+            if self.quoted and token != '"':
+                if self.hidden_string:
+                    # 即使隐藏值的末尾只到反斜线，也要记住下一片首个引号可能被转义。
+                    if token == "\\" and piece.end() == len(data):
+                        self.escape = token
+                    continue
+                value = token
+                if token.startswith("\\"):
+                    if len(data) - piece.start() < 12 and re.fullmatch(
+                        r"(?:\\u[dD][89aAbB][0-9A-Fa-f]{2})?(?:\\(?:u[0-9A-Fa-f]{0,3})?)?"
+                        r"|\\u[dD][89aAbB][0-9A-Fa-f]{2}",
+                        data[piece.start() :],
+                    ):
+                        self.escape = data[piece.start() :]
+                        break
+                    try:
+                        value = json.loads('"' + token + '"')
+                    except ValueError:
+                        value = REDACTED
+                if self.embedded is not None:
+                    if (
+                        len(value.encode("utf-8", "surrogatepass"))
+                        + len(self.embedded.encode("utf-8", "surrogatepass"))
+                        > _PREFIX_LIMIT
+                    ):
+                        self.embedded = None
+                        self.hidden_string = True
+                        output.append(_marker(_OVERFLOW) + '"')
+                        rules.append(_OVERFLOW)
+                    else:
+                        self.embedded += value
+                    continue
+                if len(self.key) <= 32:
+                    self.key += value.lower().replace("-", "").replace("_", "")[:33]
+                emit(self.text.feed(value))
+                continue
+            if self.hidden_atom:
+                if not token.isspace() and token not in {",", "}", "]"}:
+                    continue
+                self.hidden_atom = False
+            if self.hidden_depth and not self.quoted and token != '"':
+                self.hidden_depth += int(token in ("{", "[")) - int(token in ("}", "]"))
+                continue
+            if self.value_mode == "json_string" and not token.isspace():
+                if token == '"':
+                    self.embedded = ""
+                self.value_mode = "ordinary"
+            if self.value_mode == "authentication_field" and not token.isspace():
+                self.value_mode = "ordinary"
+                emit(self.text.finish())
+                output.append(json.dumps(REDACTED))
+                rules.append("authentication_field")
+                if token == '"':
+                    self.quoted = self.hidden_string = True
+                elif token in ("{", "["):
+                    self.hidden_depth = 1
+                else:
+                    self.hidden_atom = True
+                continue
+            if token == '"':
+                if self.quoted:
+                    if not self.hidden_string:
+                        emit(self._finish_value())
+                        output.append(token)
+                        self.field_mode = _field_mode(
+                            None,
+                            "provider_replay_fields"
+                            if self.key == "providerreplayfields"
+                            else self.key,
+                        )
+                    self.quoted = self.hidden_string = False
+                else:
+                    self.hidden_string = bool(self.hidden_depth)
+                    if not self.hidden_string:
+                        emit(self.text.finish())
+                        output.append(token)
+                    self.quoted = True
+                    self.key = ""
+                    self.field_mode = "ordinary"
+                self.text = _TextStream(self.text.redactor)
+                continue
+            if token == ":":
+                self.value_mode, self.field_mode = self.field_mode, "ordinary"
+            elif not token.isspace():
+                self.field_mode = "ordinary"
+            emit(self.text.feed(token))
+        return "".join(output), tuple(dict.fromkeys(rules))
+
+    def _finish_value(self, *, interrupted: bool = False) -> tuple[str, tuple[str, ...]]:
+        if self.embedded is not None:
+            value, self.embedded = self.embedded, None
+            clean, paths = self.text.redactor.error_body(value)
+            return clean, tuple(dict.fromkeys(name for names in paths.values() for name in names))
+        clean, names = self.text.finish(interrupted=interrupted)
+        return clean, names
+
+    def finish(self, *, interrupted: bool = False) -> tuple[str, tuple[str, ...]]:
+        clean, names = self._finish_value(interrupted=interrupted)
+        return (json.dumps(clean)[1:-1] if self.quoted else clean), names
+
+
+class StreamRedactor:
+    """每个流通道独享一份有界前缀，结束时发布剩余的安全文本。"""
+
+    def __init__(self, redactor: SecretRedactor, *, structured: bool = False) -> None:
+        self._stream = _ArgumentStream(redactor) if structured else _TextStream(redactor)
+
+    @property
+    def pending_text(self) -> str:
+        return self._stream.pending if isinstance(self._stream, _TextStream) else ""
+
+    def feed(self, text: str) -> tuple[str, tuple[str, ...]]:
+        return self._stream.feed(text)
+
+    def finish(self, *, interrupted: bool = False) -> tuple[str, tuple[str, ...]]:
+        return self._stream.finish(interrupted=interrupted)

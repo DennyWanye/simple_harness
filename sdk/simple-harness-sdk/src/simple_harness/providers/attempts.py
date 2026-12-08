@@ -15,6 +15,7 @@ from .base import CancelToken, ProviderRequest, ProviderResponse, ProviderTarget
 from .errors import ProviderError, ProviderProtocolError
 from .reasoning import project_response, request_for_replay_target
 from .redaction import SecretRedactor
+from .stream_parts import StreamPart, StreamPartsWriter
 
 if TYPE_CHECKING:
     from simple_harness.runtime.ports import ProviderPort
@@ -90,6 +91,8 @@ class PhysicalAttempt:
     """本次叶子出站的上下文，在公开错误缩减前接收可用的协议信息。"""
 
     def __init__(self, redactor: SecretRedactor) -> None:
+        self.streamed = False
+        self.commit_stream_parts: Callable[[list[StreamPart]], None] | None = None
         self.redactor = redactor
         self.status: int | None = None
         self.request_id: str | None = None
@@ -100,6 +103,9 @@ class PhysicalAttempt:
         self.raw_error: dict[str, Any] = {}
         self.response: ProviderResponse | None = None
         self.reasoning_on_error: list[dict[str, Any]] | None = None
+
+    def open_stream(self) -> StreamPartsWriter:
+        return StreamPartsWriter(self.commit_stream_parts)
 
     def observe_payload(self, payload: Any) -> None:
         if not isinstance(payload, Mapping):
@@ -195,6 +201,9 @@ class PhysicalAttempt:
             finish_reason=self.finish_reason,
             usage=self.usage,
             finished_at=scope.clock(),
+            partial_reason=self.stage
+            if self.streamed and error is not None and self.stage != "http_status"
+            else None,
         )
         try:
             scope.writer.finish_provider_attempt(
@@ -218,6 +227,8 @@ class PhysicalAttempt:
             missing = ReasoningBlock(
                 "unrecognized", "unavailable", None, None, 0, reason="disk_failure"
             )
+            if self.streamed and error is None:
+                metadata["partial_reason"] = "disk_failure"
             scope.writer.finish_provider_attempt(
                 attempt_id,
                 **metadata,
@@ -238,6 +249,7 @@ def physical_attempt(
     requested_model: str | None = None,
 ) -> Iterator[PhysicalAttempt]:
     observation = PhysicalAttempt(redactor)
+    observation.streamed = wire_body is not None and wire_body.get("stream") is True
     scope = _invocation.get()
     if scope is None:
         yield observation
@@ -262,6 +274,10 @@ def physical_attempt(
         fallback_from=leaf.fallback_from if leaf is not None else None,
         started_at=scope.clock(),
     )
+    if observation.streamed:
+        observation.commit_stream_parts = lambda parts: scope.writer.append_stream_parts(
+            attempt_id, parts
+        )
     if leaf is not None:
         leaf.attempt_id = attempt_id
     try:

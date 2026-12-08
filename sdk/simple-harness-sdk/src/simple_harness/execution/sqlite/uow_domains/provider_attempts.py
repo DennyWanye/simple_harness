@@ -1,11 +1,14 @@
 # SPDX-FileCopyrightText: 2026 DennyWanye
 # SPDX-License-Identifier: Apache-2.0
-"""非流式出站凭据：交接后开始，响应模型规范化前封口。"""
+"""物理出站凭据、已确认流片段及终态。"""
 
 from __future__ import annotations
 
+import hashlib
 import json
+import sqlite3
 import time
+from contextlib import closing
 from typing import Literal
 
 from simple_harness.contracts import JsonValue, canonical_json
@@ -13,10 +16,74 @@ from simple_harness.execution.content_store import put_object
 from simple_harness.execution.request_envelope import store_request_envelope
 from simple_harness.execution.response_objects import store_public_response_objects
 from simple_harness.execution.uow import UnitOfWorkConflict
-from simple_harness.providers.base import ProviderTarget
+from simple_harness.providers.base import ProviderTarget, ReasoningBlock
+from simple_harness.providers.stream_parts import StreamPart
 
+from ..database import Database
 from .core import ExecutionUnitOfWorkCore
 from .support import _time
+
+
+def _partial_reasoning(
+    database: Database,
+    attempt_id: int,
+    reason: str,
+) -> list[JsonValue]:
+    # 已确认字节只保留在只增行；错误对象记录取证所需的来源和每块水位。
+    blocks: dict[tuple[str, str, int], tuple[int, set[str]]] = {}
+    for channel, source, index, end, raw_rules in database.connection.execute(
+        "SELECT channel,source_field,block_index,confirmed_offset,redaction_rules_json "
+        "FROM audit_stream_parts WHERE attempt_id=? AND "
+        "channel IN ('reasoning','opaque','opaque_ref','unrecognized') ORDER BY seq",
+        (attempt_id,),
+    ):
+        key = channel, source, index
+        _, rules = blocks.get(key, (0, set()))
+        rules.update(json.loads(raw_rules))
+        blocks[key] = end, rules
+    if not blocks:
+        return [
+            ReasoningBlock("unrecognized", "unavailable", None, None, 0, reason=reason).to_json()
+        ]
+    return [
+        ReasoningBlock(
+            "text" if channel == "reasoning" else channel,
+            "truncated" if reason == "protocol_limit" else "partial",
+            source,
+            None,
+            offset,
+            tuple(sorted(rules)),
+            reason="local_protocol_limit" if reason == "protocol_limit" else reason,
+        ).to_json()
+        for (channel, source, _), (offset, rules) in blocks.items()
+    ]
+
+
+def interrupt_open_attempts(
+    database: Database,
+    invocation_id: str,
+    handoff_attempt: int,
+    finished_at: float,
+) -> None:
+    # 调用方已在同一事务内验证旧运行租约并封口逻辑交接。
+    rows = database.connection.execute(
+        "SELECT attempt_id FROM provider_attempts WHERE invocation_id=? AND handoff_attempt=? "
+        "AND status='started'",
+        (invocation_id, handoff_attempt),
+    ).fetchall()
+    for (attempt_id,) in rows:
+        reason = "recovered_after_handoff"
+        reasoning = _partial_reasoning(database, attempt_id, reason)
+        database.connection.execute(
+            "UPDATE provider_attempts SET status='partial', finished_at=?, "
+            "reasoning_ref=?, error_ref=? WHERE attempt_id=?",
+            (
+                finished_at,
+                put_object(database, "attempt_reasoning", reasoning),
+                put_object(database, "attempt_error", {"stage": "recovery", "code": reason}),
+                attempt_id,
+            ),
+        )
 
 
 class ProviderAttemptMixin(ExecutionUnitOfWorkCore):
@@ -61,7 +128,7 @@ class ProviderAttemptMixin(ExecutionUnitOfWorkCore):
                 origin = connection.execute(
                     "SELECT 1 FROM provider_attempts a JOIN provider_invocations i "
                     "ON i.invocation_id=a.invocation_id WHERE a.attempt_id=? AND i.run_id=? "
-                    "AND a.status='failed'",
+                    "AND a.status IN ('failed','partial')",
                     (fallback_from, invocation["run_id"]),
                 ).fetchone()
                 if origin is None:
@@ -103,6 +170,43 @@ class ProviderAttemptMixin(ExecutionUnitOfWorkCore):
             assert cursor.lastrowid is not None
             return cursor.lastrowid
 
+    def append_stream_parts(self, attempt_id: int, parts: list[StreamPart]) -> None:
+        # 后台线程用独立连接；主连接的其他事务不能意外提交或回滚此批。
+        with closing(sqlite3.connect(self.database.path.as_uri() + "?mode=rw", uri=True)) as db:
+            db.execute("PRAGMA foreign_keys=ON")
+            db.execute("PRAGMA recursive_triggers=ON")
+            db.execute("PRAGMA synchronous=FULL")
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                changed = db.execute(
+                    "UPDATE provider_attempts SET confirmed_offset=confirmed_offset+? "
+                    "WHERE attempt_id=? AND status='started'",
+                    (sum(len(p.content) for p in parts), attempt_id),
+                ).rowcount
+                if changed != 1:
+                    raise UnitOfWorkConflict("stream owner is missing or already finished")
+                db.executemany(
+                    "INSERT INTO audit_stream_parts (attempt_id,seq,channel,source_field,"
+                    "block_index,segment_index,part_index,byte_offset,content,sha256,"
+                    "redaction_rules_json) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        (
+                            attempt_id,
+                            p.seq,
+                            p.channel,
+                            p.source_field,
+                            p.block_index,
+                            p.segment_index,
+                            p.part_index,
+                            p.byte_offset,
+                            p.content,
+                            hashlib.sha256(p.content).hexdigest(),
+                            json.dumps(p.rules),
+                        )
+                        for p in parts
+                    ),
+                )
+
     def latest_attempt_target(
         self, invocation_id: str, handoff_attempt: int
     ) -> ProviderTarget | None:
@@ -125,11 +229,18 @@ class ProviderAttemptMixin(ExecutionUnitOfWorkCore):
         reasoning: JsonValue = None,
         error: JsonValue = None,
         provider_succeeded: bool | None = None,
+        partial_reason: str | None = None,
         finished_at: float | None = None,
     ) -> None:
         succeeded = error is None if provider_succeeded is None else provider_succeeded
+        status = (
+            "partial" if partial_reason is not None else ("succeeded" if succeeded else "failed")
+        )
         # 只接受适配器已生成的审计投影。CAS 引用和终态同事务提交，读者不会看到半条回复。
         with self.database.transaction() as connection:
+            if partial_reason is not None:
+                reasoning = _partial_reasoning(self.database, attempt_id, partial_reason)
+                content = None
             content_ref, reasoning_ref = store_public_response_objects(
                 self.database, content, reasoning
             )
@@ -147,9 +258,15 @@ class ProviderAttemptMixin(ExecutionUnitOfWorkCore):
                     reasoning_ref,
                     None if error is None else put_object(self.database, "attempt_error", error),
                     _time(time.time() if finished_at is None else finished_at),
-                    "succeeded" if succeeded else "failed",
+                    status,
                     attempt_id,
                 ),
             ).rowcount
             if changed != 1:
                 raise UnitOfWorkConflict("physical attempt is missing or already finished")
+            if status == "succeeded" and content_ref is not None and reasoning_ref is not None:
+                # 成功对象与分段清理一起提交；回滚时保留之前已确认的全部片段。
+                connection.execute(
+                    "DELETE FROM audit_stream_parts WHERE attempt_id=? AND channel!='error'",
+                    (attempt_id,),
+                )

@@ -14,6 +14,7 @@ from enum import Enum
 from typing import Any, TypeVar
 
 from simple_harness.contracts import canonical_json
+from simple_harness.execution.provider_invocations import ProviderInvocationRecord
 
 from ..artifacts.input_bindings import AcceptedOutputsIndex, ResolutionPolicy
 from ..contracts.evidence_state import ValidityWitness
@@ -43,7 +44,11 @@ def _document(value: Any) -> Any:
     if callable(method):
         return _document(method())
     if is_dataclass(value) and not isinstance(value, type):
-        return {field.name: _document(getattr(value, field.name)) for field in fields(value)}
+        members = fields(value)
+        if isinstance(value, ProviderInvocationRecord):
+            # 请求读取器和惰性回复缓存只属于当前进程。引用和语义指纹已参与记录比较。
+            members = tuple(field for field in members if field.compare)
+        return {field.name: _document(getattr(value, field.name)) for field in members}
     if isinstance(value, Mapping):
         # AcceptedOutputsIndex uses (occurrence, port) keys. Preserve the complete
         # key, rather than joining it with an ambiguous delimiter.

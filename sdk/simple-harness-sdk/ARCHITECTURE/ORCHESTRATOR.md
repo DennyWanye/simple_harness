@@ -1,4 +1,27 @@
-最后更新：2026-12-09（`sdk/audit-export` 工作区源码，审计导出单元 2a）。
+最后更新：2026-12-09（`sdk/audit-export` 工作区源码，审计导出单元 2b）。
+
+### 流式模型调用与中断
+
+内置 OpenAI-compatible 适配器按 SSE 行解码 UTF-8，在每个 delta 可识别时生成公开投影。正文安全前缀先通过现有回调发布。工具执行参数保持原值，审计投影单独处理 JSON 认证字段；签名及密文按 opaque 记录。文本通道保留至多 4 KiB 未决前缀，溢出记录 `sensitive_prefix_overflow`。异常长且无法验证结束标签的 PEM 保守遮盖到本次流结束。
+
+所属执行库的 `audit_stream_parts` 使用 `(attempt_id, seq)` 排序。另一个唯一键是 `(attempt_id, channel, source_field, block_index, segment_index, part_index)`。子片保存块内字节偏移、公开字节 BLOB、SHA-256 与规则。行尾确认偏移由起始偏移加 BLOB 长度计算。每个来源块按 64 KiB 切逻辑段，同一次尝试累计 32 KiB 或经过 250 ms 即提交；空闲计时器独立于下一次网络读取。首次 finish 帧、流尾及正常异常清理触发刷新。独立 SQLite 连接在一个事务中追加行并增加尝试总确认字节数。每个写盘器最多一个在途事务，确认后再消费后续输入。
+
+缺少 DONE、半行、UTF-8 半字符、坏 JSON、SSE 错误帧、断连、超时及取消均可留下 `partial` 尝试。可确认的错误尾与独立到达的 usage 分别留存。思考元数据记录已提交的块偏移：未见思考时为 `unavailable`，本地协议超限为 `truncated / local_protocol_limit`，写盘失败注明 `disk_failure`。恢复流程在原逻辑交接的租约检查与结算事务中封口开放尝试，保留原确认位置。成功封口在同一个 SQLite 事务内登记成功对象、更新物理尝试，并用一次 DELETE 删除该尝试除 `error` 之外的所有分段。逻辑回复与物理尝试共享一份公开正文和一份公开思考，超过对象阈值时沿用 CAS。完整工具调用可从成功回复读取。中断或失败时，已收到并确认的公开正文和思考只保存在分段中，尝试记录保留确认偏移。成功对象因磁盘错误无法写入时，尝试标为 `partial`，原分段保留。协议要求的原始续接材料使用既有独立私有对象。
+
+#### 单元 2b 本地验证
+
+2026-12-09 三组指定测试覆盖 23 个文件，单元 2b 为 52 通过，单元 2a 为 88 通过，第 1 步为 315 通过、14 项缺少可选 Memory SDK 而跳过，共 455 通过、0 失败。大回复用例从成功对象读回正文和思考，核对正文与 UI 预览一致，并检查成功尝试的分段已清空。独立用例核对错误分段和其他尝试仍在、成功对象写入失败时保留分段，以及封口事务回滚后重开库仍可读取原分段。SIGKILL 用例在第二批受阻时终止子进程，核对恢复后第一批的字节与确认偏移。此次封口修订的 3 个 Python 文件通过 Ruff、格式与 mypy 检查。部署清单用原上游证据重新生成，发布门状态为 `NOT_RUN`。
+
+运行索引为仓库根目录 `.local-test-evidence/2026-12-09/audit-stream-single-copy/`。分组命令见[单元 2b 任务书](../../../plans/2026-12-09-agent-audit-export/task-step2b.md)。
+
+| 文件 | SHA-256 |
+|---|---|
+| `green-0.log` | `df72f809d82781e007c973e65682dc15c87a60352694d159278dfd1253e209cf` |
+| `green-1.log` | `1e58bc518dff06b87fb80fa6b2250b7dcc648f2feb1dfa52cd5bde9dee55dedf` |
+| `green-2.log` | `ac982aeec36fd73ca60c11a1627f1044ed73d55f600a20fc0110ac3b927739c3` |
+| `ruff.log` | `82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18` |
+| `format.log` | `eee76f865de5a9f2456950f710ae5d5f9b5bd0ea02aa54f614c5eed6642a0bfd` |
+| `mypy.log` | `8228fcc5ce46d42d01caf3cd941f4e9c5f2bcc372bb5b147a2f0572d2dd675a8` |
 
 ### 非流式模型调用与回退
 
@@ -7,7 +30,7 @@
 - 正文和可读思考在模型出口进行一次脱敏，工具参数按原值交给执行器。逻辑成功回复与物理尝试共用 `content_ref`、`reasoning_ref`。两个引用分别寻址含正文和规则的 `attempt_content` 对象、有序块数组 `attempt_reasoning`。ReAct 检查点及成功核对回执也保存这些引用。故障尝试另有 `error_ref`。思考块保序，含来源、别名、格式、完整性、规则和已确认的 UTF-8 字节数。正常结束且未返回思考标为 `not_returned`，无法判定标为 `unavailable`，截断注明 provider 长度或本地协议上限。
 - `REASONING_REPLAY` 将整个私有续接字典按规范 JSON 存为一个 `private_continuation` 对象。原始思考、`replay_fields` 字符串和物理目标身份均原样保存。相同的续接对象可由执行账和检查点复用。审计只读取 `attempt_content` 和 `attempt_reasoning`；执行器仅向同目标回传私有材料。即使原始思考与公开思考相同，也有意在私有对象中保留一份，以直接还原回放字符串的字节。工具参数在逻辑提议中按原值内联。
 - HTTP 分类和 JSON 错误映射前保留审计诊断。工具参数解析失败仍可读取独立取得的正文、思考与用量。返回的用量不全时，已报告的非负计数逐字段保留，缺失字段为 null。内容卷写入失败而执行库仍可提交时，物理尝试保留 provider 结果状态、可得用量及 `disk_failure`。若逻辑结算也无法持久化所需内容，执行库将该调用标为 `unknown`。已有大对象写命中只检查类型、编码版本和字节数，读取仍验证完整摘要。
-- 物理记账默认启用。流式增量、工具观察、调用树遍历和公开 reader 由后继单元实施。
+- 物理记账默认启用。工具观察、调用树遍历和公开 reader 由后继单元实施。
 
 宿主按需从 `record.response_json` 取得冻结的公开回复。`read_run_operation_audit` 的 provider 结果摘要与这份回复的规范 JSON 一致。元数据查询直接使用落库的 `public_response_hash`。展开回复时验证内容对象的类型、摘要和公开回复摘要。缺失、损坏或错指对象会使恢复报完整性错误。
 

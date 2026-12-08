@@ -1,4 +1,7 @@
-最后更新：2026-12-09（`sdk/audit-export` 工作区源码）。
+最后更新：2026-12-09（`sdk/audit-export` 工作区源码，审计导出单元 2b）。
+
+内置流式提供方默认向执行库的 `audit_stream_parts` 追加分段。成功时公开正文与思考各存一份，由逻辑回复与物理尝试共享，`error` 分段保留。失败或中断的流只从已确认分段读取公开内容。独立调用无执行库绑定时仍提供相同的安全预览。[SDK 编排边界与验收证据](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)
+
 SDK 源码的非流式模型审计默认启用，Host 池及包装器将物理记账传到实际叶子。实际应用层请求保存为 wire/audit 信封，自定义 provider 默认记录 SDK 边界。旧回退文件读写和 Host 查询方法已删除，回执继续提供模型调用数量。逻辑成功回复以类型化引用复用物理尝试已保存的正文和思考。执行器按单个私有续接引用读取同目标协议材料。ReAct 通过 SDK 调用协调器传递引擎回合号；直接挂载的普通 provider 端口沿用原调用签名。[SDK 编排边界与验收证据](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)
 
 Host 适配层的 composition 与工具分页仍可通过只读 `record.request_json` 取得冻结 JSON，再用原解码器及请求指纹核验。SDK 从信封按需重建该属性；执行库和 checkpoint 只存引用。预算读取信封中的输出上限，普通及原生 Assurance 共用重建器。当前交付为 SDK 源码，wheel 发布与 Host 钉版留在计划单元 5。[运行与验证边界](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)

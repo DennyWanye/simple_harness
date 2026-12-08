@@ -113,7 +113,8 @@ CREATE TABLE provider_attempts (
     provider_request_id TEXT,
     started_at REAL NOT NULL,
     finished_at REAL,
-    status TEXT NOT NULL CHECK(status IN ('started', 'succeeded', 'failed')),
+    status TEXT NOT NULL CHECK(status IN ('started', 'succeeded', 'failed', 'partial')),
+    confirmed_offset INTEGER NOT NULL DEFAULT 0 CHECK(confirmed_offset >= 0),
     retry_of INTEGER REFERENCES provider_attempts(attempt_id) ON DELETE SET NULL,
     fallback_from INTEGER REFERENCES provider_attempts(attempt_id) ON DELETE SET NULL,
     wire_request_ref TEXT REFERENCES request_envelopes(request_ref),
@@ -127,9 +128,26 @@ CREATE TABLE provider_attempts (
     error_ref TEXT REFERENCES request_objects(object_ref),
     UNIQUE(invocation_id, handoff_attempt, physical_ordinal),
     CHECK((status = 'started') = (finished_at IS NULL)),
-    CHECK(status != 'failed' OR error_ref IS NOT NULL),
+    CHECK(status NOT IN ('failed','partial') OR error_ref IS NOT NULL),
     CHECK(status != 'started' OR error_ref IS NULL),
     CHECK((visibility = 'wire') = (wire_request_ref IS NOT NULL))
+) STRICT;
+CREATE TABLE audit_stream_parts (
+    attempt_id INTEGER NOT NULL REFERENCES provider_attempts(attempt_id) ON DELETE CASCADE,
+    seq INTEGER NOT NULL CHECK(seq >= 0),
+    channel TEXT NOT NULL,
+    source_field TEXT NOT NULL,
+    block_index INTEGER NOT NULL,
+    segment_index INTEGER NOT NULL CHECK(segment_index >= 0),
+    part_index INTEGER NOT NULL CHECK(part_index >= 0),
+    byte_offset INTEGER NOT NULL CHECK(byte_offset >= 0),
+    content BLOB NOT NULL CHECK(length(content) BETWEEN 1 AND 32768),
+    confirmed_offset INTEGER GENERATED ALWAYS AS (byte_offset + length(content)) VIRTUAL,
+    sha256 TEXT NOT NULL CHECK(length(sha256) = 64),
+    redaction_rules_json TEXT NOT NULL CHECK(json_valid(redaction_rules_json)),
+    PRIMARY KEY(attempt_id, seq),
+    UNIQUE(attempt_id, channel, source_field, block_index, segment_index, part_index),
+    CHECK(segment_index = byte_offset / 65536 AND confirmed_offset <= (segment_index + 1) * 65536)
 ) STRICT;
 """
     )

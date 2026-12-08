@@ -1,5 +1,8 @@
-最后更新：2026-12-09（`sdk/audit-export` 工作区源码）。
-Agent 运行审计导出单元 2a 已完成源码定向验收，子工作流完成后的父 ReAct 续接已修复。单元 2a 与第 1 步联跑 18 个文件，在私有续接简化后分别 88 通过、315 通过，共 0 失败；第 1 步有 14 项缺少可选 Memory SDK 而跳过。逻辑调用和对应物理尝试共享公开正文和思考，同目标回放读取一个完整私有对象。逻辑调用、实际出站、非流式思考、私有回放、回退和 provider 错误证据已接通。流式增量、工具观察、调用树遍历、公开 reader 和发版仍待后续单元。[SDK 编排边界与验收证据](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)
+最后更新：2026-12-09（`sdk/audit-export` 工作区源码，审计导出单元 2b）。
+
+Agent 运行审计导出单元 2b 已完成源码定向验收。成功流的公开正文、思考各存一份，失败或中断的尝试保留已确认分段。用例覆盖 32 KiB / 250 ms 批提交、单批背压、跨片段脱敏、封口事务回滚及进程终止恢复。三个指定组分别 52、88、315 项通过，共 455 项通过、0 失败，14 项缺少可选 Memory SDK 而跳过。[SDK 编排边界与验收证据](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)
+
+Agent 运行审计导出单元 2a 已完成源码定向验收，子工作流完成后的父 ReAct 续接已修复。单元 2a 与第 1 步联跑 18 个文件，在私有续接简化后分别 88 通过、315 通过，共 0 失败；第 1 步有 14 项缺少可选 Memory SDK 而跳过。逻辑调用和对应物理尝试共享公开正文和思考，同目标回放读取一个完整私有对象。逻辑调用、实际出站、非流式思考、私有回放、回退和 provider 错误证据已接通。工具观察、调用树遍历、公开 reader 和发版仍待后续单元。[SDK 编排边界与验收证据](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)
 
 Agent 运行审计导出已完成单元 1 的请求持久化接线：执行库 v12、原生 ARP v13、数据根格式 v1 随新根默认启用。计划内 319 通过、0 失败、14 项缺少可选 Memory SDK 而跳过，ARP schema 专项 7 通过。单元 1 已验证 checkpoint 先于调用记录落盘后冷恢复。详见[单元范围](../plans/2026-12-09-agent-audit-export/00-PLAN.md)及[验证记录](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)。
 

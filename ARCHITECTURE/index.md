@@ -1,4 +1,7 @@
-最后更新：2026-12-09（`sdk/audit-export` 工作区源码）。
+最后更新：2026-12-09（`sdk/audit-export` 工作区源码，审计导出单元 2b）。
+
+SDK 流式模型审计先向预览发布安全正文，再分批提交到执行库。成功封口后，逻辑调用和物理尝试共用一份公开正文和一份公开思考。中断时按最后确认偏移读取分段。单元 2b 与两组前序回归共 455 项通过，14 项可选依赖跳过。[SDK 编排边界与验收证据](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)
+
 SDK 模型审计已接通非流式实际出站、回退、脱敏思考与私有回放。单元 2a 与第 1 步联合回归共 403 项通过、14 项可选依赖跳过，覆盖公开回复去重、独立私有续接对象的回放字节和子工作流完成后父 ReAct Run 续接。[SDK 编排边界与验收证据](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)
 
 SDK 执行请求已切换为消息级内容寻址，Host 开始写入前校验数据根。单元 1 定向验证为 319 通过、14 项可选依赖跳过，ARP schema 专项另有 7 通过。详见[编排边界](AGENT_ORCHESTRATION.md)和[SDK 架构与本地验证索引](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)。

@@ -48,6 +48,7 @@ from .. import context_use
 from ..context_use import prepare, read_grant, require_handoff, verify_terminal, view
 from ..provider_accounting import ProviderAccountingMixin
 from .core import ExecutionUnitOfWorkCore
+from .provider_attempts import interrupt_open_attempts
 from .support import _fault, _reconciliation_resolution, _required, _thaw_json, _time
 
 
@@ -596,6 +597,11 @@ class ProviderInvocationMixin(ExecutionUnitOfWorkCore, ProviderAccountingMixin):
             ).rowcount
             if changed != 1:
                 raise UnitOfWorkConflict("provider invocation settlement CAS failed")
+            if require_expired_runtime_lease:
+                assert record.settled_at is not None
+                interrupt_open_attempts(
+                    self.database, record.invocation_id, record.handoff_attempt, record.settled_at
+                )
             _fault(fault, "provider_settlement.ledger.after_write")
             _insert_provider_projection_receipt(connection, record)
             _fault(fault, "provider_settlement.outbox.after_write")

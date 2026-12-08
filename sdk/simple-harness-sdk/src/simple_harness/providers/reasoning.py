@@ -26,7 +26,7 @@ from .base import (
 from .errors import ProviderProtocolError
 from .redaction import OPAQUE_TYPES, SecretRedactor, is_opaque_field
 
-_REPLAY_FIELDS = (
+REASONING_FIELDS = (
     "reasoning_content",
     "reasoning",
     "reasoning_details",
@@ -115,7 +115,7 @@ def public_content_block(block: ContentBlock) -> dict[str, JsonValue]:
     raise ValueError("provider response contains an unsupported public content block")
 
 
-def _reasoning_type(kind: object) -> bool:
+def is_reasoning_type(kind: object) -> bool:
     return isinstance(kind, str) and (
         kind in OPAQUE_TYPES | _TEXT_TYPES or kind.startswith(("reasoning.", "thinking."))
     )
@@ -161,7 +161,7 @@ def request_for_replay_target(
 
 def apply_replay_fields(payload: dict[str, Any], fields_json: str) -> None:
     fields = json.loads(fields_json)
-    for name in _REPLAY_FIELDS:
+    for name in REASONING_FIELDS:
         if name in fields:
             payload[name] = fields[name]
     if "content_blocks" in fields:
@@ -298,7 +298,7 @@ class _Projection:
                 raise ProviderProtocolError(
                     public_message="invalid chat response: malformed content block"
                 )
-            if _reasoning_type(part["type"]):
+            if is_reasoning_type(part["type"]):
                 private.setdefault("content_blocks", []).append([index, part])
                 self.reasoning(part, f"message.content[{index}]")
             else:
@@ -323,6 +323,13 @@ class _Projection:
         if isinstance(raw, list):
             return [self.body(v) for v in raw]
         return raw
+
+
+def reasoning_fragments(value: Any, source: str, redactor: SecretRedactor) -> list[ReasoningBlock]:
+    """增量与非流式回复共用块类型、签名及未知结构的识别。"""
+    projection = _Projection(redactor, None)
+    projection.reasoning(value, source)
+    return projection.blocks
 
 
 def project_response(
@@ -366,7 +373,7 @@ def project_response(
     prior_alias: tuple[Any, str, range] | None = None
     for field_name, raw in wire_message.items():
         source = f"message.{field_name}"
-        if field_name in _REPLAY_FIELDS and raw is not None:
+        if field_name in REASONING_FIELDS and raw is not None:
             if field_name == "reasoning_content" and isinstance(raw, str):
                 replay_text = raw
             else:
