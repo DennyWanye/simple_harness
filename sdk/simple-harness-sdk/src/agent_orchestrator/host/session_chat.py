@@ -82,8 +82,10 @@ COMMAND_SCHEMAS = {
                     "每条一个要求。要产出文件就写 file:<工作区相对路径>，冒号后只写路径，"
                     "对文件内容的要求另起一条，例如 "
                     '["file:docs/report.md", "report.md 按月列出合计"]；'
-                    '写成 "file:docs/report.md 按月列出合计" 会被拒绝（file_criterion_not_a_path），'
-                    '写成 "file:docs/report.md，按月列出合计" 会被当成一个奇怪的文件名、永远验收不过。'
+                    '写成 "file:docs/report.md 按月列出合计" 会被拒绝'
+                    "（file_criterion_not_a_path），"
+                    '写成 "file:docs/report.md，按月列出合计" 会被当成一个奇怪的文件名、'
+                    "永远验收不过。"
                 ),
             },
             "reason": {"type": "string"},
@@ -431,10 +433,20 @@ class SessionChatService(ChatService):
         return result
 
     def _append(self, row: Any) -> None:
-        # Project the immutable Agent error into the JSON receipt returned and journaled here.
-        if row.get("error") is not None:
-            row["error"] = thaw_json(row["error"])
+        # 把冻结错误转换为公开回执可持久化的 JSON。
         with self.session._store.transaction():
+            if row.get("error") is not None:
+                detail = thaw_json(row["error"])
+                self.session._store.observe(
+                    row["input_id"],
+                    "error",
+                    {
+                        "stage": "session_chat_receipt",
+                        "code": detail.get("code") if isinstance(detail, dict) else None,
+                        "error": detail,
+                    },
+                )
+                row["error"] = self.session._store.public(detail)
             self.session._store.put("chat_receipts", row["input_id"], row)
         self.session._checkpoint("chat_receipt_recorded")
 

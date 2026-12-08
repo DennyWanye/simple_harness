@@ -265,7 +265,7 @@ class CommandIngress:
                 (row["command_id"],),
             ).fetchone()
             assert claimed is not None and claimed["raw_payload_json"] is not None
-            _record_audit(connection, row["command_id"], "claimed", now)
+            _record_audit(self._database, connection, row["command_id"], "claimed", now)
             return CommandClaim(
                 _receipt(claimed),
                 str(claimed["raw_payload_json"]),
@@ -316,7 +316,9 @@ class CommandIngress:
                 (claim.receipt.command_id,),
             ).fetchone()
             assert row is not None
-            _record_audit(connection, claim.receipt.command_id, "transition", now, claim=claim)
+            _record_audit(
+                self._database, connection, claim.receipt.command_id, "transition", now, claim=claim
+            )
             return _receipt(row)
 
     def retry(
@@ -354,7 +356,9 @@ class CommandIngress:
                 (claim.receipt.command_id,),
             ).fetchone()
             assert row is not None
-            _record_audit(connection, claim.receipt.command_id, "retry", now, claim=claim)
+            _record_audit(
+                self._database, connection, claim.receipt.command_id, "retry", now, claim=claim
+            )
             return _receipt(row)
 
     def reject(
@@ -389,7 +393,9 @@ class CommandIngress:
                 (claim.receipt.command_id,),
             ).fetchone()
             assert row is not None
-            _record_audit(connection, claim.receipt.command_id, "rejected", now, claim=claim)
+            _record_audit(
+                self._database, connection, claim.receipt.command_id, "rejected", now, claim=claim
+            )
             return _receipt(row)
 
     def heartbeat(self, claim: CommandClaim, *, now: float, lease_seconds: float) -> CommandClaim:
@@ -411,7 +417,9 @@ class CommandIngress:
                 (claim.receipt.command_id,),
             ).fetchone()
             assert row is not None
-            _record_audit(connection, claim.receipt.command_id, "heartbeat", now, claim=claim)
+            _record_audit(
+                self._database, connection, claim.receipt.command_id, "heartbeat", now, claim=claim
+            )
             return CommandClaim(
                 _receipt(row),
                 claim.raw_payload_json,
@@ -516,7 +524,7 @@ class CommandIngress:
                 )
             elif intent.kind is CommandKind.CONTINUE:
                 require(connection, intent.run_id.value, self._context_use_scope)
-            _record_audit(connection, intent.command_id, "accepted", now)
+            _record_audit(self._database, connection, intent.command_id, "accepted", now)
             if intent.kind is CommandKind.CANCEL:
                 connection.execute(
                     "UPDATE conversation_command_streams SET cancel_fence_seq=? WHERE run_id=?",
@@ -543,6 +551,7 @@ class CommandIngress:
                 )
                 for cancelled_id in cancelled_ids:
                     _record_audit(
+                        self._database,
                         connection,
                         cancelled_id,
                         "cancelled",
@@ -563,7 +572,7 @@ class CommandIngress:
                         "version=version+1,updated_at=? WHERE command_id=? AND state='accepted'",
                         (now, intent.command_id),
                     )
-                    _record_audit(connection, intent.command_id, "applied", now)
+                    _record_audit(self._database, connection, intent.command_id, "applied", now)
             row = connection.execute(
                 "SELECT * FROM conversation_commands WHERE command_id=?", (intent.command_id,)
             ).fetchone()
@@ -615,8 +624,8 @@ def _time(value: float) -> float:
 __all__ = ("CommandClaim", "CommandIngress")
 
 
-def _record_audit(connection, command_id, operation, now, **kwargs):
+def _record_audit(database, connection, command_id, operation, now, **kwargs):
     # 按需导入：循环依赖（command_ingress ↔ sqlite）
     from .sqlite.command_audit import record_command_event
 
-    record_command_event(connection, command_id, operation, now=now, **kwargs)
+    record_command_event(connection, command_id, operation, now=now, database=database, **kwargs)

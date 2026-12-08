@@ -1,4 +1,6 @@
-最后更新：2026-12-09（`sdk/audit-export` 工作区源码，审计导出单元 2b）。
+最后更新：2026-12-09（`sdk/audit-export` 工作区源码，审计导出单元 3）。
+
+ReAct 在效果建立前记录模型工具提议，在上下文写入时记录实际模型投影。registry 和 domain runner 在 1 MiB 返回校验前记录全文。超时后的迟到值、连接器 execute/lookup 和对账分别追加观察，效果结算仍由既有确定性规则决定。Session 账本使用相同的观察格式保存直达工具以及人工命令的输入和决定。[SDK 编排边界与验收证据](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)
 
 OpenAI-compatible 流式提供方在 SSE 解码时发布安全正文预览，Host 沿用现有聊天与 Mission 输出路由。执行库按物理尝试追加分段。成功封口同时保存公开对象并清除本次尝试除 `error` 以外的分段。进程终止后，恢复流程在原运行租约过期时封口开放尝试，保留已确认的分段和偏移。[SDK 编排边界与验收证据](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)
 

@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 from simple_harness.contracts import JsonValue
 from simple_harness.contracts.json import fingerprint_json
+from simple_harness.providers.redaction import SecretRedactor
 
 from .content_store import RequestIntegrityError, put_object, read_object
 
@@ -47,13 +48,22 @@ def _public_continuation(value: dict[str, Any]) -> dict[str, Any]:
 
 
 def public_response_projection(expanded: dict[str, Any]) -> dict[str, Any]:
-    return {**expanded, "continuation": _public_continuation(expanded["continuation"])}
+    public = {**expanded, "continuation": _public_continuation(expanded["continuation"])}
+    if public.get("tool_calls"):
+        calls, rules = SecretRedactor.from_inputs(public["tool_calls"]).value_with_rules(
+            public["tool_calls"], audit_text=True
+        )
+        public["tool_calls"] = calls
+        if rules:
+            public["tool_call_redaction_rules"] = rules
+    return public
 
 
 def store_response_objects(database: Database, payload: dict[str, Any]) -> dict[str, Any]:
     if {"content_ref", "reasoning_ref", "private_continuation_ref"}.intersection(payload):
         raise RequestIntegrityError()
-    stored = public_response_projection(payload)
+    # 执行快照完整性涵盖工具原参。公开读取在验证快照后单独投影。
+    stored = {**payload, "continuation": _public_continuation(payload["continuation"])}
     stored["public_response_hash"] = fingerprint_json(stored)
     message = dict(stored["message"])
     content = {
@@ -104,4 +114,5 @@ def read_response_objects(
         raise RequestIntegrityError()
     if private:
         expanded["continuation"] = read_replay_continuation(database, stored)
-    return expanded
+        return expanded
+    return public_response_projection(expanded)

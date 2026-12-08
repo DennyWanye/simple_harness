@@ -389,9 +389,16 @@ class JournalContextPort:
             execution_lease=execution_lease,
             now=self._clock(),
         )
-        # A snapshot for the caller's CAS chain (every ReAct append site reads only
-        # ``revision``); selections are recorded only by ``load``, never by appends.
-        return ContextSnapshot(highwater, ())
+        # 重放现有 append 时，预览可能指向早于当前 highwater 的全文，故使用实际落账行。
+        visible = next(
+            (
+                _message(thaw_json(row.message_json))
+                for row in stored
+                if row.kind == "tool_result" and row.visibility == "context"
+            ),
+            None,
+        )
+        return ContextSnapshot(highwater, (), appended_tool_message=visible)
 
     # ---- large tool results --------------------------------------------------
 

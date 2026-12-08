@@ -8,6 +8,10 @@ import math
 import time
 from contextlib import nullcontext
 from dataclasses import asdict
+from typing import Any
+
+from simple_harness.providers.redaction import SecretRedactor
+from simple_harness.tools.observations import current_tool_origin
 
 from .connectors import LEVELS, level_rank
 from .domain_tools import DomainTool
@@ -16,7 +20,9 @@ from .tool_catalog import checked_roles
 
 def action_tool(connector, operation: str, *, host) -> DomainTool:
     spec = connector.operations[operation]
-    properties = {name: {"type": "string"} for name in spec.required_params}
+    properties: dict[str, dict[str, Any]] = {
+        name: {"type": "string"} for name in spec.required_params
+    }
     schema = dict(spec.param_schema or {})
     properties.update(dict(schema.get("properties", {})))
     properties["target"] = {"type": "string", "minLength": 1}
@@ -175,6 +181,7 @@ class ActionTools:
             "binding": binding,
             "goal_ref": goal_ref,
             "turn_id": turn_id,
+            "tool_origin": current_tool_origin.get(),
             "always_needs_approval": spec.always_needs_approval,
         }
         if old is None:
@@ -377,18 +384,26 @@ class ActionTools:
             try:
                 result = await self.execute(intent)
             except SessionError as error:
+                self.store.error(
+                    queued["operation_key"], error, stage="action_followup", code=error.code
+                )
                 result = {"status": error.code, "operation_key": queued["operation_key"]}
             except Exception as error:
                 # 连接器交接前就抛错（超时、协议错）：效果账本没有回执，按结果不明通知。
                 self.session._check_owner()
+                self.store.error(
+                    queued["operation_key"], error, stage="action_followup", code="effect_unknown"
+                )
                 result = {
                     "status": "effect_unknown",
                     "reason": type(error).__name__,
                     "operation_key": queued["operation_key"],
                 }
+        with SecretRedactor.from_inputs(intent["params"]).deployment_scope():
+            public_result = self.store.public(result)
         with self.store.transaction():
-            self.session._inbox.action_result(intent, result)
-            queued.update(state="done", receipt=result)
+            self.session._inbox.action_result(intent, public_result)
+            queued.update(state="done", receipt=public_result)
             self.store.put("queued_inputs", queued["input_id"], queued)
 
 

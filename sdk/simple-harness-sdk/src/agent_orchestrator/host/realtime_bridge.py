@@ -13,15 +13,18 @@ import uuid
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, Protocol
 
+from simple_harness.providers.redaction import SecretRedactor
+from simple_harness.tools.observations import observe_return, on_tool_loop
 from simple_harness.tools.schema import ArgumentsValidationError, validate_arguments
 
 from ..governance.budgets import UsageFact
 from ..runtime.domain_tools import ToolCallContext
 from ..runtime.tool_catalog import catalog_for
 from .session_chat import COMMAND_SCHEMAS, SESSION_INSTRUCTIONS
-from .session_ledger import SessionError, digest, encoded
+from .session_ledger import SessionError, digest, encoded, observed_thread_call
 
 
 class AudioIO(Protocol):
@@ -123,7 +126,20 @@ class _GenerationDispatcher:
 
     async def dispatch(self, call: Any) -> str:
         if self.generation != self.binding.generation or self.binding._detached:
-            return encoded({"error": {"code": "stale_generation"}})
+            row = {"error": {"code": "stale_generation"}}
+            self.binding.session._store.observe(
+                digest([self.binding.binding_id, self.generation, call.call_id]),
+                "rejected",
+                {
+                    "name": call.name,
+                    "arguments": call.arguments_json,
+                    "generation": self.generation,
+                    "response_id": call.response_id,
+                    "projection": row,
+                },
+                raw_call_id=call.call_id,
+            )
+            return encoded(row)
         return await self.binding.dispatch(call)
 
 
@@ -177,6 +193,7 @@ class VoiceBinding:
         self._queue: deque[SpeechHandle] = deque()
         self._active: SpeechHandle | None = None
         self._handles: dict[str, SpeechHandle] = {}
+        self._continuation_deliveries: dict[str, SpeechHandle] = {}
         self._started = time.monotonic()
         self._connected_at = self._started
         self._reconnects = 0
@@ -353,7 +370,10 @@ class VoiceBinding:
                     await self._wire.send_audio(pcm)
         except asyncio.CancelledError:
             raise
-        except Exception:
+        except Exception as error:
+            self.session._store.error(
+                self.binding_id, error, stage="realtime_audio", code="audio_input_failed"
+            )
             self._event("voice_error", payload={"code": "audio_input_failed"})
             await self.detach()
 
@@ -388,6 +408,14 @@ class VoiceBinding:
         except asyncio.CancelledError:
             raise
         except Exception as error:
+            self.session._store.error(
+                self.binding_id,
+                error,
+                stage="realtime_receive",
+                code=getattr(error, "code", "voice_failed")
+                if self._ready.is_set()
+                else "unsupported",
+            )
             if not self._ready.is_set():
                 self._ready_error = SessionError("unsupported", "voice negotiation failed")
                 self._ready.set()
@@ -459,6 +487,7 @@ class VoiceBinding:
                 self._pending_responses.append(_ResponseOrigin(input_key))
             self._current_turn = input_key
         elif kind == "ResponseStarted":
+            response_id = event.response_id
             self._responding = response_id
             self._awaiting_response = False
             origin = (
@@ -488,6 +517,7 @@ class VoiceBinding:
                 self._remember_unheard(self._playback_handles[response_id])
                 await self._cancel_live_response(response_id)
         elif kind == "OutputText":
+            response_id = event.response_id
             texts = self._texts.setdefault(response_id, {})
             text_key = f"{event.item_id}:{event.output_index}:{event.content_index}"
             texts[text_key] = texts.get(text_key, "") + event.text if event.is_delta else event.text
@@ -496,10 +526,11 @@ class VoiceBinding:
                 and self._active is not self._playback_handles[response_id]
             ):
                 self._playback_handles[response_id].text = "".join(texts.values())
-            handle = self._playback_handles.get(response_id)
-            if handle is not None and handle.interrupted:
-                self._remember_unheard(handle)
+            output_handle = self._playback_handles.get(response_id)
+            if output_handle is not None and output_handle.interrupted:
+                self._remember_unheard(output_handle)
         elif kind == "OutputAudio":
+            response_id = event.response_id
             async with self._media_lock:
                 origin = self._response_origins.get(response_id)
                 if (
@@ -526,9 +557,11 @@ class VoiceBinding:
                             response_id
                         )
         elif kind == "OutputAudioCompleted":
+            response_id = event.response_id
             if response_id in self._playback_handles:
                 self._playback_handles[response_id].transmission_finished = True
         elif kind == "ResponseFinished":
+            response_id = event.response_id
             if self._responding == response_id:
                 self._responding = None
             self._settle_response(response_id, event.usage)
@@ -600,6 +633,11 @@ class VoiceBinding:
             self.session._store.put("turns", key, row)
         return key
 
+    def _public_call(self, row: dict[str, Any]) -> dict[str, Any]:
+        # 回执可晚于工具调用；从原调用参数重建局部凭据，重放仍用原值。
+        with SecretRedactor.from_inputs(row.get("arguments")).deployment_scope():
+            return self.session._store.public(row)
+
     def _commit_reply(self, response_id: str, status: str) -> None:
         key = self._response_turns.get(response_id)
         if not key:
@@ -616,9 +654,11 @@ class VoiceBinding:
             "turn_id": row["turn_id"],
             "tool_calls": old.get("tool_calls", [])
             + [
-                c
+                self._public_call(c)
                 for c in self.session._store.rows("voice_calls")
-                if c["input_key"] == key and c not in old.get("tool_calls", [])
+                if c["input_key"] == key
+                and c["call_id"]
+                not in {existing["call_id"] for existing in old.get("tool_calls", [])}
             ],
             "response_status": status,
         }
@@ -660,6 +700,10 @@ class VoiceBinding:
             )
 
     async def dispatch(self, call: Any) -> str:
+        with SecretRedactor.from_inputs({"arguments": call.arguments_json}).deployment_scope():
+            return await self._dispatch_locked(call)
+
+    async def _dispatch_locked(self, call: Any) -> str:
         async with self._dispatch_lock:
             origin = self._response_origins.get(call.response_id)
             followup = (call.response_id, call.call_id)
@@ -667,16 +711,58 @@ class VoiceBinding:
                 self._followups.add(followup)
                 self._pending_responses.append(origin)
                 self._awaiting_response = True
+            handoff_attempt = 0
+
+            def handed_off() -> None:
+                nonlocal handoff_attempt
+                handoff_attempt = 1
+
             try:
-                return await self._dispatch(call)
+                return await self._dispatch(call, handed_off)
             except Exception as error:
                 code = getattr(error, "code", "tool_failed")
                 if isinstance(error, (ValueError, KeyError, ArgumentsValidationError)):
                     code = "invalid_arguments"
+                origin = self._response_origins.get(call.response_id)
+                key = digest(
+                    [
+                        self.session.session_id,
+                        origin.input_key if origin else call.response_id,
+                        call.call_id,
+                    ]
+                )
+                if not handoff_attempt:
+                    self.session._store.observe(
+                        key,
+                        "rejected",
+                        {
+                            "name": call.name,
+                            "arguments": call.arguments_json,
+                            "binding_id": self.binding_id,
+                            "generation": self.generation,
+                            "response_id": call.response_id,
+                        },
+                        raw_call_id=call.call_id,
+                    )
+                self.session._store.error(
+                    key,
+                    error,
+                    stage="realtime_tool",
+                    code=code,
+                    raw_call_id=call.call_id,
+                    handoff_attempt=handoff_attempt,
+                )
+                self.session._store.observe(
+                    key,
+                    "model_projection",
+                    {"error": {"code": code}},
+                    raw_call_id=call.call_id,
+                    handoff_attempt=handoff_attempt,
+                )
                 self._event("voice_tool_error", call_id=call.call_id, payload={"code": code})
                 return encoded({"error": {"code": code}})
 
-    async def _dispatch(self, call: Any) -> str:
+    async def _dispatch(self, call: Any, handed_off: Callable[[], None]) -> str:
         if self._detached or not self._ready.is_set():
             raise SessionError("permission_denied")
         if self._response_origin_ambiguous:
@@ -715,7 +801,29 @@ class VoiceBinding:
             "fingerprint": fingerprint,
             "output": None,
         }
+
+        def observe(kind: str, value: Any, completeness: str = "complete") -> None:
+            store.observe(
+                key,
+                kind,
+                value,
+                raw_call_id=call.call_id,
+                handoff_attempt=1,
+                completeness=completeness,
+            )
+
         with store.transaction():
+            observe(
+                "arguments",
+                {
+                    "name": call.name,
+                    "arguments": arguments,
+                    "binding_id": self.binding_id,
+                    "generation": self.generation,
+                    "input_key": input_key,
+                    "response_id": call.response_id,
+                },
+            )
             store.put("voice_calls", key, row)
         self._event(
             "voice_tool_call",
@@ -725,6 +833,7 @@ class VoiceBinding:
             payload=row,
         )
         turn = store.get("turns", input_key)
+        handed_off()
         if call.name == "delegate_task":
             result = await self.session._delegations.delegate(
                 turn["turn_id"], call.call_id, arguments
@@ -746,16 +855,39 @@ class VoiceBinding:
                 call_id=key,
                 principal_id=self.session._host.principal.principal_id,
                 tenant_id=self.session._host.tenant_id,
+                observe=on_tool_loop(observe),
             )
+
+            def late(future):
+                if future.cancelled():
+                    return
+                error = future.exception()
+                if error is None:
+                    observe_return(observe, "late_result", future.result())
+                else:
+                    store.error(
+                        key,
+                        error,
+                        stage="realtime_late",
+                        code="tool_failed",
+                        raw_call_id=call.call_id,
+                        handoff_attempt=1,
+                    )
 
             async def invoke():
                 if inspect.iscoroutinefunction(tool.invoke):
                     return await tool.invoke(arguments, context)
-                return await asyncio.to_thread(tool.invoke, arguments, context)
+                return await observed_thread_call(partial(tool.invoke, arguments, context), late)
 
-            result = await asyncio.wait_for(invoke(), tool.timeout_seconds)
+            try:
+                result = await asyncio.wait_for(invoke(), tool.timeout_seconds)
+            except (TimeoutError, asyncio.CancelledError):
+                observe("unknown", {"stage": "realtime_tool"}, "unknown")
+                raise
+        observe_return(observe, "full_result", result)
         output = encoded(result)
         with store.transaction():
+            observe("model_projection", json.loads(output))
             row["output"] = output
             store.put("voice_calls", key, row)
         self._event(
@@ -853,9 +985,7 @@ class VoiceBinding:
                     with self.session._store.transaction():
                         self.session._store.put("meta", "voice_notice_cursor", cursor)
                 continuation = self.session._continuation
-                deliveries = getattr(self, "_continuation_deliveries", None)
-                if deliveries is None:
-                    deliveries = self._continuation_deliveries = {}
+                deliveries = self._continuation_deliveries
                 for queued in continuation.voice_pending():
                     input_id = queued["input_id"]
                     previous = self.session._store.get("voice_deliveries", input_id)
@@ -895,7 +1025,12 @@ class VoiceBinding:
                         continue
                     if handle.done:
                         result = await handle.wait()
-                        key = self._response_turns.get(handle.response_id) or voice.get("turn_key")
+                        response_turn = (
+                            None
+                            if handle.response_id is None
+                            else self._response_turns.get(handle.response_id)
+                        )
+                        key = response_turn or voice.get("turn_key")
                         turn = self.session._store.get("turns", key) if key else None
                         related = [
                             self._playback_handles[r]
@@ -916,13 +1051,15 @@ class VoiceBinding:
                                 self.session._store.put("voice_deliveries", input_id, voice)
                                 continuation.settle_usage(
                                     input_id,
-                                    model_calls=self._response_counts.get(key),
+                                    model_calls=self._response_counts.get(key)
+                                    if key is not None
+                                    else None,
                                     unknown=False,
                                 )
                             self.session._checkpoint("continuation_applied")
                             continuation.apply(queued, turn["turn_id"])
                         elif result["state"] != "played" or any(h.interrupted for h in related):
-                            count = self._response_counts.get(key, 0)
+                            count = self._response_counts.get(key, 0) if key is not None else 0
                             with self.session._store.transaction():
                                 continuation.settle_usage(
                                     input_id,
@@ -956,8 +1093,7 @@ class VoiceBinding:
                         handle.received_audio_ms,
                         max(
                             0,
-                            self.audio_io.played_audio_ms()
-                            - self._played_bases.get(handle.response_id, 0),
+                            self.audio_io.played_audio_ms() - self._played_base(handle),
                         ),
                     )
                     if handle.generated and handle.played_audio_ms >= handle.received_audio_ms:
@@ -974,6 +1110,12 @@ class VoiceBinding:
         except asyncio.CancelledError:
             raise
         except Exception as error:
+            self.session._store.error(
+                self.binding_id,
+                error,
+                stage="realtime_schedule",
+                code=getattr(error, "code", "voice_failed"),
+            )
             self._event("voice_error", payload={"code": getattr(error, "code", "voice_failed")})
             await self.detach()
 
@@ -1006,9 +1148,13 @@ class VoiceBinding:
                     "budget_exhausted" if count > continuation.model_limit else "effect_unknown",
                 )
 
+    def _played_base(self, handle: SpeechHandle) -> int:
+        return 0 if handle.response_id is None else self._played_bases.get(handle.response_id, 0)
+
     def _remember_unheard(self, handle: SpeechHandle) -> None:
         handle._finish("interrupted")
-        text = "".join(self._texts.get(handle.response_id, {}).values()) or handle.text
+        texts = {} if handle.response_id is None else self._texts.get(handle.response_id, {})
+        text = "".join(texts.values()) or handle.text
         playback = {
             "state": "interrupted",
             "response_id": handle.response_id,
@@ -1039,7 +1185,9 @@ class VoiceBinding:
                         "generation": self.generation,
                     },
                 )
-            key = self._response_turns.get(handle.response_id)
+            key = (
+                None if handle.response_id is None else self._response_turns.get(handle.response_id)
+            )
             if key:
                 row = self.session._store.get("turns", key)
                 if row and row.get("receipt"):
@@ -1074,8 +1222,7 @@ class VoiceBinding:
                         handle.received_audio_ms,
                         max(
                             0,
-                            self.audio_io.played_audio_ms()
-                            - self._played_bases.get(handle.response_id, 0),
+                            self.audio_io.played_audio_ms() - self._played_base(handle),
                         ),
                     )
                     self._remember_unheard(handle)
@@ -1087,8 +1234,7 @@ class VoiceBinding:
                     handle.received_audio_ms,
                     max(
                         0,
-                        self.audio_io.played_audio_ms()
-                        - self._played_bases.get(handle.response_id, 0),
+                        self.audio_io.played_audio_ms() - self._played_base(handle),
                     ),
                 )
                 self._remember_unheard(handle)
@@ -1136,6 +1282,12 @@ class VoiceBinding:
                 await self._connect()
                 return
             except Exception as error:
+                self.session._store.error(
+                    self.binding_id,
+                    error,
+                    stage="realtime_reconnect",
+                    code=getattr(error, "code", "voice_failed"),
+                )
                 if self._wire is not None:
                     with contextlib.suppress(Exception):
                         await self._wire.close()

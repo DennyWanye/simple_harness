@@ -1,4 +1,6 @@
-最后更新：2026-12-09（`sdk/audit-export` 工作区源码，审计导出单元 2b）。
+最后更新：2026-12-09（`sdk/audit-export` 工作区源码，审计导出单元 3）。
+
+SDK 的 `ToolContext.report_output_part()` 与编排层 `ToolCallContext.report_output_part()` 将增量绑定到当前工具调用及其尝试。一次性工具在返回处自动采集。普通效果的原值与公开全文相同时共用一个内容引用，原值含凭据时分开保存私有原值和脱敏投影。本工作树的候选部署清单含 872 个源码条目。[SDK 编排边界与验收证据](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)
 
 内置流式提供方默认向执行库的 `audit_stream_parts` 追加分段。成功时公开正文与思考各存一份，由逻辑回复与物理尝试共享，`error` 分段保留。失败或中断的流只从已确认分段读取公开内容。独立调用无执行库绑定时仍提供相同的安全预览。[SDK 编排边界与验收证据](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)
 

@@ -610,7 +610,9 @@ def test_missing_extra_reports_unsupported_without_holding_session(tmp_path, mon
     asyncio.run(run())
 
 
-def test_real_session_budget_is_reserved_settled_and_voice_visible_to_text(tmp_path):
+def test_real_session_budget_is_reserved_settled_and_voice_visible_to_text(
+    tmp_path, recovery_owner_identity
+):
     from agent_orchestrator.host import Principal, Session
     from agent_orchestrator.host.offline import FixtureWordCounter, ScriptedProvider
 

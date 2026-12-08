@@ -52,29 +52,58 @@ class Commands:
         if not isinstance(command_id, str) or not command_id.strip() or len(command_id) > 256:
             raise SessionError("invalid_argument", "command_id must be bounded nonempty text")
         request_hash = digest([kind, body])
-        with self.store.transaction():
-            existing = self.store.get("commands", command_id)
-            if existing is not None:
-                if existing["request_hash"] != request_hash:
-                    raise SessionError(
-                        "idempotency_conflict", "command_id was used with different arguments"
-                    )
-                return existing["receipt"]
-            result = apply()
-            receipt = {
-                "command_id": command_id,
-                "request_hash": request_hash,
-                "status": result.pop("status", "completed"),
-                "session_id": self.session.session_id,
-                "event_seq": int(self.store.get("meta", "sequence")),
-                **result,
-            }
-            self.store.put(
-                "commands",
+        try:
+            with self.store.transaction():
+                existing = self.store.get("commands", command_id)
+                if existing is not None:
+                    if existing["request_hash"] != request_hash:
+                        raise SessionError(
+                            "idempotency_conflict", "command_id was used with different arguments"
+                        )
+                    return existing["receipt"]
+                result = apply()
+                receipt = {
+                    "command_id": command_id,
+                    "request_hash": request_hash,
+                    "status": result.pop("status", "completed"),
+                    "session_id": self.session.session_id,
+                    "event_seq": int(self.store.get("meta", "sequence")),
+                    **result,
+                }
+                self.store.observe(
+                    command_id,
+                    "human_decision",
+                    {
+                        "actor": self.store.get("meta", "identity"),
+                        "target": self.session.session_id,
+                        "command": kind,
+                        "input": body,
+                        "decision": receipt["status"],
+                        "receipt": receipt,
+                    },
+                )
+                receipt = self.store.public(receipt)
+                self.store.put(
+                    "commands",
+                    command_id,
+                    {"kind": kind, "request_hash": request_hash, "receipt": receipt},
+                )
+                return receipt
+        except SessionError as error:
+            self.store.observe(
                 command_id,
-                {"kind": kind, "request_hash": request_hash, "receipt": receipt},
+                "human_decision",
+                {
+                    "actor": self.store.get("meta", "identity"),
+                    "target": self.session.session_id,
+                    "command": kind,
+                    "input": body,
+                    "decision": "rejected",
+                    "receipt": error.public(),
+                },
             )
-            return receipt
+            self.store.error(command_id, error, stage="session_command", code=error.code)
+            raise
 
 
 class Children:

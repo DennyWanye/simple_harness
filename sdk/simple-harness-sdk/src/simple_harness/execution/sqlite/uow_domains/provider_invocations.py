@@ -682,7 +682,7 @@ class ProviderInvocationMixin(ExecutionUnitOfWorkCore, ProviderAccountingMixin):
                 (record.invocation_id, record.handoff_attempt),
             ).fetchone()
             if existing is not None:
-                stored = _reconciliation_resolution(existing)
+                stored = _reconciliation_resolution(existing, self.database)
                 if stored.outcome_hash != outcome_hash:
                     raise UnitOfWorkConflict("Provider resolution outcome conflict")
                 return current

@@ -1,4 +1,29 @@
-最后更新：2026-12-09（`sdk/audit-export` 工作区源码，审计导出单元 2b）。
+最后更新：2026-12-09（`sdk/audit-export` 工作区源码，审计导出单元 3）。
+
+### 工具执行、效果与人工控制
+
+执行库和 Session 账本共用只增表 `tool_observations`。主键 `observation_id` 给出插入顺序。`run_id`、`invocation_id`、`physical_attempt_id` 和 `effect_id` 可空，每行有 `call_id`，并在可得时保留 `raw_call_id`。其余字段为 `handoff_attempt`、`observed_at`、`observation_type`、`content_ref`、可空的 `projection_meta_ref`、`completeness` 和 `redaction_rules_json`。两个引用均指向 `request_objects`。触发器拒绝更新和删除。物理尝试按运行与实际请求识别，证据不足时留空。Session 直达调用可独立于模型 invocation。
+
+当前观察类型包括 `proposal`、`arguments`、`rejected`、`handoff`、`waiting`、`output_part`、`full_result`、`model_projection`、`error`、`unknown`、`late_result`、`connector_execute`、`connector_lookup`、`lookup_result`、`reconciliation`、`human_input` 和 `human_decision`。registry 与 domain runner 在 1 MiB 校验前采集返回全文。模型端引用实际写入上下文的投影。两个工具上下文都支持显式分段，后台 waiter 完成后追加迟到值或错误。UNKNOWN 保留原观察，效果状态继续按对账证据结算。
+
+内容使用第 1 步的内容存储，规范 JSON 不超过 64 KiB 时内联，超过时放入数据根的 `content/`。对普通工具效果，`execution_effects.result_json` 保存值引用。全文、相同的模型投影及相同的原值共用一份内容，截短或错误投影有自己的引用。脱敏改变原值时，效果回放与公开观察分别使用一份私有原值和一份脱敏值。模型信封的元数据另存小对象。
+
+工具执行取得原始参数。审计用 SDK 共用脱敏器处理结构、错误文本、请求体及工具回显，并在观察行保存命中规则。handler、registry、domain runner、Session 和 connector 在异常映射前记录原文、类型、cause、阶段及稳定码。人工命令在清空原载荷之前记录操作者、目标和脱敏输入，终态决定与回执随业务写入提交。语音与 Session connector 的直接调用进入各自 Session 账本。
+
+#### 单元 3 本地验证
+
+工作树 `sdk/audit-export` 在 2026-12-09 执行了任务书指定的 29 个文件。新集成文件覆盖 20 例，含迟到、拒绝、对账、密钥回显和实际调用次数。单元 3、2b、2a、第 1 步分别有 172、52、88、315 项通过，0 失败。第 1 步另有 14 项因可选 Memory SDK 缺失跳过。43 个改动 Python 文件通过 Ruff、格式与 mypy 检查。两个 Host 用例在系统拒绝查询当前进程启动标识时以测试夹具提供该标识。发布门为 `NOT_RUN`。
+
+原始日志留在仓库根目录的 `.local-test-evidence/2026-12-09/audit-step3/`。下表给出该目录的相对文件名和 SHA-256。
+
+| 日志 | SHA-256 |
+|---|---|
+| `3-frozen.txt` | `0a7dd7f11bda361757600893aa05e230ec710963d270544a1c7a284be7014fa9` |
+| `2b-frozen.txt` | `a07785676136122ed34ff91ec7fe7f2ebaac4d37c3c001983f2a3e0067060c3b` |
+| `2a-frozen.txt` | `cf6afa2a8aa0c8a19fcfb60ad7f795e2ca61a9cff047d7ee7a76eebe9e29e710` |
+| `1-frozen.txt` | `6baf8ce56952d6eb3287330daf72d616e54d9e0575eadb5c0f65436cb607b648` |
+| `lint-frozen.txt` | `4a8c41525eba1eba845e698fcd299f6586299042d5532803d2ebfda708c4ce9b` |
+| `type-frozen.txt` | `355a435c33a29b8f3f0db0815b88731b7ae35c080fe47fdbc27e9330572711aa` |
 
 ### 流式模型调用与中断
 

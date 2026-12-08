@@ -61,6 +61,8 @@ def bind_attempt_writer(
     handoff_attempt: int,
     clock: Callable[[], float],
     redactor: SecretRedactor | None,
+    *,
+    request: ProviderRequest | None = None,
 ) -> Iterator[None]:
     redactor = redactor or SecretRedactor()
     token = _invocation.set(
@@ -68,7 +70,19 @@ def bind_attempt_writer(
     )
     previous = _last.set(None)
     try:
-        with redactor.deployment_scope():
+        # 历史工具消息只有原始 call_id；从同 Run 的效果绑定恢复输入凭据，执行请求仍原样发送。
+        source = getattr(writer, "tool_inputs_for_messages", None)
+        ids = (
+            {
+                m.call_id.value
+                for m in request.messages
+                if m.role == "tool" and m.call_id is not None
+            }
+            if request is not None
+            else set()
+        )
+        inputs = source(run_id, ids) if ids and source is not None else ()
+        with redactor.deployment_scope(), SecretRedactor.from_inputs(inputs).deployment_scope():
             yield
     finally:
         _last.reset(previous)
@@ -260,7 +274,13 @@ def physical_attempt(
         from simple_harness.execution.provider_invocations import provider_request_json
 
         sdk_body = provider_request_json(sdk_request)
-    safe_body, rules = redactor.value_with_rules(wire_body if wire_body is not None else sdk_body)
+    request_body = wire_body if wire_body is not None else sdk_body
+    # 消息里可能带认证原参；tools 里的 JSON Schema 只描述参数类型。
+    messages = request_body.get("messages", []) if isinstance(request_body, dict) else []
+    with SecretRedactor.from_inputs(messages).deployment_scope():
+        safe_body, rules = redactor.value_with_rules(
+            request_body, audit_text=True, preserve_opaque=True, tool_schemas=True
+        )
     leaf = _leaf.get()
     attempt_id = scope.writer.start_provider_attempt(
         scope.invocation_id,

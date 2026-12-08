@@ -795,7 +795,7 @@ class WorkflowSpawnIssueMixin(ExecutionUnitOfWorkCore):
         ).fetchone()
         if (
             durable_effect is None
-            or _effect_record(durable_effect) != effect_snapshot
+            or _effect_record(durable_effect, self.database) != effect_snapshot
             or str(continuation["effect_id"]) != effect_snapshot.effect_id.value
             or int(continuation["handoff_attempt"]) != effect_snapshot.handoff_attempt
             or str(continuation["effect_request_hash"]) != effect_snapshot.request_hash

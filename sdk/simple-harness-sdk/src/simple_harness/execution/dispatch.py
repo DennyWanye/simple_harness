@@ -715,6 +715,7 @@ class ProviderInvocationCoordinator:
                     handed_off.handoff_attempt,
                     self._clock,
                     getattr(binding.provider, "audit_redactor", None),
+                    request=wire_request,
                 ):
                     response = await invoke_provider(binding.provider, wire_request, cancel=cancel)
             except ResponseProjectionError as exc:

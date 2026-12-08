@@ -516,10 +516,10 @@ class OrchestrationHost:
                 return
             self.state, self.reason = "available", None
         except (HostUnavailable, DataRootIncompatible) as error:
-            await self._fail(str(error))
+            await self._fail(self.safe_error(error))
         except Exception as error:
-            logger.exception("orchestration host failed to start")
-            await self._fail(f"启动失败：{type(error).__name__}: {error}"[:300])
+            logger.error("orchestration host failed to start: %s", self.safe_error(error))
+            await self._fail(f"启动失败：{type(error).__name__}: {self.safe_error(error)}"[:300])
 
     @staticmethod
     def taskgraph_acceptance_status() -> str:
@@ -657,12 +657,15 @@ class OrchestrationHost:
                 bwrap=options.bwrap,
             )
         except SandboxUnavailable as error:
-            return {"ok": False, "reason": str(error)[:600]}
+            return {"ok": False, "reason": self.safe_error(error)[:600]}
         try:
             report = await sandbox.probe_sandbox(executor)
         except Exception as error:  # noqa: BLE001 - 探测跑不了不算通过
-            logger.warning("sandbox probe failed to run: %s", error)
-            return {"ok": False, "reason": f"{type(error).__name__}: {error}"[:300]}
+            logger.warning("sandbox probe failed to run: %s", self.safe_error(error))
+            return {
+                "ok": False,
+                "reason": f"{type(error).__name__}: {self.safe_error(error)}"[:300],
+            }
         result = {**report.to_json(), "kind": getattr(executor, "kind", None)}
         if not report.ok and "reason" not in result:
             failed = [item.get("name") for item in result.get("items", ()) if not item.get("ok")]
@@ -739,7 +742,10 @@ class OrchestrationHost:
             self._tokenizer_path = await asyncio.to_thread(ensure_deepseek_tokenizer, target)
         except Exception as error:
             raise HostUnavailable(
-                f"取 DeepSeek 分词文件失败（{target}）：{type(error).__name__}: {error}"[:300]
+                (
+                    f"取 DeepSeek 分词文件失败（{target}）：{type(error).__name__}: "
+                    f"{self.safe_error(error)}"
+                )[:300]
             ) from error
 
     def _no_pool_reason(self) -> str:
@@ -911,8 +917,8 @@ class OrchestrationHost:
         try:
             await self.chat_service.open()
         except Exception as error:  # noqa: BLE001 - 聊天起不来不影响任务
-            logger.exception("chat pool open failed")
-            self.chat_service.reason = f"{type(error).__name__}: {error}"[:300]
+            logger.error("chat pool open failed: %s", self.safe_error(error))
+            self.chat_service.reason = f"{type(error).__name__}: {self.safe_error(error)}"[:300]
 
     async def _enter(self, candidate: Any) -> None:
         """进入一个新的 ``Orchestrator``：进入与门面都成功才发布；失败就把它关掉再抛。"""
@@ -953,8 +959,8 @@ class OrchestrationHost:
         if old is not None:
             try:
                 await old.__aexit__(None, None, None)
-            except Exception:
-                logger.exception("orchestrator close during rebuild failed")
+            except Exception as error:
+                logger.error("orchestrator close during rebuild failed: %s", self.safe_error(error))
         self._assemble_runtime()
         await self._enter(self._new_orchestrator())
         if self.quarantine is not None:
@@ -974,8 +980,8 @@ class OrchestrationHost:
         if orchestrator is not None:
             try:
                 await orchestrator.__aexit__(None, None, None)
-            except Exception:
-                logger.exception("orchestrator close failed")
+            except Exception as error:
+                logger.error("orchestrator close failed: %s", self.safe_error(error))
         if self._own_client and self._http_client is not None:
             client, self._http_client = self._http_client, None
             try:
@@ -998,11 +1004,11 @@ class OrchestrationHost:
             for session in tuple(self._sessions.values()):
                 try:
                     await session.close()
-                except Exception:
+                except Exception as error:
                     # Do not release the root while a session still owns a live executor.
                     if self._sessions.get(session.session_id) is session:
                         raise
-                    logger.exception("session close failed")
+                    logger.error("session close failed: %s", self.safe_error(error))
         self._wake.set()
         driver, self._driver = self._driver, None
         if driver is not None:
@@ -1010,8 +1016,8 @@ class OrchestrationHost:
                 await asyncio.wait_for(driver, timeout=10)
             except (TimeoutError, asyncio.CancelledError):
                 driver.cancel()
-            except Exception:
-                logger.exception("orchestration driver ended with an error")
+            except Exception as error:
+                logger.error("orchestration driver ended with an error: %s", self.safe_error(error))
         await self._close_runtime()
         self._provider_admission = None
         self.lock.release()
@@ -1054,8 +1060,8 @@ class OrchestrationHost:
         if self.assurance is not None:
             try:
                 self.duties.project_check_policies()
-            except Exception:  # noqa: BLE001 - 不停循环，下一轮再试
-                logger.exception("assurance check policy projection failed")
+            except Exception as error:  # noqa: BLE001 - 不停循环，下一轮再试
+                logger.error("assurance check policy projection failed: %s", self.safe_error(error))
         auto = await self._auto()
         self._check_owner()
         self.duties.auto_authorize_planning(auto=auto)
@@ -1067,8 +1073,8 @@ class OrchestrationHost:
             return False
         try:
             recovery = dict(self.orchestrator.recovery_status())
-        except Exception:  # noqa: BLE001
-            logger.exception("recovery status unreadable")
+        except Exception as error:  # noqa: BLE001
+            logger.error("recovery status unreadable: %s", self.safe_error(error))
             return False
         self.recovery = recovery
         if recovery.get("state") != "DEGRADED_RECOVERY":
@@ -1140,8 +1146,8 @@ class OrchestrationHost:
                 if self.on_round is not None:
                     try:
                         self.on_round()
-                    except Exception:  # noqa: BLE001 - 应用自己的杂务出错不算驱动循环失败
-                        logger.exception("on_round callback failed")
+                    except Exception as error:  # noqa: BLE001 - 应用自己的杂务出错不算驱动循环失败
+                        logger.error("on_round callback failed: %s", self.safe_error(error))
                 self._failures = 0
                 if self.state == "degraded":
                     self.state, self.reason = "available", None
@@ -1151,9 +1157,16 @@ class OrchestrationHost:
                 return
             except Exception as error:
                 self._failures += 1
-                logger.exception("orchestrator run failed (%s in a row)", self._failures)
+                logger.error(
+                    "orchestrator run failed (%s in a row): %s",
+                    self._failures,
+                    self.safe_error(error),
+                )
                 if self._failures >= self.settings.degraded_after_failures:
-                    self.state, self.reason = "degraded", f"编排循环连续失败：{error}"[:300]
+                    self.state, self.reason = (
+                        "degraded",
+                        f"编排循环连续失败：{self.safe_error(error)}"[:300],
+                    )
                 if (
                     self.orchestrator is not None
                     and self._failures % self.settings.rebuild_after_failures == 0
@@ -1161,9 +1174,11 @@ class OrchestrationHost:
                     try:
                         await self._rebuild()
                     except Exception as rebuild_error:
-                        logger.exception("orchestrator rebuild failed")
+                        logger.error(
+                            "orchestrator rebuild failed: %s", self.safe_error(rebuild_error)
+                        )
                         self.state = "degraded"
-                        self.reason = f"编排循环重建失败：{rebuild_error}"[:300]
+                        self.reason = f"编排循环重建失败：{self.safe_error(rebuild_error)}"[:300]
                 await asyncio.sleep(
                     backoff_delay(self._failures, self.settings.backoff_max_seconds)
                 )
@@ -1222,8 +1237,8 @@ class OrchestrationHost:
             # 失锁后不再写旧账本，事件仅发给在线订阅方与宿主通知口。
             try:
                 self._notify(event)
-            except Exception:
-                logger.exception("owner loss notification failed")
+            except Exception as error:
+                logger.error("owner loss notification failed: %s", self.safe_error(error))
             for session in getattr(self, "_session_handles", self._sessions).values():
                 if session._closed:
                     continue
@@ -1258,6 +1273,11 @@ class OrchestrationHost:
         own = () if self.model is None else (self.model.api_key,)
         return (*own, *self._extra_secrets)
 
+    def safe_error(self, error: BaseException) -> str:
+        return SecretRedactor.from_secrets(extra=self.secret_values()).error_body(
+            str(error), preserve_opaque=False
+        )[0]
+
     def refuse_secrets(self, *values: Any) -> None:
         """请求里任何一个字符串像密钥（通用模式，或本部署自己的密钥）都拒绝。"""
 
@@ -1272,7 +1292,7 @@ class OrchestrationHost:
         except facade.FacadeError as error:
             raise HostRequestError(
                 FACADE_CODES.get(error.code, error.code),
-                FACADE_MESSAGES.get(error.code, str(error)),
+                FACADE_MESSAGES.get(error.code, self.safe_error(error)),
             ) from error
 
     def _probe_base(self) -> dict[str, Any]:
@@ -1348,7 +1368,7 @@ class OrchestrationHost:
                 ),
             )
         except BaseError as error:
-            raise HostRequestError(error.reason, str(error)) from error
+            raise HostRequestError(error.reason, self.safe_error(error)) from error
         return record.to_json()
 
     def check_criteria(self, criteria: list[str]) -> None:
@@ -1601,7 +1621,9 @@ class OrchestrationHost:
         try:
             return dict(getattr(self.deployment, method)(self.orchestrator, control, body))
         except facade.FacadeError as error:
-            raise HostRequestError(FACADE_CODES.get(error.code, error.code), str(error)) from error
+            raise HostRequestError(
+                FACADE_CODES.get(error.code, error.code), self.safe_error(error)
+            ) from error
 
     def create_mission(self, request: Mapping[str, Any]) -> dict[str, Any]:
         """建一个任务：``goal``、``success_criteria``（每行一条；要连接器执行的
@@ -1943,11 +1965,11 @@ class OrchestrationHost:
                 run=lambda: apply_change_set(target, self._bases(), change, paths=paths),
             )
         except DeliveryRefused as error:
-            raise HostRequestError(error.code, str(error)) from error
+            raise HostRequestError(error.code, self.safe_error(error)) from error
         except (BaseError, OSError) as error:
             # 读交付内容、写账本出错：账本留在「已占」，同一个键重调时三方比对认得出写过的文件
             raise HostRequestError(
-                "delivery_failed", f"写回没做完（{type(error).__name__}）：{error}"
+                "delivery_failed", f"写回没做完（{type(error).__name__}）：{self.safe_error(error)}"
             ) from error
         return {**receipt, "commit": change["commit"]}
 
@@ -2018,8 +2040,8 @@ class OrchestrationHost:
                     for m in self.orchestrator.store.list_missions()
                     if str(m.status) not in TERMINAL
                 )
-            except Exception:  # noqa: BLE001 - 状态视图不抛
-                logger.exception("active mission count unreadable")
+            except Exception as error:  # noqa: BLE001 - 状态视图不抛
+                logger.error("active mission count unreadable: %s", self.safe_error(error))
                 active = 0
         assurance_root: dict[str, Any] | None = None
         if self.quarantine is not None:
@@ -2031,16 +2053,16 @@ class OrchestrationHost:
         ):
             try:
                 assurance_root = dict(self.control.assurance_root_diagnostic())
-            except Exception:  # noqa: BLE001
-                logger.exception("assurance root diagnostic failed")
+            except Exception as error:  # noqa: BLE001
+                logger.error("assurance root diagnostic failed: %s", self.safe_error(error))
         recovery: dict[str, Any] | None = None
         if self.recovery is not None:
             recovery = dict(self.recovery)
         elif self.orchestrator is not None and self.state in ("available", "degraded"):
             try:
                 recovery = dict(self.orchestrator.recovery_status())
-            except Exception:  # noqa: BLE001
-                logger.exception("recovery status unreadable")
+            except Exception as error:  # noqa: BLE001
+                logger.error("recovery status unreadable: %s", self.safe_error(error))
         return {
             "available": self.state == "available",
             "state": self.state,

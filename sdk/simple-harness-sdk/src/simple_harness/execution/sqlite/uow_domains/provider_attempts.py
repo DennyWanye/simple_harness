@@ -89,6 +89,15 @@ def interrupt_open_attempts(
 class ProviderAttemptMixin(ExecutionUnitOfWorkCore):
     __slots__ = ()
 
+    def tool_inputs_for_messages(self, run_id: str, call_ids: set[str]) -> list[JsonValue]:
+        # 同一 Run 内上游有可能复用 raw_call_id；遮盖时保留所有匹配值，不参与调用身份判定。
+        rows = self.database.connection.execute(
+            "SELECT arguments_json FROM execution_effects WHERE run_id=? "
+            "AND coalesce(raw_call_id,call_id) IN (SELECT value FROM json_each(?))",
+            (run_id, json.dumps(sorted(call_ids))),
+        )
+        return [json.loads(row[0]) for row in rows]
+
     def start_provider_attempt(
         self,
         invocation_id: str,

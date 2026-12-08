@@ -3,12 +3,22 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import sqlite3
+from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
+
+from simple_harness.execution.content_store import OBJECT_DDL
+from simple_harness.execution.tool_observations import (
+    OBSERVATION_DDL,
+    append_observation,
+    error_detail,
+)
+from simple_harness.providers.redaction import SecretRedactor
 
 #: 合同里稳定暴露的错误码（AgentOS 合同 5.4）。其余码是本 SDK 原有的，保持不变。
 ERROR_CODES = (
@@ -60,12 +70,41 @@ def digest(value: Any) -> str:
     return hashlib.sha256(encoded(value).encode()).hexdigest()
 
 
+async def observed_thread_call(
+    invoke: Callable[[], Any], late: Callable[[asyncio.Future[Any]], None]
+) -> Any:
+    # 超时只取消等待方；同步工具仍在原线程运行。保留 Future，真实返回后再记观察。
+    pending = asyncio.create_task(asyncio.to_thread(invoke))
+    try:
+        return await asyncio.shield(pending)
+    except asyncio.CancelledError:
+        pending.add_done_callback(late)
+        raise
+
+
 class SessionLedger:
-    def __init__(self, path: Path, session_id: str, identity: dict[str, Any]) -> None:
+    def __init__(
+        self,
+        path: Path,
+        session_id: str,
+        identity: dict[str, Any],
+        *,
+        content_root: Path | None = None,
+        redactor: SecretRedactor | None = None,
+    ) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         self.session_id = session_id
-        self.path = path
+        self.path = path.resolve()
+        self.content_root = (
+            content_root.parent.resolve() / content_root.name
+            if content_root is not None
+            else self.path.parent / "content"
+        )
+        self.redactor = redactor or SecretRedactor()
         self.connection = sqlite3.connect(path)
+        self.connection.row_factory = sqlite3.Row
+        self.connection.execute("PRAGMA foreign_keys=ON")
+        self.connection.execute("PRAGMA recursive_triggers=ON")
         self.connection.execute("PRAGMA journal_mode=WAL")
         self.connection.execute("PRAGMA synchronous=FULL")
         self.connection.executescript(
@@ -83,6 +122,22 @@ class SessionLedger:
             self.put("meta", "identity", identity)
             if self.get("meta", "sequence") is None:
                 self.put("meta", "sequence", 0)
+
+        self.connection.executescript(OBJECT_DDL + OBSERVATION_DDL)
+
+    def observe(self, call_id: str, kind: str, content: Any, **identity: Any) -> None:
+        with self.redactor.deployment_scope():
+            append_observation(
+                self, call_id=call_id, observation_type=kind, content=content, **identity
+            )
+
+    def error(
+        self, call_id: str, error: BaseException, *, stage: str, code: str, **identity: Any
+    ) -> None:
+        self.observe(call_id, "error", error_detail(error, stage=stage, code=code), **identity)
+
+    def public(self, value: Any) -> Any:
+        return self.redactor.value_with_rules(value, audit_text=True)[0]
 
     @contextmanager
     def transaction(self):
@@ -134,7 +189,7 @@ class SessionLedger:
             "session_id": self.session_id,
             "seq": seq,
             "kind": kind,
-            **fields,
+            **self.public(fields),
         }
         if durable:
             self.connection.execute(

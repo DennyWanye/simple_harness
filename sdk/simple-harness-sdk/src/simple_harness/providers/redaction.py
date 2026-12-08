@@ -130,10 +130,36 @@ class SecretRedactor:
     def from_secrets(cls, *secrets: Secret, extra: Iterable[str] = ()) -> SecretRedactor:
         return cls(tuple(set((*extra, *(item.reveal() for item in secrets))) - {""}))
 
+    @classmethod
+    def from_inputs(cls, value: object) -> SecretRedactor:
+        """把认证字段里的实际字面量绑定到本次调用，供结果和异常回显脱敏。"""
+        literals: set[str] = set()
+
+        def visit(item: object, *, authentication: bool = False) -> None:
+            if isinstance(item, Mapping):
+                for key, child in item.items():
+                    mode = _field_mode(item.get("type"), str(key))
+                    if mode == "json_string" and isinstance(child, str):
+                        try:
+                            child = json.loads(child)
+                        except (ValueError, RecursionError):
+                            pass
+                    visit(child, authentication=authentication or mode == "authentication_field")
+            elif isinstance(item, (list, tuple)):
+                for child in item:
+                    visit(child, authentication=authentication)
+            elif authentication and isinstance(item, str) and item:
+                literals.add(item)
+
+        visit(value)
+        return cls(tuple(literals))
+
     @contextmanager
     def deployment_scope(self) -> Iterator[None]:
         # 同一个应用适配器可借给不同宿主；调用上下文同时覆盖异步 HTTP 子任务。
-        token = _deployment_values.set(self._values)
+        token = _deployment_values.set(
+            tuple(dict.fromkeys((*_deployment_values.get(), *self._values)))
+        )
         try:
             yield
         finally:
@@ -229,11 +255,25 @@ class SecretRedactor:
     def text(self, value: object) -> str:
         return self.text_with_rules(str(value))[0]
 
-    def value_with_rules(self, value: Any) -> tuple[Any, dict[str, list[str]]]:
+    def value_with_rules(
+        self,
+        value: Any,
+        *,
+        audit_text: bool = False,
+        preserve_opaque: bool | None = None,
+        tool_schemas: bool = False,
+    ) -> tuple[Any, dict[str, list[str]]]:
         findings: dict[str, list[str]] = {}
 
-        def scan(item: Any, path: str) -> Any:
+        # 工具内容中的 signature 等字段也由应用控制。只有提供方回放材料享有原字节语义。
+        keep_opaque = not audit_text if preserve_opaque is None else preserve_opaque
+
+        def scan(item: Any, path: str, *, credential_schema: bool = False) -> Any:
             if isinstance(item, str):
+                if audit_text and '"' in item:
+                    text, paths = self.error_body(item, preserve_opaque=keep_opaque)
+                    findings.update({path + subpath: names for subpath, names in paths.items()})
+                    return text
                 text, rules = self.text_with_rules(item)
                 if rules:
                     findings[path] = list(rules)
@@ -246,30 +286,67 @@ class SecretRedactor:
                     mode = _field_mode(item.get("type"), str(key))
                     if rules:
                         findings[child + "/@key"] = list(rules)
-                    if mode == "authentication_field":
+                    # 工具声明中的认证字段名说明真实入参形状，schema 的默认/枚举才是值。
+                    if (
+                        tool_schemas
+                        and mode == "authentication_field"
+                        and isinstance(field, Mapping)
+                        and path.startswith("/tools/")
+                        and path.endswith("/properties")
+                        and "/parameters/" in path
+                    ):
+                        result[safe_key] = scan(field, child, credential_schema=True)
+                    elif mode == "authentication_field" or (
+                        credential_schema and key in {"const", "default", "enum", "examples"}
+                    ):
                         result[safe_key] = REDACTED
                         findings[child] = ["authentication_field"]
-                    elif mode == "opaque" and isinstance(field, str):
+                    elif (
+                        audit_text
+                        and keep_opaque
+                        and (
+                            key == "arguments"
+                            or key == "content"
+                            and (item.get("role") == "tool" or item.get("type") == "tool_result")
+                            or key == "input"
+                            and item.get("type") == "tool_use"
+                        )
+                    ):
+                        # 提供方信封里的工具载荷仍属于工具，里面名为 signature 的字段也要检查。
+                        result[safe_key], inner = self.value_with_rules(
+                            field, audit_text=True, preserve_opaque=False
+                        )
+                        findings.update(
+                            {child + subpath: names for subpath, names in inner.items()}
+                        )
+                    elif mode == "opaque" and isinstance(field, str) and keep_opaque:
                         result[safe_key] = field
                     elif mode == "json_string" and isinstance(field, str):
                         # 工具参数与执行私有重放材料都可能嵌套 JSON 字符串。
-                        result[safe_key], inner = self.error_body(field)
+                        result[safe_key], inner = self.error_body(
+                            field, preserve_opaque=keep_opaque
+                        )
                         findings.update(
                             {child + subpath: names for subpath, names in inner.items()}
                         )
                     else:
-                        result[safe_key] = scan(field, child)
+                        result[safe_key] = scan(field, child, credential_schema=credential_schema)
                 return result
             if isinstance(item, Sequence) and not isinstance(item, (str, bytes, bytearray)):
-                return [scan(element, f"{path}/{i}") for i, element in enumerate(item)]
+                return [
+                    scan(element, f"{path}/{i}", credential_schema=credential_schema)
+                    for i, element in enumerate(item)
+                ]
             return item
 
         return scan(value, ""), findings
 
-    def error_body(self, text: str) -> tuple[str, dict[str, list[str]]]:
+    def error_body(
+        self, text: str, *, preserve_opaque: bool = True
+    ) -> tuple[str, dict[str, list[str]]]:
         try:
             parsed = json.loads(text)
-            return self._json_text(text, parsed)
+            return self._json_text(text, parsed, preserve_opaque=preserve_opaque)
         except (ValueError, RecursionError):
             # 截断或语法错误仍可能含认证字段。只在值可解码时继续保留后文。
             decoder = json.JSONDecoder()
@@ -299,7 +376,9 @@ class SecretRedactor:
                 found[""] = list(rules)
             return cleaned, found
 
-    def _json_text(self, text: str, parsed: Any) -> tuple[str, dict[str, list[str]]]:
+    def _json_text(
+        self, text: str, parsed: Any, *, preserve_opaque: bool
+    ) -> tuple[str, dict[str, list[str]]]:
         # 保留原文中的缩进、转义、重复键及数字表示，仅替换命中的词元。
         decoder = json.JSONDecoder()
         replacements: list[tuple[int, int, str]] = []
@@ -320,10 +399,10 @@ class SecretRedactor:
                 return end
             if char == '"':
                 raw, end = decoder.raw_decode(text, index)
-                if mode == "opaque":
+                if mode == "opaque" and preserve_opaque:
                     return end
                 if mode == "json_string":
-                    clean, inner = self.error_body(raw)
+                    clean, inner = self.error_body(raw, preserve_opaque=preserve_opaque)
                     findings.update({path + subpath: names for subpath, names in inner.items()})
                 else:
                     clean, rules = self.text_with_rules(raw)

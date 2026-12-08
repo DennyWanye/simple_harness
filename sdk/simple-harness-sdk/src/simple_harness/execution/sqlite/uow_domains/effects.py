@@ -8,7 +8,8 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
-from typing import TYPE_CHECKING, cast
+from collections.abc import Callable
+from typing import TYPE_CHECKING, TypedDict, cast
 
 from simple_harness.contracts import (
     CallId,
@@ -27,12 +28,14 @@ from simple_harness.execution.recovery import (
     ResolutionOutcome,
     recovery_identity,
 )
+from simple_harness.execution.tool_observations import append_observation
 from simple_harness.execution.uow import (
     ExecutionLease,
     FaultHook,
     UnitOfWorkConflict,
     UnitOfWorkNotFound,
 )
+from simple_harness.providers.redaction import SecretRedactor
 from simple_harness.tools.contracts import ToolResult
 from simple_harness.workflow.lease import WorkflowLease
 
@@ -42,9 +45,18 @@ from .support import (
     _fault,
     _reconciliation_resolution,
     _required,
+    _store_effect_result,
     _time,
     _tool_result_json,
 )
+
+
+class ToolOrigin(TypedDict):
+    run_id: str
+    call_id: str
+    raw_call_id: str | None
+    invocation_id: str | None
+    physical_attempt_id: int | None
 
 
 class EffectMixin(ExecutionUnitOfWorkCore):
@@ -64,6 +76,125 @@ class EffectMixin(ExecutionUnitOfWorkCore):
             workflow_lease: WorkflowLease | None,
             now: float,
         ) -> None: ...
+
+    def record_tool_proposal(
+        self,
+        *,
+        run_id: str,
+        call_id: str,
+        raw_call_id: str | None,
+        name: str,
+        arguments: object,
+        provider_request_id: str | None = None,
+    ) -> None:
+        # 用同一次逻辑请求成功的叶子尝试，不能从 Run 最新的模型调用反推。
+        with self.database.transaction() as connection:
+            if connection.execute(
+                "SELECT 1 FROM tool_observations WHERE run_id=? AND call_id=? "
+                "AND observation_type='proposal'",
+                (run_id, call_id),
+            ).fetchone():
+                return
+            origin = connection.execute(
+                """
+                WITH attempts AS (
+                    SELECT i.invocation_id, a.attempt_id, a.status,
+                           a.provider_request_id=
+                               json_extract(i.response_json, '$.provider_request_id')
+                               AND a.status IN ('succeeded','partial') AS matches_response
+                    FROM provider_invocations i LEFT JOIN provider_attempts a
+                      ON a.invocation_id=i.invocation_id AND a.handoff_attempt=i.handoff_attempt
+                    WHERE i.run_id=? AND i.request_id=? AND i.state='succeeded'
+                )
+                SELECT invocation_id, CASE
+                    WHEN count(*) FILTER (WHERE matches_response)=1
+                        THEN max(attempt_id) FILTER (WHERE matches_response)
+                    WHEN count(*) FILTER (WHERE status='succeeded')=1
+                        THEN max(attempt_id) FILTER (WHERE status='succeeded')
+                    WHEN count(attempt_id)=1 AND max(status)='partial' THEN max(attempt_id)
+                END FROM attempts GROUP BY invocation_id
+                """,
+                (run_id, provider_request_id),
+            ).fetchone()
+            with SecretRedactor.from_inputs(arguments).deployment_scope():
+                append_observation(
+                    self.database,
+                    run_id=run_id,
+                    call_id=call_id,
+                    raw_call_id=raw_call_id,
+                    invocation_id=origin[0] if origin else None,
+                    physical_attempt_id=origin[1] if origin else None,
+                    observation_type="proposal",
+                    content={"name": name, "arguments": arguments},
+                )
+
+    def tool_origin(
+        self,
+        run_id: str,
+        call_id: str,
+        raw_call_id: str | None,
+    ) -> ToolOrigin:
+        origin = self.database.connection.execute(
+            "SELECT invocation_id,physical_attempt_id FROM tool_observations "
+            "WHERE run_id=? AND call_id=? AND observation_type='proposal' LIMIT 1",
+            (run_id, call_id),
+        ).fetchone()
+        return {
+            "run_id": run_id,
+            "call_id": call_id,
+            "raw_call_id": raw_call_id,
+            "invocation_id": origin[0] if origin else None,
+            "physical_attempt_id": origin[1] if origin else None,
+        }
+
+    def tool_observer(
+        self,
+        run_id: str,
+        call_id: str,
+        raw_call_id: str | None,
+        effect_id: str | None = None,
+        handoff_attempt: int = 0,
+        *,
+        arguments: object = None,
+    ) -> Callable[[str, object, str], None]:
+        # 后台 waiter 即使晚于下一次派发返回，也必须沿用创建时的身份。
+        origin = self.tool_origin(run_id, call_id, raw_call_id)
+        if arguments is None and effect_id is not None:
+            row = self.database.connection.execute(
+                "SELECT arguments_json FROM execution_effects WHERE effect_id=?", (effect_id,)
+            ).fetchone()
+            arguments = json.loads(row[0]) if row else None
+        redactor = SecretRedactor.from_inputs(arguments)
+
+        def observe(kind: str, content: object, completeness: str) -> None:
+            with redactor.deployment_scope():
+                append_observation(
+                    self.database,
+                    **origin,
+                    effect_id=effect_id,
+                    handoff_attempt=handoff_attempt,
+                    observation_type=kind,
+                    split_result_value=kind in {"model_projection", "unknown", "reconciliation"},
+                    content=content,
+                    completeness=completeness,
+                )
+
+        return observe
+
+    def _observe_effect(
+        self,
+        effect_id: EffectId,
+        kind: str,
+        content: object,
+        completeness: str = "complete",
+    ) -> None:
+        row = self.database.connection.execute(
+            "SELECT run_id,call_id,raw_call_id,effect_id,handoff_attempt FROM execution_effects "
+            "WHERE effect_id=?",
+            (effect_id.value,),
+        ).fetchone()
+        assert row is not None
+        self.tool_observer(*row)(kind, content, completeness)
 
     def prepare_effect(
         self,
@@ -206,7 +337,7 @@ class EffectMixin(ExecutionUnitOfWorkCore):
             "ORDER BY turn_ordinal, call_ordinal, effect_id",
             (_required(run_id, "run_id"),),
         ).fetchall()
-        return tuple(_effect_record(row) for row in rows)
+        return tuple(_effect_record(row, self.database) for row in rows)
 
     def list_unknown_effects_for_run(self, run_id: str) -> tuple[EffectRecord, ...]:
         """Effects of one Run whose outcome is still UNKNOWN (oldest first)."""
@@ -216,14 +347,14 @@ class EffectMixin(ExecutionUnitOfWorkCore):
             "ORDER BY turn_ordinal, call_ordinal",
             (_required(run_id, "run_id"),),
         ).fetchall()
-        return tuple(_effect_record(row) for row in rows)
+        return tuple(_effect_record(row, self.database) for row in rows)
 
     def read_effect(self, effect_id: EffectId) -> EffectRecord | None:
         row = self.database.connection.execute(
             "SELECT * FROM execution_effects WHERE effect_id = ?",
             (effect_id.value,),
         ).fetchone()
-        return None if row is None else _effect_record(row)
+        return None if row is None else _effect_record(row, self.database)
 
     def mark_effect_handed_off(
         self,
@@ -284,6 +415,7 @@ class EffectMixin(ExecutionUnitOfWorkCore):
             ).rowcount
             if changed != 1:
                 raise UnitOfWorkConflict("effect handoff CAS failed")
+            self._observe_effect(effect_id, "handoff", {"receipt": handoff_receipt_ref})
             _fault(fault, "effect_handoff.after_write")
             self._audit_operation_head(connection, "effect", effect_id.value, now)
         _fault(fault, "effect_handoff.after_commit")
@@ -310,8 +442,12 @@ class EffectMixin(ExecutionUnitOfWorkCore):
         if result.call_id != existing.call_id:
             raise UnitOfWorkConflict("effect result call_id mismatch")
         state = EffectState(result.outcome.value)
-        result_json = None if state is EffectState.UNKNOWN else _tool_result_json(result)
         with self.database.transaction() as connection:
+            result_json = (
+                None
+                if state is EffectState.UNKNOWN
+                else canonical_json(_store_effect_result(self.database, result, existing.arguments))
+            )  # type: ignore[arg-type]
             _fault(fault, "effect_settle.before_write")
             changed = connection.execute(
                 """
@@ -333,6 +469,8 @@ class EffectMixin(ExecutionUnitOfWorkCore):
             ).rowcount
             if changed != 1:
                 raise UnitOfWorkConflict("effect settlement CAS failed")
+            if state is EffectState.UNKNOWN:
+                self._observe_effect(effect_id, "unknown", result.model_projection())
             _fault(fault, "effect_settle.after_write")
             self._audit_operation_head(connection, "effect", effect_id.value, now)
         _fault(fault, "effect_settle.after_commit")
@@ -372,6 +510,7 @@ class EffectMixin(ExecutionUnitOfWorkCore):
             ).rowcount
             if changed != 1:
                 raise UnitOfWorkConflict("effect unknown CAS failed")
+            self._observe_effect(effect_id, "unknown", {"evidence_ref": evidence_ref})
             _fault(fault, "effect_unknown.after_write")
             self._audit_operation_head(connection, "effect", effect_id.value, now)
         _fault(fault, "effect_unknown.after_commit")
@@ -434,7 +573,7 @@ class EffectMixin(ExecutionUnitOfWorkCore):
             ).fetchone()
             if row is None:
                 raise UnitOfWorkNotFound(record.effect_id.value)
-            current = _effect_record(row)
+            current = _effect_record(row, self.database)
             if (
                 current.run_id != record.run_id
                 or current.call_id != record.call_id
@@ -450,7 +589,7 @@ class EffectMixin(ExecutionUnitOfWorkCore):
                 (record.effect_id.value, record.handoff_attempt),
             ).fetchone()
             if existing is not None:
-                stored = _reconciliation_resolution(existing)
+                stored = _reconciliation_resolution(existing, self.database)
                 if stored.outcome_hash != outcome_hash:
                     raise UnitOfWorkConflict("Tool resolution outcome conflict")
                 return current
@@ -459,6 +598,9 @@ class EffectMixin(ExecutionUnitOfWorkCore):
                 EffectState.UNKNOWN,
             }:
                 raise UnitOfWorkConflict("Tool reconciliation CAS failed")
+            self._observe_effect(record.effect_id, "reconciliation", payload)
+            if result is not None:
+                payload["result"] = _store_effect_result(self.database, result, record.arguments)
             _fault(fault, "tool_reconciliation.resolution.before_write")
             connection.execute(
                 """
@@ -490,7 +632,7 @@ class EffectMixin(ExecutionUnitOfWorkCore):
                     """,
                     (
                         result.outcome.value,
-                        _tool_result_json(result),
+                        canonical_json(payload["result"]),
                         evidence_ref,
                         now,
                         record.effect_id.value,

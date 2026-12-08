@@ -1,4 +1,6 @@
-最后更新：2026-12-09（`sdk/audit-export` 工作区源码，审计导出单元 2b）。
+最后更新：2026-12-09（`sdk/audit-export` 工作区源码，审计导出单元 3）。
+
+审计导出单元 3 已在工作树完成源码定向验收。工具调用、错误与人工输入按观察写入，connector 和语音直达在 Session 独立记账。四组指定回归依次为 172、52、88、315 项通过，共 0 失败，14 项缺少可选 Memory SDK 而跳过。任务书的后续单元为调用树遍历和公开 reader，候选源码清单发布门为 `NOT_RUN`。[SDK 编排边界与验收证据](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)
 
 Agent 运行审计导出单元 2b 已完成源码定向验收。成功流的公开正文、思考各存一份，失败或中断的尝试保留已确认分段。用例覆盖 32 KiB / 250 ms 批提交、单批背压、跨片段脱敏、封口事务回滚及进程终止恢复。三个指定组分别 52、88、315 项通过，共 455 项通过、0 失败，14 项缺少可选 Memory SDK 而跳过。[SDK 编排边界与验收证据](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)
 

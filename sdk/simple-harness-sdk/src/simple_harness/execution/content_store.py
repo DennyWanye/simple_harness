@@ -13,18 +13,25 @@ import sqlite3
 import stat
 import tempfile
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import Protocol
 
 from simple_harness.contracts import JsonValue, canonical_json
 
-if TYPE_CHECKING:
-    from .sqlite.database import Database
+
+class ContentDatabase(Protocol):
+    @property
+    def path(self) -> Path: ...
+    @property
+    def content_root(self) -> Path: ...
+    @property
+    def connection(self) -> sqlite3.Connection: ...
+
 
 INLINE_LIMIT = 64 * 1024
 ENCODING_VERSION = 1
 
 OBJECT_DDL = """
-CREATE TABLE request_objects (
+CREATE TABLE IF NOT EXISTS request_objects (
     object_ref TEXT PRIMARY KEY CHECK(length(object_ref) = 64),
     kind TEXT NOT NULL,
     encoding_version INTEGER NOT NULL CHECK(encoding_version = 1),
@@ -48,13 +55,13 @@ def _digest(kind: str, data: bytes) -> str:
     return digest.hexdigest()
 
 
-def permission_domain(database: Database) -> str:
+def permission_domain(database: ContentDatabase) -> str:
     # 会话和执行池各有自己的库。用根内身份使搬动整个根后原引用仍可用。
     relative = database.path.relative_to(database.content_root.parent)
     return hashlib.sha256(relative.as_posix().encode()).hexdigest()
 
 
-def _blob_path(database: Database, ref: str) -> Path:
+def _blob_path(database: ContentDatabase, ref: str) -> Path:
     if not re.fullmatch(r"[0-9a-f]{64}", ref):
         raise RequestIntegrityError()
     root = database.content_root
@@ -129,7 +136,7 @@ def _publish_blob(path: Path, data: bytes, kind: str, root: Path) -> None:
         pending.unlink(missing_ok=True)
 
 
-def _object_bytes(database: Database, row: sqlite3.Row, kind: str, ref: str) -> bytes:
+def _object_bytes(database: ContentDatabase, row: sqlite3.Row, kind: str, ref: str) -> bytes:
     if row["kind"] != kind or row["encoding_version"] != ENCODING_VERSION:
         raise RequestIntegrityError()
     size = row["byte_length"]
@@ -141,7 +148,7 @@ def _object_bytes(database: Database, row: sqlite3.Row, kind: str, ref: str) -> 
     return data
 
 
-def put_object(database: Database, kind: str, value: JsonValue) -> str:
+def put_object(database: ContentDatabase, kind: str, value: JsonValue) -> str:
     data = canonical_json(value).encode()
     ref = _digest(kind, data)
     connection = database.connection
@@ -164,7 +171,7 @@ def put_object(database: Database, kind: str, value: JsonValue) -> str:
     return ref
 
 
-def read_object(database: Database, kind: str, ref: str) -> JsonValue:
+def read_object(database: ContentDatabase, kind: str, ref: str) -> JsonValue:
     row = database.connection.execute(
         "SELECT * FROM request_objects WHERE object_ref=?", (ref,)
     ).fetchone()

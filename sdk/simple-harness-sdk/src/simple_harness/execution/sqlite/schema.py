@@ -71,6 +71,7 @@ def legacy_v9_descriptor() -> Migration:
 
 def fresh_descriptor() -> Migration:
     from ..request_envelope import DDL as request_ddl
+    from ..tool_observations import OBSERVATION_DDL
     from .base_agent.schema import DDL as agent_ddl
 
     sql = (
@@ -150,6 +151,7 @@ CREATE TABLE audit_stream_parts (
     CHECK(segment_index = byte_offset / 65536 AND confirmed_offset <= (segment_index + 1) * 65536)
 ) STRICT;
 """
+        + OBSERVATION_DDL
     )
     return Migration(SCHEMA_VERSION, "0012_fresh", sql, hashlib.sha256(sql.encode()).hexdigest())
 

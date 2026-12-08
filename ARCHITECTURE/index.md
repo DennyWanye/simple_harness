@@ -1,4 +1,6 @@
-最后更新：2026-12-09（`sdk/audit-export` 工作区源码，审计导出单元 2b）。
+最后更新：2026-12-09（`sdk/audit-export` 工作区源码，审计导出单元 3）。
+
+工具执行与人工控制已接入 SDK 审计。执行库和 Session 账本按调用追加脱敏观察，可分别查看返回全文、实际交给模型的内容和迟到值。四组定向回归共 627 项通过，14 项可选依赖跳过。[SDK 编排边界与验收证据](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)
 
 SDK 流式模型审计先向预览发布安全正文，再分批提交到执行库。成功封口后，逻辑调用和物理尝试共用一份公开正文和一份公开思考。中断时按最后确认偏移读取分段。单元 2b 与两组前序回归共 455 项通过，14 项可选依赖跳过。[SDK 编排边界与验收证据](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)
 

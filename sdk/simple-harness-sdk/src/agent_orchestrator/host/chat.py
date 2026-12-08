@@ -162,8 +162,8 @@ class ChatService:
         # 上次宿主关掉时还在跑的回合：叫醒它跑完（结果进执行库；它的预留已按上限结清）
         try:
             await self._recover_pending_turns()
-        except Exception:  # noqa: BLE001 - 恢复失败不挡新回合
-            logger.exception("chat pool recovery failed")
+        except Exception as error:  # noqa: BLE001 - 恢复失败不挡新回合
+            logger.error("chat pool recovery failed: %s", self._host.safe_error(error))
         self._reconcile_reservations()
 
     async def _recover_pending_turns(self) -> None:
@@ -201,7 +201,9 @@ class ChatService:
                         self._tool_catalog, role, binding.allowed_tools, name, arguments
                     )
                 except ValueError as error:
-                    raise ChatRequestError("not_found_or_forbidden", str(error)) from error
+                    raise ChatRequestError(
+                        "not_found_or_forbidden", self._host.safe_error(error)
+                    ) from error
 
             return invoke
 
@@ -247,8 +249,8 @@ class ChatService:
         if assembled is not None:
             try:
                 await assembled.__aexit__(None, None, None)
-            except Exception:  # noqa: BLE001
-                logger.exception("chat pool close failed")
+            except Exception as error:  # noqa: BLE001
+                logger.error("chat pool close failed: %s", self._host.safe_error(error))
 
     def scope_of(self, run_id: str) -> dict[str, Any] | None:
         """输出流问：这个运行是不是某个聊天会话。"""
@@ -669,15 +671,21 @@ class ChatService:
             )
             self._settle(subject, facts, unknown or not terminal, tool_calls)
             settled = True
-        except Exception:  # noqa: BLE001
-            logger.exception("chat turn settlement failed; settling at the upper bound")
+        except Exception as error:  # noqa: BLE001
+            logger.error(
+                "chat turn settlement failed; settling at the upper bound: %s",
+                self._host.safe_error(error),
+            )
         if not settled:
             try:
                 store, ledger = self._ledger()
                 with store.transaction():
                     ledger.settle_at_upper_bound(subject_id=subject)
-            except Exception:  # noqa: BLE001 - 账本也打不开：下次启动 _reconcile_reservations 补
-                logger.exception("chat upper-bound settlement failed; reconciled at next open")
+            except Exception as error:  # noqa: BLE001 - 账本也打不开：下次启动 _reconcile_reservations 补
+                logger.error(
+                    "chat upper-bound settlement failed; reconciled at next open: %s",
+                    self._host.safe_error(error),
+                )
         return facts, model_calls, unknown
 
     def _ledger(self) -> tuple[Any, Any]:

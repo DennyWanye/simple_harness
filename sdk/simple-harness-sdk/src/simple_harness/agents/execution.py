@@ -43,10 +43,12 @@ from simple_harness.execution.dispatch import (
     provider_binding_fingerprint,
 )
 from simple_harness.execution.sqlite.base_agent import turns as turn_helpers
+from simple_harness.execution.tool_observations import append_observation, error_detail
 from simple_harness.execution.uow import RunState, UnitOfWorkConflict
 from simple_harness.providers import ProviderToolSpec
 from simple_harness.providers.base import ProviderContinuationCapability
 from simple_harness.providers.errors import ProviderTimeoutError
+from simple_harness.providers.redaction import SecretRedactor
 from simple_harness.runtime.context import ContextSnapshot
 from simple_harness.runtime.drivers.react import (
     _messages,
@@ -174,6 +176,21 @@ def _turn_identity(invocation: DriverInvocation) -> tuple[str, str, int, str, st
     return None
 
 
+def _turn_error_message(
+    port: Any, run_id: RunId, turn_id: str, error: BaseException, code: str
+) -> str:
+    database = getattr(port, "database", None)
+    if database is not None:
+        append_observation(
+            database,
+            run_id=run_id.value,
+            call_id=turn_id,
+            observation_type="error",
+            content=error_detail(error, stage="agent_turn", code=code),
+        )
+    return SecretRedactor().error_body(str(error), preserve_opaque=False)[0][:500]
+
+
 def _binding_failure(code: str, message: str) -> DriverResult:
     """Kernel-integrity failure (BA-v1.0 §1.3): the Run may fail, the input is not retried."""
 
@@ -267,7 +284,7 @@ class AgentExecutionDriver:
         run_id = RunId(invocation.run.run_id)
         if _unknown_effects(checkpoint_port, run_id):
             return None
-        logger.exception(
+        logger.error(
             "base_agent_driver_exception",
             extra={"run_id": invocation.run.run_id, "turn_id": turn_id},
         )
@@ -289,7 +306,9 @@ class AgentExecutionDriver:
                     "error_code": "base_agent_driver_exception",
                     "source_kind": "runtime",
                     "error_type": type(error).__name__,
-                    "message": str(error)[:500],
+                    "message": _turn_error_message(
+                        checkpoint_port, run_id, turn_id, error, "base_agent_driver_exception"
+                    ),
                 },
                 delegation_count=self._delegations(turn_id),
                 provider_turn_ordinal_from=turn.provider_turn_ordinal_from,
@@ -856,7 +875,7 @@ class AgentExecutionDriver:
             "error_type": type(error).__name__,
             # 2026-10-10 parse 局：三次"回复无法解析"只留了错误码，没人知道为什么。
             # 错误自带的说明（不含回复内容）记进去，给模型和审计看。
-            "message": str(error)[:500],
+            "message": _turn_error_message(checkpoint_port, run_id, turn_id, error, code),
         }
         status = getattr(error, "status_code", None)
         if isinstance(status, int) and not isinstance(status, bool):
@@ -866,7 +885,7 @@ class AgentExecutionDriver:
         if isinstance(detail, Mapping):
             # e.g. finish_reason / observed usage of an empty provider response,
             # kept in the durable turn result (review F6).
-            error_payload["detail"] = cast(JsonValue, thaw_json(freeze_json(dict(detail))))
+            error_payload["detail"] = SecretRedactor().value_with_rules(detail, audit_text=True)[0]
         if escalations:
             error_payload["output_cap_escalations"] = cast(
                 JsonValue, thaw_json(freeze_json(list(escalations)))

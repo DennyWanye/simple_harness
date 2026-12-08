@@ -10,11 +10,16 @@ import math
 import time
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
+from functools import partial
 from typing import Any, Protocol
+
+from simple_harness.execution.tool_observations import error_detail
+from simple_harness.providers.redaction import SecretRedactor
+from simple_harness.tools.observations import observe_return
 
 from ..runtime.actions import checked_receipt
 from ..runtime.connectors import LEVELS, Receipt, level_rank, params_hash
-from .session_ledger import SessionError, digest, encoded
+from .session_ledger import SessionError, digest, encoded, observed_thread_call
 
 _UNSET = object()
 
@@ -93,9 +98,12 @@ async def _decision(port: AuthorizationPort, request: AuthorizationRequest):
 class SessionAuthorization:
     def __init__(self, session: Any, port: AuthorizationPort | None = None) -> None:
         self.session = session
-        self.port = port or getattr(session._host, "authorization_port", None)
-        if self.port is None:
-            self.port = AutoModeAuthorization(getattr(session._host, "_auto_mode", True))
+        configured = port or getattr(session._host, "authorization_port", None)
+        self.port: AuthorizationPort = (
+            AutoModeAuthorization(getattr(session._host, "_auto_mode", True))
+            if configured is None
+            else configured
+        )
         self._cache: dict[str, AuthorizationDecision] = {}
 
     @property
@@ -124,7 +132,7 @@ class SessionAuthorization:
         goal_ref = None if goal_ref is None else dict(goal_ref)
         root = self.root
         goal = None if goal_ref is None else root._store.get("goals", goal_ref["goal_id"])
-        if goal is not None:
+        if goal is not None and goal_ref is not None:
             # 旧委派的权限引用属于它冻结的目标版本，不能借到新版的授权。
             if goal.get("goal_version", goal.get("version")) != goal_ref.get("goal_version"):
                 history = root._store.get(
@@ -204,7 +212,13 @@ class SessionAuthorization:
                         task.cancel()
                         task.add_done_callback(self._consume_result)
                     raise
-            except Exception:
+            except Exception as error:
+                self.store.error(
+                    request.operation_key or digest(asdict(request)),
+                    error,
+                    stage="session_authorization",
+                    code="authorization_required",
+                )
                 raise SessionError("authorization_required", retryable=True) from None
         if _guard is not None:
             _guard()
@@ -416,6 +430,17 @@ class SessionAuthorization:
                 "decision": state,
                 "params_hash": request.params_hash,
             }
+            self.store.observe(
+                request_id,
+                "human_decision",
+                {
+                    "actor": request.principal_id,
+                    "target": request.target_ref,
+                    "input": dict(fields),
+                    "decision": decision,
+                    "receipt": row["receipt"],
+                },
+            )
             self.store.put("authorization_requests", request_id, row)
             self.store.event(
                 "authorization_decided",
@@ -435,14 +460,56 @@ class EffectLedger:
     def __init__(self, session: Any) -> None:
         self.session, self.store = session, session._store
 
-    async def _call(self, method, *args, before_handoff=None, **kwargs):
+    def _observe(self, key, kind, content, **fields):
+        intent = self.store.get("action_intents", key) or {}
+        origin = dict(intent.get("tool_origin") or {})
+        call_id = origin.pop("call_id", None) or key
+        self.store.observe(call_id, kind, content, **origin, **fields)
+
+    def _error(self, key, error, *, stage, code, **fields):
+        self._observe(key, "error", error_detail(error, stage=stage, code=code), **fields)
+
+    def _observe_receipt(self, key, kind, value, handoff_attempt):
+        def observe(kind, value, completeness):
+            self._observe(
+                key,
+                kind,
+                value,
+                effect_id=key,
+                handoff_attempt=handoff_attempt,
+                completeness=completeness,
+            )
+
+        observe_return(observe, kind, _receipt_value(value))
+
+    async def _call(
+        self, method, *args, operation_key, handoff_attempt, before_handoff=None, **kwargs
+    ):
+        def late(future):
+            if future.cancelled():
+                return
+            problem = future.exception()
+            if problem is None:
+                self._observe_receipt(
+                    operation_key, "late_result", future.result(), handoff_attempt
+                )
+            else:
+                self._error(
+                    operation_key,
+                    problem,
+                    stage="connector_late",
+                    code="effect_unknown",
+                    effect_id=operation_key,
+                    handoff_attempt=handoff_attempt,
+                )
+
         async def invoke():
             if before_handoff is not None:
                 before_handoff()
             value = (
                 await method(*args, **kwargs)
                 if inspect.iscoroutinefunction(method)
-                else await asyncio.to_thread(method, *args, **kwargs)
+                else await observed_thread_call(partial(method, *args, **kwargs), late)
             )
             return await value if inspect.isawaitable(value) else value
 
@@ -452,6 +519,32 @@ class EffectLedger:
         return await asyncio.wait_for(invoke(), timeout)
 
     async def execute(
+        self,
+        connector,
+        operation: str,
+        target: str,
+        params: Mapping[str, Any],
+        *,
+        operation_key: str,
+        goal_ref=_UNSET,
+        delegation_id=None,
+        grant_ref=None,
+        policy_revision=None,
+    ) -> dict[str, Any]:
+        with SecretRedactor.from_inputs(params).deployment_scope():
+            return await self._execute(
+                connector,
+                operation,
+                target,
+                params,
+                operation_key=operation_key,
+                goal_ref=goal_ref,
+                delegation_id=delegation_id,
+                grant_ref=grant_ref,
+                policy_revision=policy_revision,
+            )
+
+    async def _execute(
         self,
         connector,
         operation: str,
@@ -492,39 +585,53 @@ class EffectLedger:
                 if row["state"] in {"claimed", "unknown", "pending"}
                 else row
             )
-        spec = getattr(connector, "operations", {}).get(operation)
-        settings = getattr(self.session._host, "settings", None)
-        host_ceiling = getattr(settings, "max_action_level", None) or "L2"
-        if (
-            spec is None
-            or spec.level not in LEVELS
-            or host_ceiling not in LEVELS
-            or level_rank(spec.level) > level_rank(host_ceiling)
-        ):
-            raise SessionError("authorization_required", retryable=True)
-        request = await self.session._authorization.ensure(
-            "connector_effect",
-            f"{connector.name}:{operation}:{target}",
-            {
-                "connector": connector.name,
-                "operation": operation,
-                "target": target,
-                "params": dict(params),
-            },
-            operation_key=operation_key,
-            goal_ref=goal_ref,
-            delegation_id=delegation_id,
-            grant_ref=grant_ref,
-            policy_revision=policy_revision,
-        )
-        self.session._authorization.check(request)
-        grant = self.session._authorization.store.get(
-            "authorization_grants", digest(asdict(request))
-        )
-        ceiling = grant["constraints"].get("max_action_level")
-        if ceiling is not None:
-            if level_rank(spec.level) > level_rank(ceiling):
+        proposal = {
+            "connector": connector.name,
+            "operation": operation,
+            "target": target,
+            "params": params,
+        }
+        self._observe(operation_key, "proposal", proposal)
+        try:
+            spec = getattr(connector, "operations", {}).get(operation)
+            settings = getattr(self.session._host, "settings", None)
+            host_ceiling = getattr(settings, "max_action_level", None) or "L2"
+            if (
+                spec is None
+                or spec.level not in LEVELS
+                or host_ceiling not in LEVELS
+                or level_rank(spec.level) > level_rank(host_ceiling)
+            ):
                 raise SessionError("authorization_required", retryable=True)
+            request = await self.session._authorization.ensure(
+                "connector_effect",
+                f"{connector.name}:{operation}:{target}",
+                {
+                    "connector": connector.name,
+                    "operation": operation,
+                    "target": target,
+                    "params": dict(params),
+                },
+                operation_key=operation_key,
+                goal_ref=goal_ref,
+                delegation_id=delegation_id,
+                grant_ref=grant_ref,
+                policy_revision=policy_revision,
+            )
+            self.session._authorization.check(request)
+            grant = self.session._authorization.store.get(
+                "authorization_grants", digest(asdict(request))
+            )
+            ceiling = grant["constraints"].get("max_action_level")
+            if ceiling is not None:
+                if level_rank(spec.level) > level_rank(ceiling):
+                    raise SessionError("authorization_required", retryable=True)
+        except SessionError as error:
+            self._observe(
+                operation_key, "rejected", {"code": error.code, "stage": "connector_authorization"}
+            )
+            self._error(operation_key, error, stage="connector_authorization", code=error.code)
+            raise
         self.session._check_open()
         with self.store.transaction():
             row = self.store.get("effects", operation_key)
@@ -556,6 +663,13 @@ class EffectLedger:
             self.session._authorization.check(request)
             with self.store.transaction():
                 current = self.store.get("effects", operation_key)
+                self._observe(
+                    operation_key,
+                    "connector_execute",
+                    proposal,
+                    effect_id=operation_key,
+                    handoff_attempt=1,
+                )
                 current["handed_off"] = True
                 self.store.put("effects", operation_key, current)
             handed_off = True
@@ -567,9 +681,28 @@ class EffectLedger:
                 target,
                 params,
                 idempotency_key=operation_key,
+                operation_key=operation_key,
+                handoff_attempt=1,
                 before_handoff=before_handoff,
             )
         except Exception as error:
+            self._error(
+                operation_key,
+                error,
+                stage="connector_execute",
+                code="effect_unknown" if handed_off else getattr(error, "code", "not_submitted"),
+                effect_id=operation_key,
+                handoff_attempt=int(handed_off),
+            )
+            if handed_off:
+                self._observe(
+                    operation_key,
+                    "unknown",
+                    {"stage": "connector_execute"},
+                    effect_id=operation_key,
+                    handoff_attempt=1,
+                    completeness="unavailable",
+                )
             if not handed_off:
                 self.session._check_open()
                 with self.store.transaction():
@@ -579,14 +712,33 @@ class EffectLedger:
                     )
                     self.store.put("effects", operation_key, current)
                 raise
+        else:
+            self._observe_receipt(operation_key, "full_result", returned, 1)
         return await self._reconcile(connector, row, returned=returned)
 
     async def _reconcile(self, connector, row, *, returned=None):
+        key = row["operation_key"]
+        handoff = int(bool(self.store.get("effects", key).get("handed_off")))
+        # 查询是独立出站，在收到任何值前落盘。查询失败仍遵守原有不重发约束。
+        self._observe(
+            key, "connector_lookup", {"operation_key": key}, effect_id=key, handoff_attempt=handoff
+        )
         receipt = None
         try:
-            receipt = await self._call(connector.lookup, row["operation_key"])
-        except Exception:
-            pass
+            receipt = await self._call(
+                connector.lookup, key, operation_key=key, handoff_attempt=handoff
+            )
+        except Exception as error:
+            self._error(
+                key,
+                error,
+                stage="connector_lookup",
+                code="effect_unknown",
+                effect_id=key,
+                handoff_attempt=handoff,
+            )
+        else:
+            self._observe_receipt(key, "lookup_result", receipt, handoff)
         receipt = checked_receipt(receipt) or checked_receipt(returned)
         valid = isinstance(receipt, Receipt) and (
             receipt.idempotency_key == row["operation_key"]
@@ -608,14 +760,36 @@ class EffectLedger:
                 )
             else:
                 current["state"] = "unknown"
+                self._observe(
+                    key,
+                    "unknown",
+                    {"stage": "connector_lookup"},
+                    effect_id=key,
+                    handoff_attempt=handoff,
+                    completeness="unavailable",
+                )
                 self.store.event(
                     "effect_unknown",
                     key=f"unknown:{row['operation_key']}",
                     operation_key=row["operation_key"],
                     goal_ref=row["goal_ref"],
                 )
+            self._observe(
+                key,
+                "reconciliation",
+                {"state": current["state"], "receipt_ref": current["receipt_ref"]},
+                effect_id=key,
+                handoff_attempt=handoff,
+            )
             self.store.put("effects", row["operation_key"], current)
         return current
+
+
+def _receipt_value(value):
+    # 供应方交回不合规数据时也保留可审计的边界信息，绝不因此改变效果确定性。
+    if isinstance(value, Receipt):
+        return value.to_json(with_hash=False)
+    return value
 
 
 __all__ = (

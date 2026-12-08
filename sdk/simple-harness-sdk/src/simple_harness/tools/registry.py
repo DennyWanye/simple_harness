@@ -7,20 +7,21 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import re
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from types import MappingProxyType
 from typing import cast
 
-from simple_harness.contracts import CallId, FrozenJsonValue, thaw_json
+from simple_harness.contracts import CallId, FrozenJsonValue, canonical_json, thaw_json
+from simple_harness.providers.redaction import SecretRedactor
 
 from .contracts import (
     FunctionTool,
     Tool,
     ToolCall,
     ToolContext,
+    ToolOutcome,
     ToolResult,
     ToolSpec,
     await_tool_value,
@@ -32,11 +33,17 @@ from .errors import (
     MalformedToolArgumentsError,
     UnknownToolError,
 )
+from .observations import (
+    MAX_RESULT_BYTES,
+    current_tool_observer,
+    observe_error,
+    observe_return,
+    on_tool_loop,
+)
 from .schema import ArgumentsValidationError, validate_arguments
 from .sidecar import Sidecar, inventory_digest
 
 logger = logging.getLogger(__name__)
-_SAFE_HANDLER_ERROR = re.compile(r"^[a-zA-Z0-9_.:-]{1,96}$")
 
 
 class ToolCallState(StrEnum):
@@ -137,17 +144,66 @@ class ToolRegistry:
     ) -> ToolResult:
         """Validate, claim call_id, then enter the handler at most once."""
 
-        tool = self.validate(call)
+        with SecretRedactor.from_inputs(call.arguments).deployment_scope():
+            return await self._invoke(call, context, accepted_result_call_id)
+
+    async def _invoke(
+        self, call: ToolCall, context: ToolContext, accepted_result_call_id: CallId | None
+    ) -> ToolResult:
+        try:
+            tool = self.validate(call)
+        except (MalformedToolArgumentsError, UnknownToolError) as error:
+            observe_error(context.observe, error, "registry_validation", error.code)
+            raise
         if context.cancellation.cancelled:
             return ToolResult.rejected(call.call_id, "tool_cancelled", "Tool call was cancelled.")
         if call.call_id in self._calls:
-            raise DuplicateToolCallError(call.call_id.value)
-        trusted_context = replace(context, call_id=call.call_id)
+            duplicate = DuplicateToolCallError(call.call_id.value)
+            observe_error(context.observe, duplicate, "registry_validation", "duplicate_tool_call")
+            raise duplicate
+        observed_inner_result = False
+        sink = on_tool_loop(context.observe)
+
+        def forward(kind: str, value: object, completeness: str) -> None:
+            nonlocal observed_inner_result
+            if kind in {"full_result", "unknown", "error"}:
+                observed_inner_result = True
+            assert sink is not None
+            sink(kind, value, completeness)
+
+        observer = forward if sink is not None else None
+        trusted_context = replace(context, call_id=call.call_id, observe=observer)
+
+        def failed(error: Exception, stage: str) -> ToolResult:
+            observe_error(observer, error, stage, "tool_handler_failed")
+            # 异常文字即使满足标识符语法也可能是凭据，诊断原文只进入受控审计。
+            logger.error(
+                "sdk_tool_handler_failed tool=%s error_type=%s stable_code=unclassified",
+                call.name,
+                type(error).__name__,
+            )
+            return ToolResult.failed(call.call_id, "tool_handler_failed", "Tool execution failed.")
 
         async def dispatch() -> ToolResult:
+            token = current_tool_observer.set(observer)
             try:
-                value = tool.invoke(call.arguments, trusted_context)
-                raw = await await_tool_value(value)
+                try:
+                    value = tool.invoke(call.arguments, trusted_context)
+                    raw = await await_tool_value(value)
+                except Exception as error:
+                    return failed(error, "tool_handler")
+            finally:
+                current_tool_observer.reset(token)
+            if observer is not None and not observed_inner_result:
+                # 先记处理器实际返回值。领域工具已经在其校验前记录过，由外层保存模型投影。
+                active = self._calls.get(call.call_id)
+                late = active is not None and active.state is ToolCallState.CANCELLED
+                kind = "late_result" if late else "full_result"
+                if isinstance(raw, ToolResult):
+                    observer(kind, raw, "complete")
+                else:
+                    observe_return(observer, kind, raw)
+            try:
                 result = (
                     tool.spec.sidecar.parse_outcome(call.call_id, raw)
                     if tool.spec.sidecar is not None
@@ -155,27 +211,8 @@ class ToolRegistry:
                 )
                 if not isinstance(result, ToolResult):
                     raise TypeError("Tool handler must return ToolResult")
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:  # noqa: BLE001 - handler is an untrusted boundary
-                # Host exceptions can contain stderr, response bodies, paths,
-                # or credentials.  They are private diagnostic causes and do
-                # not cross the model-facing ToolResult boundary.
-                raw_code = str(exc).strip()
-                stable_code = (
-                    raw_code if _SAFE_HANDLER_ERROR.fullmatch(raw_code) else "unclassified"
-                )
-                logger.error(
-                    "sdk_tool_handler_failed tool=%s error_type=%s stable_code=%s",
-                    call.name,
-                    type(exc).__name__,
-                    stable_code,
-                )
-                return ToolResult.failed(
-                    call.call_id,
-                    "tool_handler_failed",
-                    "Tool execution failed.",
-                )
+            except Exception as error:
+                return failed(error, "registry_result")
             if result.call_id == accepted_result_call_id:
                 result = ToolResult(
                     call_id=call.call_id,
@@ -186,7 +223,18 @@ class ToolRegistry:
                     retryable=result.retryable,
                 )
             elif result.call_id != call.call_id:
-                raise LateToolResultError(f"expected {call.call_id}, got {result.call_id}")
+                late_error = LateToolResultError(f"expected {call.call_id}, got {result.call_id}")
+                observe_error(observer, late_error, "registry_result", "late_tool_result")
+                raise late_error
+            # 先保留全文和调用身份，再按交给模型的 JSON 值检查上限。未知效果继续走对账。
+            if result.outcome in {ToolOutcome.SUCCEEDED, ToolOutcome.PARTIAL}:
+                encoded = canonical_json(thaw_json(result.value)).encode("utf-8")
+                if len(encoded) > MAX_RESULT_BYTES:
+                    problem = ValueError("tool result exceeds the size limit")
+                    observe_error(observer, problem, "registry_result", "tool_result_invalid")
+                    return ToolResult.failed(
+                        call.call_id, "tool_result_invalid", "Tool result exceeds the size limit."
+                    )
             return result
 
         task = asyncio.create_task(dispatch(), name=f"simple-harness-tool:{call.call_id}")

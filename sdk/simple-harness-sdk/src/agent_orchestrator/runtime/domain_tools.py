@@ -22,13 +22,15 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+from simple_harness.tools.observations import ToolObserver, ToolOutputReporter
+
 #: 工具名：小写字母、数字、下划线，首字符字母；与内置工具同名在注册时被拒。
 NAME_PATTERN = re.compile(r"^[a-z][a-z0-9_]{1,62}$")
 DEFAULT_TIMEOUT_SECONDS = 60.0
 
 
 @dataclass(frozen=True, slots=True)
-class ToolCallContext:
+class ToolCallContext(ToolOutputReporter):
     """SDK 交给工具的可信上下文；全部由 SDK 填写，模型参数里的同名字段不算数。"""
 
     mission_id: str | None  # 快速聊天里没有任务：None，这时 attempt_id 是 ``chat-<会话号>``
@@ -36,6 +38,7 @@ class ToolCallContext:
     call_id: str  # 稳定调用号（``<run_id>:<call_id>``），重启后不变；副作用去重用它
     principal_id: str | None = None
     tenant_id: str | None = None
+    observe: ToolObserver | None = field(default=None, repr=False, compare=False)
 
 
 ToolInvoke = Callable[

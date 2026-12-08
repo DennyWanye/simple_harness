@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 DennyWanye
 # SPDX-License-Identifier: Apache-2.0
 
-"""Driving a run: start, activation, heartbeat, scheduling, the drive loop and agent-turn commits."""
+"""Run 的启动、调度、心跳和回合提交。"""
 
 from __future__ import annotations
 
@@ -41,7 +41,7 @@ from .support import (
 
 
 class RunDrivingMixin(RuntimeCore):
-    """Driving a run: start, activation, heartbeat, scheduling, the drive loop and agent-turn commits."""
+    """Run 的启动、调度、心跳和回合提交。"""
 
     __slots__ = ()
 
@@ -498,9 +498,10 @@ class RunDrivingMixin(RuntimeCore):
                     )
                 except UnitOfWorkConflict:
                     raise
-                except Exception:  # noqa: BLE001 - staged result survives; never FAILED
-                    logger.exception(
-                        "sdk_agent_turn_finalize_failed", extra={"run_id": str(run_id)}
+                except Exception as error:  # noqa: BLE001
+                    logger.error(
+                        "sdk_agent_turn_finalize_failed",
+                        extra={"run_id": str(run_id), "error_type": type(error).__name__},
                     )
                     await self._abandon_run_authority(run_id)
                 return
@@ -664,9 +665,9 @@ class RunDrivingMixin(RuntimeCore):
     async def _settle_driver_exception(
         self, run_id: str, error: Exception, continuation_claim: ContinuationRecord | None
     ) -> None:
-        logger.exception(
+        logger.error(
             "sdk_run_driver_failed",
-            extra={"run_id": str(run_id)},
+            extra={"run_id": str(run_id), "error_type": type(error).__name__},
         )
         current = self._uow.read_run(run_id)
         if current is not None and current.driver_kind == BASE_AGENT_DRIVER_KIND:

@@ -437,6 +437,8 @@ def _details(row, kind, connection=None):
         invocation_id, request_id = _effect_provider_link(connection, row)
     if kind == "provider":
         result_hash = row["public_response_hash"]
+    elif kind == "effect" and "value_ref" in result:
+        result_hash = result["result_hash"]
     elif row.get("response_json"):
         result_hash = audit_hash(json.loads(row["response_json"]))
     else:

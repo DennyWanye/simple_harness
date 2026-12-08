@@ -7,11 +7,13 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, cast
 
 from simple_harness.contracts import (
+    CallId,
     FrozenJsonValue,
     JsonValue,
     RequestId,
@@ -698,12 +700,17 @@ class ReActLoop:
                         "Observe a Context route before executing this Tool.",
                     ),
                 )
+                bind = getattr(services.react_checkpoint, "tool_observer", None)
+                if bind is not None:
+                    observe = bind(value.run_id.value, internal_call_id.value, call.call_id.value)
+                    observe("rejected", {"error_code": rejection}, "complete")
             result = execution.result
             if result.outcome is ToolOutcome.UNKNOWN:
                 if execution.effect is None:
                     raise RuntimeError("tool_outcome_unknown_without_ledger")
                 raise ToolEffectUnknownError(execution.effect)
-            result_value = thaw_json(result.value)
+            payload = result.model_projection()
+            result_value = payload["value"]
             policy = batch_policies.get(call_ordinal)
             if (
                 policy is not None
@@ -730,12 +737,6 @@ class ReActLoop:
                         route_receipt=receipt.to_json(),
                         route_receipt_hash=receipt.receipt_hash,
                     )
-            payload: dict[str, JsonValue] = {
-                "outcome": result.outcome.value,
-                "value": result_value,
-                "error_code": result.error_code,
-                "public_message": result.public_message,
-            }
             if value.tool_exposure is not None and isinstance(result_value, dict):
                 value.tool_exposure.observe_tool_result(
                     value.run_id,
@@ -762,8 +763,25 @@ class ReActLoop:
                 ),
             )
             state = replace(state, tool_result_progress=call_ordinal + 1)
+            bind = getattr(services.react_checkpoint, "tool_observer", None)
+            companion = None
+            if bind is not None:
+                effect = execution.effect
+                observer = bind(
+                    value.run_id.value,
+                    internal_call_id.value,
+                    call.call_id.value,
+                    effect.effect_id.value if effect is not None else None,
+                    effect.handoff_attempt if effect is not None else 0,
+                    arguments=call.arguments,
+                )
+                companion = _context_projection(context, call.call_id, observer)
             state, checkpoint_version = checkpoint.cas(
-                value.run_id, execution_lease, checkpoint_version, state
+                value.run_id,
+                execution_lease,
+                checkpoint_version,
+                state,
+                companion=companion,
             )
         return state, checkpoint_version
 
@@ -825,6 +843,23 @@ class ReActLoop:
                     ],
                 },
             ):
+                propose = getattr(services.react_checkpoint, "record_tool_proposal", None)
+                if propose is not None:
+                    for ordinal, call in enumerate(response.tool_calls):
+                        call_id, _ = internal_effect_identity(
+                            value.run_id,
+                            state.provider_turns_reserved_total,
+                            call.call_id.value,
+                            ordinal,
+                        )
+                        propose(
+                            run_id=value.run_id.value,
+                            call_id=call_id.value,
+                            raw_call_id=call.call_id.value,
+                            name=call.name,
+                            arguments=thaw_json(cast(FrozenJsonValue, call.arguments)),
+                            provider_request_id=request.request_id.value,
+                        )
                 raw_ids = tuple(call.call_id.value for call in response.tool_calls)
                 if len(set(raw_ids)) != len(raw_ids):
                     raise RuntimeError("duplicate raw Provider call ID in one turn")
@@ -1095,6 +1130,37 @@ def _preflight_tool_batch(
         elif policy.route_requirement is ToolRouteRequirement.REQUIRED and same_batch_control:
             rejected[ordinal] = "ROUTE_BARRIER_NOT_OBSERVED"
     return policies, rejected
+
+
+def _context_projection(
+    context: ContextSnapshot,
+    raw_call_id: CallId,
+    observe: Callable[[str, object, str], None],
+) -> Callable[[Any], None]:
+    # 日志上下文会把大结果转成短预览；普通上下文直接回传已追加的消息。
+    message = context.appended_tool_message
+    if message is None and context.messages:
+        message = context.messages[-1]
+    visible = (
+        message is not None
+        and message.role == MessageRole.TOOL
+        and message.call_id == raw_call_id
+        and isinstance(message.content, str)
+    )
+    payload: object = None
+    if visible and message is not None:
+        text = cast(str, message.content)
+        try:
+            envelope = json.loads(text)
+        except ValueError:
+            envelope = None
+        # 自定义上下文可把模型消息转成纯文本；完整保留端口实际返回的内容。
+        payload = envelope if isinstance(envelope, dict) else text
+
+    def commit(_connection: Any) -> None:
+        observe("model_projection", payload, "complete" if visible else "unavailable")
+
+    return commit
 
 
 def _checkpoint_route_receipt(state: TerminationState, run_id: RunId) -> ContextRouteReceipt | None:
