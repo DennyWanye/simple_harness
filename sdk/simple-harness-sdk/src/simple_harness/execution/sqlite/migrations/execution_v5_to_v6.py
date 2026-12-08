@@ -17,6 +17,7 @@ from uuid import uuid4
 
 from simple_harness.contracts import JsonValue, canonical_json
 
+from ..database import require_migration_target
 from ..schema import fresh_descriptor
 from .execution_v3_to_v4 import ExecutionMigrationError
 
@@ -33,6 +34,7 @@ def migrate_execution_v5_to_v6(
 ) -> ExecutionV5ToV6MigrationReceipt:
     """Replace one closed exact-v5 database after preserving an exact backup."""
 
+    require_migration_target(6)
     source_path = Path(database_path).expanduser().resolve()
     backup = Path(backup_path).expanduser().resolve()
     if source_path == backup or backup.parent != source_path.parent:

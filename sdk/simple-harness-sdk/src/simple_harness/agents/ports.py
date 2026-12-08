@@ -8,6 +8,7 @@ from __future__ import annotations
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from pathlib import Path
 from uuid import uuid4
 
 from simple_harness.execution.provider_admission import (
@@ -45,6 +46,7 @@ class AgentRuntimePorts:
     provider: ProviderPort
     authorization: AuthorizationPort
     database_path: str
+    content_root: Path | None = field(default=None, kw_only=True)
     tool_executor: ToolExecutorPort | None = None
     tool_names: tuple[str, ...] = ()
     tool_schemas: Mapping[str, dict] = field(default_factory=dict)

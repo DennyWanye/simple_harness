@@ -7,9 +7,9 @@ from __future__ import annotations
 
 import hashlib
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Any, cast
+from typing import Any, Protocol, cast
 
 from simple_harness.contracts import (
     CallId,
@@ -532,6 +532,12 @@ def provider_response_from_json(
     )
 
 
+class _RequestReader(Protocol):
+    def read_provider_request(self, ref: str, fingerprint: str, /) -> dict[str, JsonValue]: ...
+
+    def read_request_max_output_tokens(self, ref: str, fingerprint: str, /) -> int | None: ...
+
+
 @dataclass(frozen=True, slots=True)
 class ProviderInvocationRecord:
     invocation_id: str
@@ -551,13 +557,14 @@ class ProviderInvocationRecord:
     handed_off_at: float | None
     settled_at: float | None
     version: int
-    request_json: object | None = None
+    request_ref: str
     handoff_attempt: int = 0
     rehandoff_count: int = 0
+    _request_reader: _RequestReader | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "state", ProviderInvocationState(self.state))
-        for name in ("invocation_id", "request_fingerprint", "target_digest"):
+        for name in ("invocation_id", "request_ref", "request_fingerprint", "target_digest"):
             value = getattr(self, name)
             if len(value) != 64 or any(char not in "0123456789abcdef" for char in value):
                 raise ValueError(f"{name} must be lowercase SHA-256")
@@ -596,13 +603,23 @@ class ProviderInvocationRecord:
                 "usage_json",
                 freeze_json(thaw_json(cast(FrozenJsonValue, self.usage_json))),
             )
-        if self.request_json is not None:
-            request_payload = thaw_json(cast(FrozenJsonValue, self.request_json))
-            if not isinstance(request_payload, dict):
-                raise TypeError("request_json must be a JSON object")
-            if _digest(request_payload) != self.request_fingerprint:
-                raise ValueError("request_json does not match request_fingerprint")
-            object.__setattr__(self, "request_json", freeze_json(request_payload))
+
+    @property
+    def request_json(self) -> FrozenJsonValue:
+        """宿主按需读取冻结投影，普通状态查询无需载入消息正文。"""
+        if self._request_reader is None:
+            raise ValueError("provider invocation is not bound to a request store")
+        return freeze_json(
+            self._request_reader.read_provider_request(self.request_ref, self.request_fingerprint)
+        )
+
+    @property
+    def request_max_output_tokens(self) -> int | None:
+        if self._request_reader is None:
+            raise ValueError("provider invocation is not bound to a request store")
+        return self._request_reader.read_request_max_output_tokens(
+            self.request_ref, self.request_fingerprint
+        )
 
     @classmethod
     def claimed(
@@ -617,7 +634,7 @@ class ProviderInvocationRecord:
         estimator_digest: str | None,
         reservation: BudgetCharge,
         claimed_at: float,
-        request_json: JsonValue | None = None,
+        request_ref: str,
     ) -> ProviderInvocationRecord:
         return cls(
             invocation_id,
@@ -637,7 +654,7 @@ class ProviderInvocationRecord:
             None,
             None,
             1,
-            request_json,
+            request_ref,
             0,
             0,
         )

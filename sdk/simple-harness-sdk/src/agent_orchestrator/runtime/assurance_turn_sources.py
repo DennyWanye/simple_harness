@@ -119,11 +119,11 @@ def _exposure(
     selection = uow.read_agent_context_selection_by_request(request_id)
     if selection is None and native_context is not None and provider is not None:
         return _native_exposure(uow, provider, request_id, result, native_context)
-    if provider is None or selection is None or provider.request_json is None:
+    if provider is None or selection is None:
         raise AssuranceError("REVIEW_PROVIDER_INPUT_UNAVAILABLE")
-    request = thaw_json(provider.request_json)
     response = thaw_json(provider.response_json) if provider.response_json is not None else None
     try:
+        request = uow.read_provider_request(provider.request_ref, provider.request_fingerprint)
         decoded_request = provider_request_from_json(RequestId(request_id), request)
         decoded_response = provider_response_from_json(response)
     except (TypeError, ValueError, KeyError) as error:
@@ -203,11 +203,9 @@ def _native_exposure(
     journal messages whose exact bytes are in that wire count as exposure — nothing is
     relaxed relative to the legacy selection proof (host-final-arp10, 2026-09-24)."""
 
-    if provider.request_json is None:
-        raise AssuranceError("REVIEW_PROVIDER_INPUT_UNAVAILABLE")
-    request = thaw_json(provider.request_json)
     response = thaw_json(provider.response_json) if provider.response_json is not None else None
     try:
+        request = uow.read_provider_request(provider.request_ref, provider.request_fingerprint)
         decoded_request = provider_request_from_json(RequestId(request_id), request)
         decoded_response = provider_response_from_json(response)
     except (TypeError, ValueError, KeyError) as error:

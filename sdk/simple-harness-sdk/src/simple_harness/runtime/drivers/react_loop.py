@@ -38,7 +38,6 @@ from simple_harness.execution.fences import RunFenceLease
 from simple_harness.execution.provider_invocations import (
     provider_request_fingerprint,
     provider_request_from_json,
-    provider_request_json,
     provider_response_from_json,
     provider_response_json,
 )
@@ -338,13 +337,28 @@ class ReActLoop:
                 "tool_batch_reserved",
             }:
                 raise RuntimeError(f"unsupported ReAct checkpoint phase: {state.phase}")
-            assert state.provider_request_id is not None
+            if (
+                state.provider_request_id is None
+                or state.provider_request_ref is None
+                or state.provider_request_fingerprint is None
+            ):
+                raise RuntimeError("checkpoint lacks frozen provider request reference")
+            frozen_request = provider_request_from_json(
+                RequestId(state.provider_request_id),
+                services.react_checkpoint.read_provider_request(
+                    state.provider_request_ref, state.provider_request_fingerprint
+                ),
+            )
+            # 宿主可以提供 checkpoint 端口，恢复后以实际解码的请求复核执行身份。
+            if provider_request_fingerprint(frozen_request) != state.provider_request_fingerprint:
+                raise RuntimeError("frozen Provider request fingerprint mismatch")
             (
                 state,
                 checkpoint_version,
                 continuation_capability,
             ) = await self._settle_provider_response(
                 value,
+                request=frozen_request,
                 services=services,
                 execution_lease=execution_lease,
                 checkpoint=checkpoint,
@@ -380,10 +394,6 @@ class ReActLoop:
                     authority_required=services.run_context_authority is not None,
                 )
             if not response.tool_calls:
-                frozen_request = provider_request_from_json(
-                    RequestId(cast(str, state.provider_request_id)),
-                    state.provider_request_snapshot,
-                )
                 try:
                     with runtime_operation(
                         services.operation_audit,
@@ -500,7 +510,7 @@ class ReActLoop:
                     provider_request_id=None,
                     tool_batch_id=None,
                     context_revision=None,
-                    provider_request_snapshot=None,
+                    provider_request_ref=None,
                     provider_request_fingerprint=None,
                     provider_response_snapshot=None,
                     provider_response_digest=None,
@@ -553,7 +563,7 @@ class ReActLoop:
                 provider_request_id=None,
                 tool_batch_id=None,
                 context_revision=None,
-                provider_request_snapshot=None,
+                provider_request_ref=None,
                 provider_request_fingerprint=None,
                 provider_response_snapshot=None,
                 provider_response_digest=None,
@@ -773,6 +783,7 @@ class ReActLoop:
         self,
         value: ReActRunInput,
         *,
+        request: ProviderRequest,
         services: RuntimeServices,
         execution_lease: ExecutionLease,
         checkpoint: DurableReactCheckpoint,
@@ -782,14 +793,6 @@ class ReActLoop:
         protected: bool,
     ) -> tuple[TerminationState, int, ProviderContinuationCapability]:
         if state.phase == "provider_reserved":
-            if state.provider_request_snapshot is None:
-                raise RuntimeError("provider_reserved checkpoint lacks frozen request")
-            request = provider_request_from_json(
-                RequestId(cast(str, state.provider_request_id)),
-                state.provider_request_snapshot,
-            )
-            if provider_request_fingerprint(request) != state.provider_request_fingerprint:
-                raise RuntimeError("frozen Provider request fingerprint mismatch")
             with runtime_operation(
                 services.operation_audit,
                 "context.verify",
@@ -1017,13 +1020,13 @@ class ReActLoop:
                     )
                     attempt.validate_provider_request(value.run_id, request)
                     context_use_attempt = attempt.to_json()
-                request_snapshot = provider_request_json(request)
+                request_ref = services.react_checkpoint.store_provider_request(request)
                 state = replace(
                     state,
                     provider_request_id=provider_request_id,
                     context_revision=context.revision,
                     context_use_attempt=context_use_attempt,
-                    provider_request_snapshot=request_snapshot,
+                    provider_request_ref=request_ref,
                     provider_request_fingerprint=provider_request_fingerprint(request),
                     context_authority_receipt=context_authority_receipt,
                     context_authority_receipt_hash=context_authority_receipt_hash,

@@ -220,8 +220,7 @@ def valid_usage(record) -> tuple[int, int] | None:
 def request_output_cap(record) -> int | None:
     """The proven upper bound of a call's output: its request's own ``max_output_tokens``."""
 
-    request = getattr(record, "request_json", None)
-    return _positive(request.get("max_output_tokens")) if isinstance(request, Mapping) else None
+    return _positive(record.request_max_output_tokens)
 
 
 _usage = valid_usage
@@ -752,8 +751,8 @@ class ProviderBudgetGuard:
     def _mark_wire_terminal(self, ticket) -> None:
         self._ensure_wire_terminal_table()
         self.store.connection.execute(
-            f"INSERT OR IGNORE INTO {WIRE_TERMINAL_TABLE} (invocation_id, handoff_ordinal, marked_at)"
-            " VALUES (?,?,?)",
+            f"INSERT OR IGNORE INTO {WIRE_TERMINAL_TABLE} "
+            "(invocation_id, handoff_ordinal, marked_at) VALUES (?,?,?)",
             (ticket.invocation_id, ticket.handoff_ordinal, self.store.now),
         )
 

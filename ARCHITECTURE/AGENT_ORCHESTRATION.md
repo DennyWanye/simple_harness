@@ -1,3 +1,6 @@
+最后更新：2026-12-09（`sdk/audit-export` 工作区源码）。
+新数据根使用 `.simple-harness-root.json` 的格式版本 1 和持久代次 UUID。Host 在获取实例锁前拒绝无标记的非空目录及错误标记；独立执行库也先只读验证版本描述符。任务池和 Session 聊天池共用根下 `content/`，各执行库的根内相对路径划分物理对象域。ReAct 在 claim 前保存可独立解析的请求信封，重开后按 checkpoint 引用和语义指纹恢复。实际 Host 打开任务池和 Session 池的大对象隔离测试、claim 前子进程中断及恢复都通过。[SDK 表结构与验证记录](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)
+
 最后更新：2026-12-01（SDK opt.233 候选第五轮，交付文件的大小写与 Unicode 别名）。
 
 HTN 规划器在 `steps[].arguments.output_purpose` 声明 `deliver` 或 `verify` 常量。新叶子省略按交付处理。后继步骤可在 `bindings.output_purpose` 重订用途，省略沿用原用途。编译器核对槽位与实际步骤的用途，复用在跑步骤和已验收结果均须相同。

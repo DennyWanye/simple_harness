@@ -19,6 +19,8 @@ from simple_harness.execution.contracts.children import (
 )
 from simple_harness.execution.delivery import TerminalCommitResult
 from simple_harness.execution.fences import RunFenceLease
+from simple_harness.execution.provider_invocations import provider_request_json
+from simple_harness.execution.request_envelope import read_request_envelope, store_request_envelope
 from simple_harness.execution.uow import (
     RUNTIME_LEASE_NAMESPACE,
     AdmissionRecord,
@@ -37,6 +39,7 @@ from simple_harness.execution.uow import (
     UnitOfWorkConflict,
     UnitOfWorkNotFound,
 )
+from simple_harness.providers import ProviderRequest
 from simple_harness.workflow.execution_ports import (
     StartAdmissionReceipt,
     StartAdmissionRequest,
@@ -422,6 +425,16 @@ class ExecutionUnitOfWorkCore:
         self._context_use_configured = False
         # 每个 Run 的预算快照按行缓存：invocation_id -> (version, 费用微元或 None, 是否在途)
         self._budget_cache: dict[str, dict[str, tuple[int, int | None, bool]]] = {}
+
+    def store_provider_request(self, request: ProviderRequest) -> str:
+        return store_request_envelope(
+            self.database, provider_request_json(request), protocol="sdk", projection="execution"
+        )
+
+    def read_provider_request(self, ref: str, fingerprint: str) -> dict[str, JsonValue]:
+        return read_request_envelope(
+            self.database, ref, fingerprint, protocol="sdk", projection="execution"
+        )
 
     def read_child_signal(self, signal_id: str) -> ChildSignalRecord | None:
         row = self.database.connection.execute(

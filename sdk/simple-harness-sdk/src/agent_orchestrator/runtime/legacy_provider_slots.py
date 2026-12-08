@@ -149,7 +149,6 @@ class LegacyProviderSlots(LocalProviderAdmission):
             == canonical_json({"message": actual.to_dict()}),
             "SDK input differs",
         )
-        _require(record.request_json is not None, "missing frozen provider request")
         return binding, turn, intent
 
     def _row(self, invocation_id, ordinal):

@@ -4,13 +4,17 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+from dataclasses import replace
 
-from simple_harness.contracts import RunId
+from simple_harness.contracts import JsonValue, RunId
 from simple_harness.contracts.messages import Message, MessageRole
 from simple_harness.execution.budget import BudgetSnapshot
 from simple_harness.execution.provider_invocations import (
     ProviderInvocationRecord,
     ProviderInvocationState,
+    provider_request_fingerprint,
+    provider_request_json,
 )
 from simple_harness.providers import (
     ProviderRequest,
@@ -20,8 +24,31 @@ from simple_harness.providers import (
 )
 
 
-class FakeProviderInvocationUnitOfWork:
+class InMemoryProviderRequests:
     def __init__(self) -> None:
+        self.requests: dict[str, ProviderRequest] = {}
+
+    def store_provider_request(self, request: ProviderRequest) -> str:
+        ref = hashlib.sha256(
+            f"fixture:{provider_request_fingerprint(request)}".encode()
+        ).hexdigest()
+        self.requests[ref] = request
+        return ref
+
+    def read_provider_request(self, ref: str, fingerprint: str) -> dict[str, JsonValue]:
+        request = self.requests[ref]
+        assert provider_request_fingerprint(request) == fingerprint
+        return provider_request_json(request)
+
+    def read_request_max_output_tokens(self, ref: str, fingerprint: str) -> int | None:
+        request = self.requests[ref]
+        assert provider_request_fingerprint(request) == fingerprint
+        return request.max_output_tokens
+
+
+class FakeProviderInvocationUnitOfWork(InMemoryProviderRequests):
+    def __init__(self) -> None:
+        super().__init__()
         self.records: dict[str, ProviderInvocationRecord] = {}
         self.operations: list[str] = []
 
@@ -37,6 +64,7 @@ class FakeProviderInvocationUnitOfWork:
             self.read_provider_budget(record.run_id),
             reservation_micros=record.budget_charge.amount_micros,
         )
+        record = replace(record, _request_reader=self)
         self.records[record.invocation_id] = record
         return record
 

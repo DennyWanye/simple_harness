@@ -8,6 +8,7 @@ import hashlib
 from pathlib import Path
 
 import pytest
+
 from simple_harness.contracts import (
     CallId,
     EffectId,
@@ -29,7 +30,6 @@ from simple_harness.execution.provider_invocations import (
     ProviderInvocationState,
     provider_invocation_id,
     provider_request_fingerprint,
-    provider_request_json,
     provider_response_json,
 )
 from simple_harness.execution.recovery import (
@@ -214,6 +214,9 @@ def _fixture(path: Path):  # type: ignore[no-untyped-def]
             lease_ttl_seconds=30.0,
         )
         parent_fence = await uow.acquire(RunId(origin.parent_run_id), parent_lease, now=0.2)
+        request = ProviderRequest(
+            RequestId("kernel-cancel-provider-request"), (Message(MessageRole.USER, "parent"),)
+        )
         react_checkpoint = {
             "schema_version": 1,
             "started_at": 0.2,
@@ -226,8 +229,8 @@ def _fixture(path: Path):  # type: ignore[no-untyped-def]
             "provider_request_id": "kernel-cancel-provider-request",
             "tool_batch_id": "kernel-cancel-tool-batch",
             "context_revision": 0,
-            "provider_request_snapshot": {},
-            "provider_request_fingerprint": "kernel-cancel-provider-fingerprint",
+            "provider_request_ref": uow.store_provider_request(request),
+            "provider_request_fingerprint": provider_request_fingerprint(request),
             "provider_response_snapshot": {},
             "provider_response_digest": hashlib.sha256(b"{}").hexdigest(),
             "tool_result_progress": 0,
@@ -430,7 +433,7 @@ def _seed_unknown_provider(
         estimator_digest=None,
         reservation=BudgetCharge.unknown(),
         claimed_at=2.0,
-        request_json=provider_request_json(request),
+        request_ref=uow.store_provider_request(request),
     )
     record = uow.claim_provider_invocation(
         record, budget_policy=BudgetPolicy(), execution_lease=lease

@@ -1,3 +1,6 @@
+最后更新：2026-12-09（`sdk/audit-export` 工作区源码）。
+SDK 执行请求已切换为消息级内容寻址，Host 开始写入前校验数据根。单元 1 定向验证为 319 通过、14 项可选依赖跳过，ARP schema 专项另有 7 通过。详见[编排边界](AGENT_ORCHESTRATION.md)和[SDK 架构与本地验证索引](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)。
+
 最后更新：2026-10-30 14:12:46 +08:00（SDK opt.222 本地发版及 Host 钉版完成）。
 AIPhone P1 同键重放修复经 Opus 独立只读审阅 PASS（2bdc91e4b）后发布；SDK `dd09537dc`，
 Host `003ba129e`，正式安装 `0.13.0.dev20260925+opt.222`，部署清单 VALIDATED，848 项来源与包含清单的 849 项源码／wheel／安装一致。

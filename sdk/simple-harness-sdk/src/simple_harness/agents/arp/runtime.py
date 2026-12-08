@@ -1,21 +1,13 @@
 # SPDX-FileCopyrightText: 2026 DennyWanye
 # SPDX-License-Identifier: Apache-2.0
 
-"""``build_arp_runtime``: the ARP factory over the existing ``build_agent_runtime``.
-
-The factory (BW10) upgrades the execution library to v11, refuses AllowAll
-authorisation and uncertified token counters, freezes the activated profile and
-its policy in the same library, verifies the managed root marker, swaps the
-Context port / provider wire for the native composer (RP-B) and attaches the
-native creation service so every root / batch / delegate creation goes through it.
-"""
+"""原生执行池验证授权与计量器，在新执行库启用专用表后装配上下文和创建服务。"""
 
 from __future__ import annotations
 
 import logging
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from simple_harness.agents.background_health import BackgroundHealthBook
@@ -45,7 +37,7 @@ from .errors import ArpError
 from .indexing import SessionIndexCoordinator
 from .lifecycle import SkillLifecycleService
 from .meter import MeterBinding, NativeMeterAdapter
-from .migration import migrate_execution_to_v11
+from .migration import enable_arp_schema
 from .pins import Pin
 from .ports import ArpPorts, RootIdentity, read_root
 from .retriever import SessionRetriever
@@ -136,7 +128,7 @@ class ArpRuntime:
         self._services.pop(session_id, None)
 
     def tick(self) -> dict[str, int]:
-        """One fair coordination pass: due INDEX/PURGE jobs, DRAINING proofs, then non-terminal recalls."""
+        """按索引与清理、排空证明、未完成检索的顺序轮转，避免单一队列独占。"""
 
         return self._tick_after(self.index.process_due())
 
@@ -293,9 +285,8 @@ def build_arp_runtime(
         )
     root = read_root(arp.root_dir)
     ports = _admitted_ports(ports)
-    path = Path(ports.database_path)
-    Database.open(path).close()  # fresh v10 when missing; validates an existing library
-    migrate_execution_to_v11(path)
+    with Database.open(ports.database_path, content_root=ports.content_root) as database:
+        enable_arp_schema(database)
     holder: dict[str, Any] = {}
 
     def context_factory(uow, **kwargs):  # type: ignore[no-untyped-def]

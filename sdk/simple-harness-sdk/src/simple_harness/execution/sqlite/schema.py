@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 DennyWanye
 # SPDX-License-Identifier: Apache-2.0
 
-"""Owned fresh schema v10 descriptor for SDK execution persistence."""
+"""新建执行库固定一次建齐请求存储，原生执行池再启用专用表。"""
 
 from __future__ import annotations
 
@@ -9,10 +9,8 @@ import hashlib
 from dataclasses import dataclass
 from importlib.resources import files
 
-SCHEMA_VERSION = 10
-# ARP-EXEC-1.1.1 additive descriptor applied on top of the frozen v10 by an explicit
-# upgrade (``simple_harness.agents.arp.migration.migrate_execution_to_v11``).
-ARP_SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
+ARP_SCHEMA_VERSION = 13
 
 _V6_CATALOG_COLUMNS = """
 ALTER TABLE tool_catalog_snapshots ADD COLUMN provider_specs_fingerprint TEXT
@@ -72,55 +70,39 @@ def legacy_v9_descriptor() -> Migration:
 
 
 def fresh_descriptor() -> Migration:
-    from .base_agent.schema import DDL
+    from ..request_envelope import DDL as request_ddl
+    from .base_agent.schema import DDL as agent_ddl
 
-    sql = legacy_v9_descriptor().sql + DDL
-    return Migration(10, "0010_fresh", sql, hashlib.sha256(sql.encode()).hexdigest())
+    sql = (
+        legacy_v9_descriptor().sql
+        + agent_ddl
+        + request_ddl
+        + """
+ALTER TABLE provider_invocations DROP COLUMN request_json;
+ALTER TABLE provider_invocations ADD COLUMN request_ref TEXT NOT NULL
+    REFERENCES request_envelopes(request_ref);
+"""
+    )
+    return Migration(SCHEMA_VERSION, "0012_fresh", sql, hashlib.sha256(sql.encode()).hexdigest())
 
 
 def arp_descriptor() -> Migration:
-    """ARP 1.1.1 side tables: additive DDL only, never a re-issue of the v10 bytes."""
-
     sql = (
         files("simple_harness.agents.arp")
         .joinpath("sql/execution_additive_v1_1_1.sql")
         .read_text(encoding="utf-8")
     )
     return Migration(
-        ARP_SCHEMA_VERSION, "0011_arp_v1_1_1", sql, hashlib.sha256(sql.encode()).hexdigest()
+        ARP_SCHEMA_VERSION, "0013_arp_v1_1_1", sql, hashlib.sha256(sql.encode()).hexdigest()
     )
 
 
-def accepted_descriptor_rows():
-    def row(d):
-        return (d.version, d.name, d.checksum)
-
-    seven, eight, nine, ten = map(
-        row,
-        (
-            legacy_v7_descriptor(),
-            legacy_v8_descriptor(),
-            legacy_v9_descriptor(),
-            fresh_descriptor(),
-        ),
+def accepted_descriptor_rows() -> tuple[tuple[tuple[int, str, str], ...], ...]:
+    base, arp = (
+        (descriptor.version, descriptor.name, descriptor.checksum)
+        for descriptor in (fresh_descriptor(), arp_descriptor())
     )
-    base = (
-        # Existing v9 libraries stay openable; the in-place v9 -> v10 upgrader
-        # belongs to a later slice.
-        (nine,),
-        (seven, nine),
-        (eight, nine),
-        (seven, eight, nine),
-        # v10: fresh, or a v9 library upgraded by the future explicit migrator.
-        (ten,),
-        (nine, ten),
-        (seven, nine, ten),
-        (eight, nine, ten),
-        (seven, eight, nine, ten),
-    )
-    # v11: any accepted v10 library plus the explicit ARP additive descriptor.
-    eleven = row(arp_descriptor())
-    return base + tuple(rows + (eleven,) for rows in base if rows[-1][0] == 10)
+    return ((base,), (base, arp))
 
 
 def migrations() -> tuple[Migration, ...]:

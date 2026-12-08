@@ -80,8 +80,7 @@ class RunPriorReserve:
                 # A definite failure that reported no usage (e.g. an empty completion): its
                 # output can never exceed the request's own cap, so that proven upper bound
                 # is reserved — never less, and the Agent is not frozen by one bad reply.
-                request = getattr(record, "request_json", None)
-                output = request.get("max_output_tokens") if isinstance(request, Mapping) else None
+                output = record.request_max_output_tokens
                 source = "failed_request_cap"
             if (
                 str(record.state) not in ("succeeded", "failed")

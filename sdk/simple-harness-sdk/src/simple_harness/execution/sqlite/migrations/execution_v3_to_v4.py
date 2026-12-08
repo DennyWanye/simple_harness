@@ -30,6 +30,8 @@ from simple_harness.runtime.conversation_memory import (
     ConversationMemoryRole,
 )
 
+from ..database import require_migration_target
+
 
 class ExecutionMigrationError(RuntimeError):
     """Stable offline migration failure without database content in its message."""
@@ -240,6 +242,7 @@ def migrate_execution_v3_to_v4(
     restores the validated v3 backup before this function returns an error.
     """
 
+    require_migration_target(4)
     if not isinstance(identity_map, LegacyIdentityMap):
         raise TypeError("identity_map must use LegacyIdentityMap")
     source_path = Path(database_path).expanduser().resolve()

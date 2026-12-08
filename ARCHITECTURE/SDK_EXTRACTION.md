@@ -1,3 +1,6 @@
+最后更新：2026-12-09（`sdk/audit-export` 工作区源码）。
+Host 适配层的 composition 与工具分页仍可通过只读 `record.request_json` 取得冻结 JSON，再用原解码器及请求指纹核验。SDK 从信封按需重建该属性；执行库和 checkpoint 只存引用。预算读取信封中的输出上限，普通及原生 Assurance 共用重建器。当前交付为 SDK 源码，wheel 发布与 Host 钉版留在计划单元 5。[运行与验证边界](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)
+
 最后更新：2026-10-27 07:01:41 CST（SDK opt.221本地发版、Host钉版及桌面控制入口冒烟完成）。缺陷C第二次独立复评PASS；发布门首轮3条夹具前置时序失败经先红后绿修正，完整重跑451+Host180共631通过/0失败，12变异及三保证通道接缝通过。SDK `fb7980c7e` / Host `23a9731bf`，848项源码/轮子/安装匹配，清单VALIDATED、正式安装opt.221。真实DeepSeek文字/委派2场景通过，`mission-726b66b71cb33d0a` COMPLETED、89.32秒，唯一结果回流，成功代答0次；进程/端口与临时目录清理。本地main、未push；原生UI PRD及成功恢复不外推。详见[opt.221发版记录](../plans/2026-10-24-unified-session-realtime/阶段3b-记录.md#opt221-发版)。
 
 最后更新：2026-10-27（SDK 缺陷 C 首包阻断修复，未发版）。独立复评 FAIL 后，HTTP 响应头与正文首字节现保留调用方等待预算（思考池 900 秒、read=None 兜底 600 秒），首个非空字节之后才切到至多 180 秒空闲；原取消与回合时限保持。先红 0通过/4失败，最终相关测试 83通过/0失败，含未修改的评审慢首包反例；清单 848 项匹配、NOT_RUN。修复已完成定向验证，仍待再次独立复评；SDK/Host 仍 opt.220，按 FAIL 分支未发 opt.221、未钉版或冒烟，不新增发版里程碑。详见[首包阻断修复记录](../plans/2026-10-24-unified-session-realtime/阶段3b-记录.md#sdk-缺陷-c-首包等待阻断修复2026-10-27未发版)。

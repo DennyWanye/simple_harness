@@ -1,3 +1,6 @@
+最后更新：2026-12-09（`sdk/audit-export` 工作区源码）。
+Agent 运行审计导出已完成单元 1 的请求持久化接线：执行库 v12、原生 ARP v13、数据根格式 v1 随新根默认启用。计划内 319 通过、0 失败、14 项缺少可选 Memory SDK 而跳过，ARP schema 专项 7 通过。当前支持 checkpoint 先于调用记录落盘后冷恢复；物理尝试采集、公开审计 reader 和发版属于后续单元。详见[单元范围](../plans/2026-12-09-agent-audit-export/00-PLAN.md)及[验证记录](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)。
+
 最后更新：2026-12-01（SDK opt.233 候选第五轮，分支 `sdk/verification-only`）。
 
 SDK 的交付分类已按拼写键核对所有写入、底清单和任务种子。离线宿主复现中，交付步以 `FACTS.md` 原样重写后，最终条目 `facts.md` 标为 `false`，筛选写回得到 `AAAA`。验证尝试的历史关联完整或缺失时均已验证。指定套件 701 通过、37 项环境跳过，另有 102 项规划用途回归通过。SDK 包版本为 opt.232，候选部署清单 861 项源码哈希匹配，发布门 `NOT_RUN`。[模块事实源](AGENT_ORCHESTRATION.md) · [宿主交付契约](../sdk/simple-harness-sdk/docs/orchestration-host.md#交付改动集与写回)

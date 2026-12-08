@@ -21,6 +21,8 @@ from simple_harness.runtime.kernel import RuntimeServices
 from simple_harness.tools import ToolResult
 from simple_harness.tools.executor import EffectExecution
 
+from ..provider_ledger_fakes import InMemoryProviderRequests
+
 LEASE = ExecutionLease("run-1", "runtime.kernel", "worker-1", 1, 100.0)
 FENCE = RunFenceLease(RunId("run-1"), 1, "worker-1", 1)
 
@@ -83,8 +85,9 @@ class RecordingEffectExecutor:
         )
 
 
-class Checkpoint:
+class Checkpoint(InMemoryProviderRequests):
     def __init__(self) -> None:
+        super().__init__()
         self.value = None
         self.initial = None
 

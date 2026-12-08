@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 DennyWanye
 # SPDX-License-Identifier: Apache-2.0
 
-"""Execution v11 (ARP additive) upgrade: fresh, idempotent, rollback, legacy v10 reader."""
+"""原生执行池独有的表必须原子启用，重开后仍可核验完整性。"""
 
 from __future__ import annotations
 
@@ -9,15 +9,15 @@ import sqlite3
 from pathlib import Path
 
 import pytest
+
 from simple_harness.agents.arp.errors import ArpError
 from simple_harness.agents.arp.migration import (
     apply_ddl,
     assert_runtime_sqlite_pragmas,
-    migrate_execution_to_v11,
+    enable_arp_schema,
     partition_ddl,
 )
 from simple_harness.execution.sqlite import schema
-from simple_harness.execution.sqlite.base_agent.migration import migrate_execution_to_v10
 from simple_harness.execution.sqlite.database import Database, ExecutionSchemaIncompatible
 
 
@@ -45,73 +45,77 @@ def _tables(path: Path) -> set[str]:
         connection.close()
 
 
-def test_fresh_v10_then_arp_upgrade_is_accepted_and_idempotent(tmp_path: Path) -> None:
+def test_fresh_database_enables_arp_once(tmp_path: Path) -> None:
     path = tmp_path / "execution.sqlite3"
-    Database.open(path).close()
-    assert [r[0] for r in _rows(path)] == [10]
-    first = migrate_execution_to_v11(path)
-    assert (first.from_version, first.to_version, first.applied_now) == (10, 11, True)
-    assert first.prior_descriptor_hash == schema.fresh_descriptor().checksum
-    assert first.new_descriptor_hash == schema.arp_descriptor().checksum
-    assert [r[0] for r in _rows(path)] == [10, 11]
+    with Database.open(path) as database:
+        assert database.schema_version == schema.SCHEMA_VERSION
+        first = enable_arp_schema(database)
+        assert (first.from_version, first.to_version, first.applied_now) == (12, 13, True)
+        assert first.prior_descriptor_hash == schema.fresh_descriptor().checksum
+        assert first.new_descriptor_hash == schema.arp_descriptor().checksum
+    assert [r[0] for r in _rows(path)] == [12, 13]
     assert {"arp_profiles", "arp_agent_sessions", "arp_context_recalls", "arp_jobs"} <= _tables(
         path
     )
-    second = migrate_execution_to_v11(path)
-    assert second.applied_now is False and second.new_descriptor_hash == first.new_descriptor_hash
-    # The original runner opens the upgraded library and reads v11.
-    database = Database.open(path)
-    try:
-        assert database.schema_version == 11
+    with Database.open(path) as database:
+        second = enable_arp_schema(database)
+        assert (
+            second.applied_now is False and second.new_descriptor_hash == first.new_descriptor_hash
+        )
+        assert database.schema_version == schema.ARP_SCHEMA_VERSION
         assert database.connection.execute("PRAGMA recursive_triggers").fetchone()[0] == 1
-    finally:
-        database.close()
-    # The frozen v9 -> v10 upgrader sees an already-upgraded v10 library and does nothing.
-    assert migrate_execution_to_v10(path, backup_path=tmp_path / "backup.sqlite3") is None
-    assert [r[0] for r in _rows(path)] == [10, 11]
 
 
-def test_frozen_v10_descriptor_is_untouched() -> None:
+def test_only_native_profile_creates_arp_tables() -> None:
     fresh = schema.fresh_descriptor()
-    assert (fresh.version, fresh.name) == (10, "0010_fresh")
-    assert schema.SCHEMA_VERSION == 10 and schema.ARP_SCHEMA_VERSION == 11
+    assert (fresh.version, fresh.name) == (12, "0012_fresh")
     arp = schema.arp_descriptor()
+    assert arp.version == 13
     assert "CREATE TABLE arp_profiles" in arp.sql and "arp_" not in fresh.sql
     assert "BEGIN" not in arp.sql.upper().split("TRIGGER")[0]
 
 
-def test_upgrade_rolls_back_on_failure_and_refuses_partial(tmp_path: Path) -> None:
+def test_enable_rolls_back_and_refuses_partial_schema(tmp_path: Path, monkeypatch) -> None:
+    from simple_harness.agents.arp import migration
+
     path = tmp_path / "execution.sqlite3"
-    Database.open(path).close()
-    connection = sqlite3.connect(path)
-    connection.execute("CREATE TABLE arp_profiles(x)")  # a foreign partial application
-    connection.commit()
-    connection.close()
-    with pytest.raises(ExecutionSchemaIncompatible) as info:
-        migrate_execution_to_v11(path)
-    assert "partial" in str(info.value)
-    assert [r[0] for r in _rows(path)] == [10]
+    with Database.open(path) as database:
+
+        def interrupt(connection, ddl):
+            connection.execute("CREATE TABLE arp_profiles(x)")
+            raise OSError("interrupted after first table")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(migration, "apply_ddl", interrupt)
+            with pytest.raises(OSError, match="interrupted"):
+                enable_arp_schema(database)
+        assert database.schema_version == 12 and "arp_profiles" not in database.table_names()
+
+        database.connection.execute("CREATE TABLE arp_profiles(x)")
+        with pytest.raises(ExecutionSchemaIncompatible, match="partial"):
+            enable_arp_schema(database)
+    assert [r[0] for r in _rows(path)] == [12]
     assert "arp_agent_sessions" not in _tables(path)
 
 
-def test_tampered_v11_checksum_is_refused(tmp_path: Path) -> None:
+def test_tampered_arp_checksum_is_refused(tmp_path: Path) -> None:
     path = tmp_path / "execution.sqlite3"
-    Database.open(path).close()
-    migrate_execution_to_v11(path)
-    connection = sqlite3.connect(path)
-    connection.execute("UPDATE sdk_schema_migrations SET checksum=? WHERE version=11", ("f" * 64,))
-    connection.commit()
-    connection.close()
-    with pytest.raises(ExecutionSchemaIncompatible):
-        migrate_execution_to_v11(path)
+    with Database.open(path) as database:
+        enable_arp_schema(database)
+        database.connection.execute(
+            "UPDATE sdk_schema_migrations SET checksum=? WHERE version=?",
+            ("f" * 64, schema.ARP_SCHEMA_VERSION),
+        )
+        with pytest.raises(ExecutionSchemaIncompatible):
+            enable_arp_schema(database)
     with pytest.raises(ExecutionSchemaIncompatible):
         Database.open(path)
 
 
 def test_triggers_enforce_initial_states_and_no_replace(tmp_path: Path) -> None:
     path = tmp_path / "execution.sqlite3"
-    Database.open(path).close()
-    migrate_execution_to_v11(path)
+    with Database.open(path) as database:
+        enable_arp_schema(database)
     connection = sqlite3.connect(path, isolation_level=None)
     assert_runtime_sqlite_pragmas(connection)
     connection.execute("BEGIN")

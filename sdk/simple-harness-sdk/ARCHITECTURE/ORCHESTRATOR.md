@@ -1,3 +1,23 @@
+最后更新：2026-12-09（`sdk/audit-export` 工作区源码，审计导出单元 1）。
+
+- Host 数据根格式 v1，代次为首次初始化后持久化的 UUID。基础执行 schema 为 v12，原生 ARP 在事务中启用专用表后为 v13。未标记的非空目录、错误代次格式及旧执行库均明确要求新根。
+- `provider_invocations.request_ref` 外键指向 `request_envelopes`。信封含格式版本、协议、投影、执行库域、语义指纹、标量、参数和元数据引用、工具 schema 引用，以及有序的角色、原位置和完整消息引用。逻辑请求的模型由原有调用目标提供，wire body 自带的模型保存在对应信封标量中。
+- `request_objects` 按类型、编码版本和规范 JSON 字节寻址。对象不超过 65,536 字节内联，较大对象在同卷写临时文件、验证、同步并原子发布到 `content/<域>/<前两位>/<摘要>`，随后提交数据库引用。重复消息保留每个位置，原样和已处理投影可在同域内复用相同内容。实际 wire 采集、脱敏生产链与公开读取属于后续单元。
+- checkpoint 在 invocation claim 前保存 `provider_request_ref` 和 `provider_request_fingerprint`。恢复与授权检查校验引用；同一 `(run_id, request_id)` 只认相同的调用身份与原请求。重建后按既有规范字节重算 SHA-256。预算只取标量，Assurance 与 Host 的 frozen JSON 属性共用请求重建器。
+- 验证场景 `request-envelope`：新文件红测 3 失败；最终计划内九文件 319 通过、0 失败、14 跳过（可选 Memory SDK）。覆盖实际 Host 的任务池与 Session 聊天池、大对象落盘失败后重试、重复消息和私有 replay 原值往返、子进程在 claim 前退出后仅派发一次、同键漂移、内容损坏、宿主 checkpoint 端口返回错误请求时拒绝出站。额外定向 `tests/agents/arp/test_arp_schema_v11.py` 7 通过，验证新 schema 启用、重开和部分建表回滚。40 个改动 Python 文件的 Ruff 静态及格式检查通过，29 个改动包源码文件通过 mypy。
+
+本地证据目录为 `.local-test-evidence/2026-12-09/request-envelope/`（仓库根相对路径）。
+
+| 原始结果 | SHA-256 |
+|---|---|
+| unit-1-pytest.txt | `9585fb9ebb768fb41fe21be339982cbe6f2166283c2ebe0dd1a3fd10dda23286` |
+| arp-schema-pytest.txt | `35c11cc3672b8bda3b90af5b09f81b95192b96e163255ff89c7c355117ee769d` |
+| ruff-check.txt | `82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18` |
+| ruff-format.txt | `c2c291c2784d259db2e2f9b9eddbbfd8440a7c0f94580f9dccf2d07df82d791c` |
+| mypy.txt | `4c4a1f687213d361065f9094b27b15c087d3754121b66f0e8580a9c699ab6426` |
+
+[定稿计划与定向命令](../../../plans/2026-12-09-agent-audit-export/00-PLAN.md)
+
 最后更新：2026-10-30 14:12:46 +08:00（SDK opt.222 本地发版及 Host 钉版完成）。
 AIPhone P1 同键重放修复经 Opus 独立只读审阅 PASS（2bdc91e4b）后发布；SDK `dd09537dc`，
 Host `003ba129e`，正式安装 `0.13.0.dev20260925+opt.222`，部署清单 VALIDATED，848 项来源与包含清单的 849 项源码／wheel／安装一致。

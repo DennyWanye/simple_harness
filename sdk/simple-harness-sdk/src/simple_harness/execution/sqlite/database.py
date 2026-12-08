@@ -7,18 +7,55 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 from simple_harness.execution.audit import RunAuditUnavailable
 
 from .audit_schema import ensure_audit_schema, validate_audit_schema
-from .schema import SCHEMA_VERSION, accepted_descriptor_rows, fresh_descriptor
-from .storage import prepare_execution_database
+from .schema import ARP_SCHEMA_VERSION, SCHEMA_VERSION, accepted_descriptor_rows, fresh_descriptor
+from .storage import ExecutionStorageError, prepare_execution_database
 
 
 class ExecutionSchemaIncompatible(RuntimeError):
     code = "execution_schema_incompatible"
+
+
+def require_migration_target(target_version: int) -> None:
+    # 这些离线工具使用当前建库器，发布版本不匹配时不能给旧表盖上新描述符。
+    if target_version != SCHEMA_VERSION:
+        raise ExecutionSchemaIncompatible("migration target incompatible: use a new data root")
+
+
+def _validate_descriptor(connection: sqlite3.Connection) -> None:
+    try:
+        rows = tuple(
+            tuple(row)
+            for row in connection.execute(
+                "SELECT version,name,checksum FROM sdk_schema_migrations ORDER BY version"
+            )
+        )
+    except sqlite3.DatabaseError as error:
+        raise ExecutionSchemaIncompatible(
+            "execution schema unreadable: use a new data root"
+        ) from error
+    if rows not in accepted_descriptor_rows():
+        raise ExecutionSchemaIncompatible(
+            f"execution schema incompatible: use a new data root (schema v{SCHEMA_VERSION})"
+        )
+
+
+def _content_directory(path: Path, content_root: Path | None) -> Path:
+    directory = path.parent / "content" if content_root is None else content_root.expanduser()
+    root = directory.parent.resolve()
+    directory = root / directory.name
+    if (
+        directory.name != "content"
+        or directory.is_symlink()
+        or not path.parent.resolve().is_relative_to(root)
+    ):
+        raise ExecutionStorageError("content directory must be inside the execution data root")
+    return directory
 
 
 class Database:
@@ -28,10 +65,13 @@ class Database:
     logical command cannot accidentally commit through another repository.
     """
 
-    __slots__ = ("path", "_connection", "_transaction_active")
+    __slots__ = ("path", "content_root", "_connection", "_transaction_active")
 
-    def __init__(self, path: Path, connection: sqlite3.Connection) -> None:
-        self.path = path
+    def __init__(
+        self, path: Path, connection: sqlite3.Connection, *, content_root: Path | None = None
+    ) -> None:
+        self.path = path.parent.resolve() / path.name
+        self.content_root = _content_directory(self.path, content_root)
         self._connection: sqlite3.Connection | None = connection
         self._transaction_active = False
 
@@ -40,9 +80,20 @@ class Database:
         cls,
         path: str | Path,
         *,
+        content_root: Path | None = None,
         wal: bool = False,
         timeout: float = 5.0,
     ) -> Database:
+        # 拒绝旧库时连文件权限和日志模式也应保持原样。
+        candidate = Path(path).expanduser()
+        content_root = _content_directory(candidate, content_root)
+        if not candidate.is_symlink() and candidate.is_file() and candidate.stat().st_size:
+            with closing(
+                sqlite3.connect(
+                    candidate.resolve().as_uri() + "?mode=ro", uri=True, timeout=timeout
+                )
+            ) as reader:
+                _validate_descriptor(reader)
         resolved = prepare_execution_database(path)
         connection = sqlite3.connect(
             resolved,
@@ -51,8 +102,8 @@ class Database:
             check_same_thread=False,
         )
         connection.row_factory = sqlite3.Row
-        database = cls(resolved, connection)
         try:
+            database = cls(resolved, connection, content_root=content_root)
             connection.execute("PRAGMA foreign_keys = ON")
             if connection.execute("PRAGMA foreign_keys").fetchone()[0] != 1:
                 raise RuntimeError("SQLite foreign key enforcement is unavailable")
@@ -76,7 +127,6 @@ class Database:
                 ensure_audit_schema(database)
         except BaseException:
             connection.close()
-            database._connection = None
             raise
         return database
 
@@ -144,9 +194,9 @@ class Database:
         except sqlite3.DatabaseError:
             raise RunAuditUnavailable("audit_store_unavailable") from None
         connection.row_factory = sqlite3.Row
-        reader = Database(self.path, connection)
+        reader = Database(self.path, connection, content_root=self.content_root)
         try:
-            if reader.schema_version != SCHEMA_VERSION:
+            if reader.schema_version not in (SCHEMA_VERSION, ARP_SCHEMA_VERSION):
                 raise RunAuditUnavailable("audit_source_schema_unavailable")
 
             validate_audit_schema(connection)
@@ -230,15 +280,7 @@ class Database:
                 if connection.in_transaction:
                     connection.rollback()
                 raise
-        applied = {
-            int(row[0]): (str(row[1]), str(row[2]))
-            for row in connection.execute("SELECT version,name,checksum FROM sdk_schema_migrations")
-        }
-        actual = tuple((version, *entry) for version, entry in sorted(applied.items()))
-        if actual not in accepted_descriptor_rows():
-            raise ExecutionSchemaIncompatible(
-                "execution database requires schema v9; use explicit migrate_execution_to_v9"
-            )
+        _validate_descriptor(connection)
         if self.integrity_check() != ("ok",) or self.foreign_key_violations():
             raise RuntimeError("SDK execution database failed integrity validation")
 

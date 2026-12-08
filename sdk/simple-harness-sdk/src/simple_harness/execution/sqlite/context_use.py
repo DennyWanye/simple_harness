@@ -34,21 +34,26 @@ CREATE TABLE provider_context_use_receipt_bindings (
  handoff_ordinal INTEGER NOT NULL, receipt_ordinal INTEGER NOT NULL CHECK(receipt_ordinal>=1),
  PRIMARY KEY(authority_scope_ref,subject,receipt_id),
  UNIQUE(invocation_id,handoff_ordinal,receipt_ordinal),
- FOREIGN KEY(invocation_id,handoff_ordinal) REFERENCES provider_context_use_attempts(invocation_id,handoff_ordinal)
+ FOREIGN KEY(invocation_id,handoff_ordinal) REFERENCES\
+ provider_context_use_attempts(invocation_id,handoff_ordinal)
 ) STRICT;
 CREATE TRIGGER provider_context_use_intent_immutable BEFORE UPDATE ON provider_context_use_attempts
  WHEN OLD.invocation_id!=NEW.invocation_id OR OLD.run_id!=NEW.run_id
- OR OLD.handoff_ordinal!=NEW.handoff_ordinal OR OLD.intent_hash!=NEW.intent_hash OR OLD.intent_json!=NEW.intent_json
+ OR OLD.handoff_ordinal!=NEW.handoff_ordinal OR OLD.intent_hash!=NEW.intent_hash\
+ OR OLD.intent_json!=NEW.intent_json
  OR OLD.grant_json IS NOT NULL
  BEGIN SELECT RAISE(ABORT,'context_use_immutable'); END;
 CREATE TRIGGER provider_context_use_attempt_no_delete BEFORE DELETE ON provider_context_use_attempts
  BEGIN SELECT RAISE(ABORT,'context_use_immutable'); END;
-CREATE TRIGGER provider_context_use_receipt_no_update BEFORE UPDATE ON provider_context_use_receipt_bindings
+CREATE TRIGGER provider_context_use_receipt_no_update BEFORE UPDATE ON\
+ provider_context_use_receipt_bindings
  BEGIN SELECT RAISE(ABORT,'context_use_immutable'); END;
-CREATE TRIGGER provider_context_use_receipt_no_delete BEFORE DELETE ON provider_context_use_receipt_bindings
+CREATE TRIGGER provider_context_use_receipt_no_delete BEFORE DELETE ON\
+ provider_context_use_receipt_bindings
  BEGIN SELECT RAISE(ABORT,'context_use_immutable'); END;
 CREATE TABLE context_use_upgrade_receipt (
- singleton INTEGER PRIMARY KEY CHECK(singleton=1), receipt_json TEXT NOT NULL, receipt_hash TEXT NOT NULL
+ singleton INTEGER PRIMARY KEY CHECK(singleton=1), receipt_json TEXT NOT NULL,\
+ receipt_hash TEXT NOT NULL
 ) STRICT;
 CREATE TRIGGER context_use_upgrade_no_update BEFORE UPDATE ON context_use_upgrade_receipt
  BEGIN SELECT RAISE(ABORT,'context_use_upgrade_immutable'); END;
@@ -80,7 +85,17 @@ def read_attempt(connection, invocation_id, ordinal):
     return attempt
 
 
-def require_live(uow, connection, attempt, lease, now, *, retry=False, phase="provider_reserved"):
+def require_live(
+    uow,
+    connection,
+    attempt,
+    lease,
+    now,
+    *,
+    retry=False,
+    phase="provider_reserved",
+    request_ref=None,
+):
 
     require(connection, attempt.run_id, attempt.authority_scope_ref)
     uow._require_runtime_lease(connection, lease, now=now)
@@ -128,12 +143,12 @@ def require_live(uow, connection, attempt, lease, now, *, retry=False, phase="pr
         or payload.get("provider_request_id") != attempt.provider_request_id
         or payload.get("provider_turns_reserved_total") != attempt.provider_turn_ordinal
         or payload.get("provider_request_fingerprint") != attempt.request_fingerprint
-        or hashlib.sha256(
-            canonical_json(payload.get("provider_request_snapshot")).encode()
-        ).hexdigest()
-        != attempt.request_fingerprint
+        or not isinstance(payload.get("provider_request_ref"), str)
+        or (request_ref is not None and payload["provider_request_ref"] != request_ref)
     ):
         raise ValueError("context_use_checkpoint_request_differs")
+    # 授权前重建并校验所有对象，避免只凭 checkpoint 声称的指纹绑定缺失或已损坏的请求。
+    uow.read_provider_request(payload["provider_request_ref"], attempt.request_fingerprint)
     expected = original.to_json()
     actual = attempt.to_json()
     if retry:
@@ -196,7 +211,8 @@ def read_grant(connection, invocation_id, ordinal):
     if attempt is None:
         return None
     row = connection.execute(
-        "SELECT grant_json,grant_hash FROM provider_context_use_attempts WHERE invocation_id=? AND handoff_ordinal=?",
+        "SELECT grant_json,grant_hash FROM provider_context_use_attempts "
+        "WHERE invocation_id=? AND handoff_ordinal=?",
         (invocation_id, ordinal),
     ).fetchone()
     if row["grant_json"] is None:
@@ -209,7 +225,9 @@ def read_grant(connection, invocation_id, ordinal):
     links = [
         tuple(r)
         for r in connection.execute(
-            "SELECT authority_scope_ref,subject,receipt_id,receipt_hash,receipt_ordinal FROM provider_context_use_receipt_bindings WHERE invocation_id=? AND handoff_ordinal=? ORDER BY receipt_ordinal",
+            "SELECT authority_scope_ref,subject,receipt_id,receipt_hash,receipt_ordinal "
+            "FROM provider_context_use_receipt_bindings WHERE invocation_id=? "
+            "AND handoff_ordinal=? ORDER BY receipt_ordinal",
             (invocation_id, ordinal),
         )
     ]
@@ -248,7 +266,8 @@ def bind(connection, invocation_id, grant):
         )
     if (
         connection.execute(
-            "UPDATE provider_context_use_attempts SET grant_json=?,grant_hash=? WHERE invocation_id=? AND handoff_ordinal=? AND grant_json IS NULL",
+            "UPDATE provider_context_use_attempts SET grant_json=?,grant_hash=? "
+            "WHERE invocation_id=? AND handoff_ordinal=? AND grant_json IS NULL",
             (
                 canonical_json(grant.to_json()),
                 grant.grant_hash,
@@ -269,7 +288,13 @@ def require_handoff(uow, connection, record, lease, now):
     if grant is None:
         raise ValueError("context_use_grant_missing")
     require_live(
-        uow, connection, grant.attempt, lease, now, retry=grant.attempt.handoff_ordinal > 1
+        uow,
+        connection,
+        grant.attempt,
+        lease,
+        now,
+        retry=grant.attempt.handoff_ordinal > 1,
+        request_ref=record.request_ref,
     )
     grant.validate_handoff(now)
 
@@ -316,6 +341,7 @@ def verify_terminal(uow, run_id, request_id, checkpoint, lease, now):
             now,
             retry=grant.attempt.handoff_ordinal > 1,
             phase="response_reserved",
+            request_ref=record.request_ref,
         )
         response = thaw_json(record.response_json)
         if (

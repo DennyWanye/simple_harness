@@ -19,6 +19,7 @@ from simple_harness.execution.context_authority import (
     ToolCatalogSnapshot,
     frozen_payload,
 )
+from simple_harness.execution.dispatch import ProviderInvocationConflictError
 from simple_harness.execution.provider_invocations import (
     ProviderInvocationRecord,
     ProviderInvocationState,
@@ -29,6 +30,7 @@ from simple_harness.execution.recovery import (
     ResolutionOutcome,
     recovery_identity,
 )
+from simple_harness.execution.request_envelope import read_request_max_output_tokens
 from simple_harness.execution.uow import (
     ExecutionLease,
     FaultHook,
@@ -111,47 +113,6 @@ def _provider_projection_receipt(row: sqlite3.Row) -> ProviderProjectionReceipt:
     )
 
 
-def _provider_invocation_record(row: sqlite3.Row) -> ProviderInvocationRecord:
-    target = json.loads(str(row["target_json"]))
-    usage = json.loads(str(row["usage_json"]))
-    return ProviderInvocationRecord(
-        invocation_id=str(row["invocation_id"]),
-        run_id=RunId(str(row["run_id"])),
-        request_id=RequestId(str(row["request_id"])),
-        state=ProviderInvocationState(str(row["state"])),
-        request_fingerprint=str(row["request_fingerprint"]),
-        target=ProviderTarget(
-            provider_id=str(target["provider_id"]),
-            model=str(target["model"]),
-            pricing_key=str(target["pricing_key"]),
-            endpoint_identity=str(target["endpoint_identity"]),
-            adapter_key=str(target["adapter_key"]),
-        ),
-        target_digest=str(row["target_digest"]),
-        estimator_snapshot=(
-            None if row["estimator_json"] is None else json.loads(str(row["estimator_json"]))
-        ),
-        estimator_digest=(
-            None if row["estimator_digest"] is None else str(row["estimator_digest"])
-        ),
-        budget_charge=BudgetCharge.from_json(usage["budget"]),
-        response_json=(
-            None if row["response_json"] is None else json.loads(str(row["response_json"]))
-        ),
-        usage_json=usage,
-        error_code=(None if row["error_code"] is None else str(row["error_code"])),
-        claimed_at=float(row["claimed_at"]),
-        handed_off_at=(None if row["handed_off_at"] is None else float(row["handed_off_at"])),
-        settled_at=(None if row["settled_at"] is None else float(row["settled_at"])),
-        version=int(row["version"]),
-        request_json=(
-            None if row["request_json"] is None else json.loads(str(row["request_json"]))
-        ),
-        handoff_attempt=int(row["handoff_attempt"]),
-        rehandoff_count=int(row["rehandoff_count"]),
-    )
-
-
 class ProviderInvocationMixin(ExecutionUnitOfWorkCore, ProviderAccountingMixin):
     """Tool catalog snapshots, provider invocations, context-use grants and provider budgets."""
 
@@ -170,6 +131,48 @@ class ProviderInvocationMixin(ExecutionUnitOfWorkCore, ProviderAccountingMixin):
             now: float,
         ) -> None: ...
         def read_react_checkpoint(self, run_id: str) -> WorkflowCheckpoint | None: ...
+
+    def _provider_invocation_record(self, row: sqlite3.Row) -> ProviderInvocationRecord:
+        target = json.loads(str(row["target_json"]))
+        usage = json.loads(str(row["usage_json"]))
+        return ProviderInvocationRecord(
+            invocation_id=str(row["invocation_id"]),
+            run_id=RunId(str(row["run_id"])),
+            request_id=RequestId(str(row["request_id"])),
+            state=ProviderInvocationState(str(row["state"])),
+            request_fingerprint=str(row["request_fingerprint"]),
+            target=ProviderTarget(
+                provider_id=str(target["provider_id"]),
+                model=str(target["model"]),
+                pricing_key=str(target["pricing_key"]),
+                endpoint_identity=str(target["endpoint_identity"]),
+                adapter_key=str(target["adapter_key"]),
+            ),
+            target_digest=str(row["target_digest"]),
+            estimator_snapshot=(
+                None if row["estimator_json"] is None else json.loads(str(row["estimator_json"]))
+            ),
+            estimator_digest=(
+                None if row["estimator_digest"] is None else str(row["estimator_digest"])
+            ),
+            budget_charge=BudgetCharge.from_json(usage["budget"]),
+            response_json=(
+                None if row["response_json"] is None else json.loads(str(row["response_json"]))
+            ),
+            usage_json=usage,
+            error_code=(None if row["error_code"] is None else str(row["error_code"])),
+            claimed_at=float(row["claimed_at"]),
+            handed_off_at=(None if row["handed_off_at"] is None else float(row["handed_off_at"])),
+            settled_at=(None if row["settled_at"] is None else float(row["settled_at"])),
+            version=int(row["version"]),
+            request_ref=str(row["request_ref"]),
+            _request_reader=self,
+            handoff_attempt=int(row["handoff_attempt"]),
+            rehandoff_count=int(row["rehandoff_count"]),
+        )
+
+    def read_request_max_output_tokens(self, ref: str, fingerprint: str) -> int | None:
+        return read_request_max_output_tokens(self.database, ref, fingerprint)
 
     def put_tool_catalog_snapshot(
         self,
@@ -284,23 +287,30 @@ class ProviderInvocationMixin(ExecutionUnitOfWorkCore, ProviderAccountingMixin):
         context_use_grant=None,
     ) -> ProviderInvocationRecord:
 
-        existing = self._provider_invocation_by_logical_call(record.run_id, record.request_id.value)
-        if existing is not None:
-            self._verify_existing_context_use(existing, context_use_grant)
-            return existing
         with self.database.transaction() as connection:
-            self._require_runtime_lease(connection, execution_lease, now=record.claimed_at)
-            if execution_lease.run_id != record.run_id.value:
-                raise UnitOfWorkConflict("provider invocation lease belongs to another Run")
             existing_row = connection.execute(
                 "SELECT * FROM provider_invocations WHERE run_id = ? AND request_id = ?",
                 (record.run_id.value, record.request_id.value),
             ).fetchone()
             if existing_row is not None:
-                existing = _provider_invocation_record(existing_row)
+                existing = self._provider_invocation_record(existing_row)
+                if (
+                    existing.invocation_id != record.invocation_id
+                    or existing.request_ref != record.request_ref
+                    or existing.request_fingerprint != record.request_fingerprint
+                    or existing.target_digest != record.target_digest
+                    or existing.estimator_digest != record.estimator_digest
+                ):
+                    raise ProviderInvocationConflictError("Provider invocation identity conflict.")
+                # 重放前核对原存内容，损坏的请求不能返回旧结果或触发新的出站。
+                self.read_provider_request(existing.request_ref, existing.request_fingerprint)
                 self._verify_existing_context_use(existing, context_use_grant)
                 return existing
 
+            self._require_runtime_lease(connection, execution_lease, now=record.claimed_at)
+            if execution_lease.run_id != record.run_id.value:
+                raise UnitOfWorkConflict("provider invocation lease belongs to another Run")
+            self.read_provider_request(record.request_ref, record.request_fingerprint)
             require(connection, record.run_id.value, self._context_use_scope)
             if context_use_grant is None and self._context_use_scope is not None:
                 raise UnitOfWorkConflict("context_use_grant_missing")
@@ -311,7 +321,12 @@ class ProviderInvocationMixin(ExecutionUnitOfWorkCore, ProviderAccountingMixin):
                 ):
                     raise UnitOfWorkConflict("context_use_initial_claim_identity_differs")
                 context_use.require_live(
-                    self, connection, context_use_grant.attempt, execution_lease, record.claimed_at
+                    self,
+                    connection,
+                    context_use_grant.attempt,
+                    execution_lease,
+                    record.claimed_at,
+                    request_ref=record.request_ref,
                 )
                 context_use_grant.validate_handoff(record.claimed_at)
             else:
@@ -350,7 +365,7 @@ class ProviderInvocationMixin(ExecutionUnitOfWorkCore, ProviderAccountingMixin):
                 """
                 INSERT INTO provider_invocations(
                     invocation_id, run_id, request_id, request_fingerprint,
-                    request_json, target_json, target_digest, estimator_json, estimator_digest,
+                    request_ref, target_json, target_digest, estimator_json, estimator_digest,
                     state, response_json, usage_json, error_code, claimed_at,
                     handed_off_at, settled_at, version, handoff_attempt, rehandoff_count
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'claimed', NULL, ?, NULL, ?, NULL, NULL, ?, 0, 0)
@@ -360,11 +375,7 @@ class ProviderInvocationMixin(ExecutionUnitOfWorkCore, ProviderAccountingMixin):
                     record.run_id.value,
                     record.request_id.value,
                     record.request_fingerprint,
-                    (
-                        None
-                        if record.request_json is None
-                        else canonical_json(_thaw_json(record.request_json))
-                    ),
+                    record.request_ref,
                     target_json,
                     record.target_digest,
                     estimator_json,
@@ -419,7 +430,7 @@ class ProviderInvocationMixin(ExecutionUnitOfWorkCore, ProviderAccountingMixin):
             "SELECT * FROM provider_invocations WHERE invocation_id = ?",
             (invocation_id,),
         ).fetchone()
-        return None if row is None else _provider_invocation_record(row)
+        return None if row is None else self._provider_invocation_record(row)
 
     def hand_off_provider_invocation(
         self,
@@ -543,7 +554,7 @@ class ProviderInvocationMixin(ExecutionUnitOfWorkCore, ProviderAccountingMixin):
                     ).fetchone()
                     if current is None:
                         raise UnitOfWorkNotFound(record.invocation_id)
-                    return _provider_invocation_record(current)
+                    return self._provider_invocation_record(current)
             changed = connection.execute(
                 """
                 UPDATE provider_invocations
@@ -630,7 +641,7 @@ class ProviderInvocationMixin(ExecutionUnitOfWorkCore, ProviderAccountingMixin):
             ).fetchone()
             if current_row is None:
                 raise UnitOfWorkNotFound(record.invocation_id)
-            current = _provider_invocation_record(current_row)
+            current = self._provider_invocation_record(current_row)
             if (
                 current.run_id != record.run_id
                 or current.request_id != record.request_id
@@ -705,7 +716,7 @@ class ProviderInvocationMixin(ExecutionUnitOfWorkCore, ProviderAccountingMixin):
                 ).fetchone()
                 assert projected_row is not None
                 _insert_provider_projection_receipt(
-                    connection, _provider_invocation_record(projected_row)
+                    connection, self._provider_invocation_record(projected_row)
                 )
                 _fault(fault, "provider_reconciliation.ledger.after_write")
                 self._audit_operation_head(connection, "provider", record.invocation_id, now)
@@ -754,7 +765,13 @@ class ProviderInvocationMixin(ExecutionUnitOfWorkCore, ProviderAccountingMixin):
                 ):
                     raise UnitOfWorkConflict("context_use_retry_requires_new_grant")
                 context_use.require_live(
-                    self, connection, context_use_grant.attempt, execution_lease, now, retry=True
+                    self,
+                    connection,
+                    context_use_grant.attempt,
+                    execution_lease,
+                    now,
+                    retry=True,
+                    request_ref=record.request_ref,
                 )
                 context_use_grant.validate_handoff(now)
             elif context_use_grant is not None:
@@ -806,7 +823,7 @@ class ProviderInvocationMixin(ExecutionUnitOfWorkCore, ProviderAccountingMixin):
             ORDER BY claimed_at, invocation_id
             """
         ).fetchall()
-        return tuple(_provider_invocation_record(row) for row in rows)
+        return tuple(self._provider_invocation_record(row) for row in rows)
 
     def read_provider_budget(self, run_id: RunId) -> BudgetSnapshot:
         return self._provider_budget(self.database.connection, run_id)
@@ -824,7 +841,7 @@ class ProviderInvocationMixin(ExecutionUnitOfWorkCore, ProviderAccountingMixin):
             " ORDER BY claimed_at, invocation_id",
             (run_id.value,),
         ).fetchall()
-        return tuple(_provider_invocation_record(row) for row in rows)
+        return tuple(self._provider_invocation_record(row) for row in rows)
 
     def list_provider_invocation_liveness(
         self, run_id: RunId
@@ -891,12 +908,3 @@ class ProviderInvocationMixin(ExecutionUnitOfWorkCore, ProviderAccountingMixin):
             else:
                 committed += amount
         return BudgetSnapshot(committed, reserved, unknown)
-
-    def _provider_invocation_by_logical_call(
-        self, run_id: RunId, request_id: str
-    ) -> ProviderInvocationRecord | None:
-        row = self.database.connection.execute(
-            "SELECT * FROM provider_invocations WHERE run_id = ? AND request_id = ?",
-            (run_id.value, request_id),
-        ).fetchone()
-        return None if row is None else _provider_invocation_record(row)

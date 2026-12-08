@@ -31,7 +31,7 @@ _TERMINATION_V1_FIELDS = frozenset(
         "provider_request_id",
         "tool_batch_id",
         "context_revision",
-        "provider_request_snapshot",
+        "provider_request_ref",
         "provider_request_fingerprint",
         "provider_response_snapshot",
         "provider_response_digest",
@@ -166,7 +166,7 @@ class TerminationState:
     provider_request_id: str | None = None
     tool_batch_id: str | None = None
     context_revision: int | None = None
-    provider_request_snapshot: JsonValue | None = None
+    provider_request_ref: str | None = None
     provider_request_fingerprint: str | None = None
     provider_response_snapshot: JsonValue | None = None
     provider_response_digest: str | None = None
@@ -222,6 +222,8 @@ class TerminationState:
         ):
             if isinstance(value, bool) or not isinstance(value, int) or value < 0:
                 raise ValueError("durable termination totals must be non-negative")
+        if (self.provider_request_ref is None) != (self.provider_request_fingerprint is None):
+            raise ValueError("checkpoint provider request reference and fingerprint must be paired")
         if self.context_revision is not None and self.context_revision < 0:
             raise ValueError("context_revision must be non-negative")
         pending_values = (
@@ -360,7 +362,7 @@ class TerminationState:
             tool_batch_id=None,
             context_revision=None,
             context_use_attempt=None,
-            provider_request_snapshot=None,
+            provider_request_ref=None,
             provider_request_fingerprint=None,
             provider_response_snapshot=None,
             provider_response_digest=None,
@@ -420,7 +422,7 @@ class TerminationState:
             "provider_request_id": self.provider_request_id,
             "tool_batch_id": self.tool_batch_id,
             "context_revision": self.context_revision,
-            "provider_request_snapshot": self.provider_request_snapshot,
+            "provider_request_ref": self.provider_request_ref,
             "provider_request_fingerprint": self.provider_request_fingerprint,
             "provider_response_snapshot": self.provider_response_snapshot,
             "provider_response_digest": self.provider_response_digest,
@@ -507,9 +509,7 @@ class TerminationState:
             context_revision=(
                 None if value.get("context_revision") is None else _int(value["context_revision"])
             ),
-            provider_request_snapshot=_optional_checkpoint_object(
-                value.get("provider_request_snapshot"), "provider_request_snapshot"
-            ),
+            provider_request_ref=_optional_string(value.get("provider_request_ref")),
             provider_request_fingerprint=_optional_string(
                 value.get("provider_request_fingerprint")
             ),

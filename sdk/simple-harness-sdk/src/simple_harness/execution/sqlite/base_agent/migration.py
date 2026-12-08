@@ -21,7 +21,7 @@ from pathlib import Path
 from simple_harness.contracts import canonical_json
 
 from ..context_use_migration import _root
-from ..database import ExecutionSchemaIncompatible
+from ..database import ExecutionSchemaIncompatible, require_migration_target
 from ..schema import accepted_descriptor_rows, fresh_descriptor, legacy_v9_descriptor
 from .schema import DDL
 
@@ -168,6 +168,7 @@ def migrate_execution_to_v10(
     Libraries below v9 must first go through ``migrate_execution_to_v9``.
     """
 
+    require_migration_target(10)
     source_input, backup_input = Path(path).expanduser(), Path(backup_path).expanduser()
     if source_input.is_symlink() or backup_input.is_symlink():
         raise ValueError("execution_upgrade_symlink_forbidden")

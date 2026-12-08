@@ -33,6 +33,7 @@ from ..runtime.actions import ActionExecutor
 from ..runtime.assembly import assemble_orchestrator_runtime
 from ..runtime.legacy_provider_slots import LegacyProviderSlots, create_slot_table
 from ..runtime.provider_budget_guard import ProviderBudgetGuard
+from ..storage.data_root import open_data_root
 from ..storage.recovery_store import StoreSandboxLedger
 from ..storage.store import InjectedCrash, Store
 from .accounting_recovery import import_late_accounting
@@ -94,6 +95,7 @@ class Orchestrator(
 ):
     # ------------------------------------------------------------ lifecycle
     async def __aenter__(self) -> Orchestrator:
+        open_data_root(self._config.data_root or self._config.evidence_root)
         self._store = Store.open(self._config.orchestrator_db)
         try:
             self._commit = CommitService(

@@ -27,7 +27,7 @@ import time
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import httpx
 
@@ -46,7 +46,6 @@ from ..artifacts.delivery import (
 )
 from ..artifacts.paths import under_prefix
 from ..artifacts.workspace_base import (
-    HARNESS_ROOT,
     RESERVED_BASE_PREFIXES,
     BaseError,
     BaseRepo,
@@ -91,6 +90,7 @@ from ..runtime.tool_catalog import (
     invoke_meta,
 )
 from ..runtime.tool_gateway import ASSURANCE_REVIEWER_TOOLS, TOOL_NAMES
+from ..storage.data_root import DataRootIncompatible, open_data_root
 from ..version import __version__
 from .authorization import AuthorizationPort, AutoModeAuthorization
 from .chat import ChatService
@@ -363,6 +363,7 @@ class OrchestrationHost:
         self.base: dict[str, Any] = {"enabled": False, "reason": "未接底"}
 
         self.root = Path(root)
+        self.data_root_generation: str | None = None
         self.settings = settings or HostSettings()
         self._app_connectors = _checked_connectors(connectors, self.settings)
         self.tenant_id = tenant_id
@@ -497,7 +498,7 @@ class OrchestrationHost:
         if self.state != "created":
             return
         try:
-            self.root.mkdir(parents=True, exist_ok=True)
+            self.data_root_generation = open_data_root(self.root)
             if not self.lock.acquire():
                 self._owner_conflict = True
                 self.state, self.reason = "unavailable", "另一个实例正在使用编排目录"
@@ -514,7 +515,7 @@ class OrchestrationHost:
                 self.state, self.reason = "quarantined", QUARANTINE_REASON
                 return
             self.state, self.reason = "available", None
-        except HostUnavailable as error:
+        except (HostUnavailable, DataRootIncompatible) as error:
             await self._fail(str(error))
         except Exception as error:
             logger.exception("orchestration host failed to start")
@@ -840,7 +841,7 @@ class OrchestrationHost:
                 if "task" in spec.tool_roles:
                     raise ValueError("action tool_roles may only contain main and child")
                 if "main" not in spec.tool_roles or level_rank(spec.level) > level_rank(
-                    self.settings.max_action_level
+                    cast(str, self.settings.max_action_level)
                 ):
                     continue
                 tool = action_tool(connector, operation, host=self)
@@ -871,6 +872,7 @@ class OrchestrationHost:
         )
         self.config = OrchestratorConfig(
             evidence_root=self.root,
+            data_root=self.root,
             model=(
                 requested_model(self.model)
                 if self.model is not None
@@ -1352,8 +1354,7 @@ class OrchestrationHost:
             if text.startswith("file:") and (
                 criterion != text or not is_bare_relative_path(text[len("file:") :])
             ):
-                # 验收把 file: 后面整串（连同首尾空白）当路径找；不是纯路径的条件永远判「文件不存在」，
-                # 任务只会反复重做
+                # 验收按原文查找路径；多余空白或描述文字会让任务反复重做。
                 raise HostRequestError(
                     "file_criterion_not_a_path",
                     "file: 后面只能写一个工作区内的相对路径（不带空白、不是绝对路径、不含 ..），"
@@ -1362,10 +1363,11 @@ class OrchestrationHost:
             if text.startswith("file:") and under_prefix(
                 text[len("file:") :].casefold(), RESERVED_BASE_PREFIXES
             ):
-                # 保留路径（.harness/、.assurance/）是 SDK 自己的东西，不交付：拿它当要求，任务完成了也交不出东西
+                # SDK 保留路径不能作为任务交付物。
                 raise HostRequestError(
                     "file_criterion_reserved_path",
-                    "file: 不能指向 .harness/ 或 .assurance/（SDK 自己的资料、草稿与材料，不交给使用方），"
+                    "file: 不能指向 .harness/ 或 .assurance/"
+                    "（SDK 自己的资料、草稿与材料，不交给使用方），"
                     "写要交付的文件路径",
                 )
         if any(c.strip().startswith("pytest:") for c in criteria) and not (

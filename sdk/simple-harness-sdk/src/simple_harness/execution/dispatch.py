@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Protocol, cast
 from simple_harness.contracts import (
     FrozenJsonValue,
     HarnessError,
+    JsonValue,
     RequestId,
     RunId,
     canonical_json,
@@ -62,7 +63,6 @@ from .provider_invocations import (
     ProviderInvocationState,
     provider_invocation_id,
     provider_request_fingerprint,
-    provider_request_json,
     provider_response_from_json,
     provider_response_json,
 )
@@ -80,6 +80,9 @@ if TYPE_CHECKING:
 
 class ProviderInvocationUnitOfWork(Protocol):
     """SQLite implementation owns every method and its transaction boundary."""
+
+    def store_provider_request(self, request: ProviderRequest) -> str: ...
+    def read_provider_request(self, ref: str, fingerprint: str) -> dict[str, JsonValue]: ...
 
     def claim_provider_invocation(
         self,
@@ -413,6 +416,7 @@ class ProviderInvocationCoordinator:
             )
         fingerprint = provider_request_fingerprint(request)
         invocation_id = provider_invocation_id(run_id, request.request_id)
+        existing = self._uow.read_provider_invocation(invocation_id)
         reservation = (
             BudgetCharge.unknown()
             if binding.estimator is None
@@ -432,7 +436,12 @@ class ProviderInvocationCoordinator:
             ),
             reservation=reservation,
             claimed_at=self._clock(),
-            request_json=provider_request_json(request),
+            # 重放必须先验证原有对象，不能用这次的来参重写遗失的内容。
+            request_ref=(
+                self._uow.store_provider_request(request)
+                if existing is None
+                else existing.request_ref
+            ),
         )
         extra = {}
         if self._context_use_authority is not None or context_use is not None:
@@ -442,7 +451,6 @@ class ProviderInvocationCoordinator:
             ):
                 raise ProviderInvocationConflictError("context_use_required")
             context_use.validate_provider_request(run_id, request)
-            existing = self._uow.read_provider_invocation(invocation_id)
             grant = self._uow.read_provider_context_use_grant(invocation_id, 1)
             if existing is not None and grant is None:
                 raise ProviderInvocationConflictError("context_use_legacy_claim_missing_carrier")
@@ -459,6 +467,7 @@ class ProviderInvocationCoordinator:
         if (
             claimed.run_id != run_id
             or claimed.request_id != request.request_id
+            or claimed.request_ref != record.request_ref
             or claimed.request_fingerprint != fingerprint
             or claimed.target != binding.provider.target
             or claimed.target_digest != record.target_digest
