@@ -33,6 +33,7 @@ from simple_harness.execution.context_authority import (
     TaskExecutionEnvelopeRequest,
 )
 from simple_harness.execution.context_use import ProviderContextUseAttemptV1, use_hash
+from simple_harness.execution.dispatch import ProviderInvocationCoordinator
 from simple_harness.execution.effects import EffectRecord, internal_effect_identity
 from simple_harness.execution.fences import RunFenceLease
 from simple_harness.execution.provider_invocations import (
@@ -352,11 +353,7 @@ class ReActLoop:
             # 宿主可以提供 checkpoint 端口，恢复后以实际解码的请求复核执行身份。
             if provider_request_fingerprint(frozen_request) != state.provider_request_fingerprint:
                 raise RuntimeError("frozen Provider request fingerprint mismatch")
-            (
-                state,
-                checkpoint_version,
-                continuation_capability,
-            ) = await self._settle_provider_response(
+            state, checkpoint_version, response = await self._settle_provider_response(
                 value,
                 request=frozen_request,
                 services=services,
@@ -366,15 +363,6 @@ class ReActLoop:
                 checkpoint_version=checkpoint_version,
                 cancel=cancel,
                 protected=protected,
-            )
-            # Only the strict durable/public projection may enter Context.  The
-            # physical Provider response may contain hidden reasoning or private
-            # metadata that is valid for an opaque continuation but never public
-            # durable state.
-            assert state.provider_response_snapshot is not None
-            response = provider_response_from_json(
-                state.provider_response_snapshot,
-                expected_capability=continuation_capability,
             )
             with runtime_operation(
                 services.operation_audit,
@@ -791,7 +779,8 @@ class ReActLoop:
         checkpoint_version: int,
         cancel: CancelToken,
         protected: bool,
-    ) -> tuple[TerminationState, int, ProviderContinuationCapability]:
+    ) -> tuple[TerminationState, int, ProviderResponse]:
+        continuation_capability = _provider_continuation_capability(services, value.run_id)
         if state.phase == "provider_reserved":
             with runtime_operation(
                 services.operation_audit,
@@ -801,9 +790,13 @@ class ReActLoop:
                 identity={"request": provider_request_fingerprint(request)},
             ):
                 _verify_context_authority_receipt(state, value.run_id, request)
-            context_use_kwargs = {}
+            invoke_kwargs: dict[str, Any] = {}
+            if value.turn_id is not None and isinstance(
+                services.provider, ProviderInvocationCoordinator
+            ):
+                invoke_kwargs["engine_turn_id"] = value.turn_id
             if protected:
-                context_use_kwargs["context_use"] = ProviderContextUseAttemptV1.from_json(
+                invoke_kwargs["context_use"] = ProviderContextUseAttemptV1.from_json(
                     state.context_use_attempt
                 )
             response = await services.provider.invoke(
@@ -811,7 +804,7 @@ class ReActLoop:
                 request,
                 cancel=cancel,
                 execution_lease=execution_lease,
-                **context_use_kwargs,
+                **invoke_kwargs,
             )
             if response.request_id != request.request_id:
                 raise RuntimeError("Provider response request identity mismatch")
@@ -847,8 +840,9 @@ class ReActLoop:
                     )
                 else:
                     state = replace(state, phase="response_reserved")
-            continuation_capability = _provider_continuation_capability(services, value.run_id)
-            response_snapshot = provider_response_json(response, capability=continuation_capability)
+            response_snapshot = services.react_checkpoint.store_provider_response_snapshot(
+                provider_response_json(response, capability=continuation_capability)
+            )
             state = replace(
                 state,
                 provider_response_snapshot=response_snapshot,
@@ -860,35 +854,35 @@ class ReActLoop:
             state, checkpoint_version = checkpoint.cas(
                 value.run_id, execution_lease, checkpoint_version, state
             )
-        else:
-            if state.provider_response_snapshot is None:
-                raise RuntimeError("response checkpoint lacks frozen response")
-            response_payload = state.provider_response_snapshot
-            if (
-                hashlib.sha256(canonical_json(response_payload).encode()).hexdigest()
-                != state.provider_response_digest
-            ):
-                raise RuntimeError("frozen Provider response digest mismatch")
-            continuation_capability = _provider_continuation_capability(services, value.run_id)
-            legacy_public_response = state.source_schema_version <= 3
-            response = provider_response_from_json(
-                response_payload,
-                expected_capability=continuation_capability,
-                allow_legacy_public_response=legacy_public_response,
+
+        if state.provider_response_snapshot is None:
+            raise RuntimeError("response checkpoint lacks frozen response")
+        response_payload = state.provider_response_snapshot
+        if (
+            hashlib.sha256(canonical_json(response_payload).encode()).hexdigest()
+            != state.provider_response_digest
+        ):
+            raise RuntimeError("frozen Provider response digest mismatch")
+        legacy_public_response = state.source_schema_version <= 3
+        response = provider_response_from_json(
+            response_payload,
+            read_objects=services.react_checkpoint.read_provider_response_snapshot,
+            expected_capability=continuation_capability,
+            allow_legacy_public_response=legacy_public_response,
+        )
+        if legacy_public_response:
+            normalized_response = services.react_checkpoint.store_provider_response_snapshot(
+                provider_response_json(response, capability=continuation_capability)
             )
-            if legacy_public_response:
-                normalized_response = provider_response_json(
-                    response, capability=continuation_capability
-                )
-                state = replace(
-                    state,
-                    provider_response_snapshot=normalized_response,
-                    provider_response_digest=hashlib.sha256(
-                        canonical_json(normalized_response).encode()
-                    ).hexdigest(),
-                    source_schema_version=5,
-                )
-        return state, checkpoint_version, continuation_capability
+            state = replace(
+                state,
+                provider_response_snapshot=normalized_response,
+                provider_response_digest=hashlib.sha256(
+                    canonical_json(normalized_response).encode()
+                ).hexdigest(),
+                source_schema_version=5,
+            )
+        return state, checkpoint_version, response
 
     async def _reserve_provider_request(
         self,

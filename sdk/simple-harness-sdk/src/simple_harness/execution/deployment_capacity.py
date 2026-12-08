@@ -21,6 +21,7 @@ from typing import Any, cast
 from uuid import uuid4
 
 from simple_harness.providers import ProviderRequest
+from simple_harness.providers.attempts import invoke_provider
 from simple_harness.providers.errors import ProviderError
 
 from .provider_admission import ProviderAdmissionDenied, ProviderAdmissionFailure
@@ -204,6 +205,8 @@ class DeploymentCapacity:
 class CapacityProvider:
     """Retain provider identity and hold capacity through the physical outcome."""
 
+    manages_provider_attempts = True
+
     def __init__(self, provider: Any, capacity: DeploymentCapacity) -> None:
         existing = getattr(provider, "deployment_capacity", None)
         if existing is not None and existing is not capacity:
@@ -226,7 +229,7 @@ class CapacityProvider:
             )
             try:
                 async with asyncio.timeout(self.deployment_capacity.call_seconds):
-                    response = await self.provider.invoke(request, cancel=cancel)
+                    response = await invoke_provider(self.provider, request, cancel=cancel)
             except ProviderError as error:
                 detail = getattr(error, "detail", None)
                 if isinstance(detail, Mapping) and _known_usage(detail.get("usage")):

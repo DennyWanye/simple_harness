@@ -1,4 +1,6 @@
 最后更新：2026-12-09（`sdk/audit-export` 工作区源码）。
+SDK 源码的非流式模型审计默认启用，Host 池及包装器将物理记账传到实际叶子。实际应用层请求保存为 wire/audit 信封，自定义 provider 默认记录 SDK 边界。旧回退文件读写和 Host 查询方法已删除，回执继续提供模型调用数量。逻辑成功回复以类型化引用复用物理尝试已保存的正文和思考。执行器按单个私有续接引用读取同目标协议材料。ReAct 通过 SDK 调用协调器传递引擎回合号；直接挂载的普通 provider 端口沿用原调用签名。[SDK 编排边界与验收证据](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)
+
 Host 适配层的 composition 与工具分页仍可通过只读 `record.request_json` 取得冻结 JSON，再用原解码器及请求指纹核验。SDK 从信封按需重建该属性；执行库和 checkpoint 只存引用。预算读取信封中的输出上限，普通及原生 Assurance 共用重建器。当前交付为 SDK 源码，wheel 发布与 Host 钉版留在计划单元 5。[运行与验证边界](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)
 
 最后更新：2026-10-27 07:01:41 CST（SDK opt.221本地发版、Host钉版及桌面控制入口冒烟完成）。缺陷C第二次独立复评PASS；发布门首轮3条夹具前置时序失败经先红后绿修正，完整重跑451+Host180共631通过/0失败，12变异及三保证通道接缝通过。SDK `fb7980c7e` / Host `23a9731bf`，848项源码/轮子/安装匹配，清单VALIDATED、正式安装opt.221。真实DeepSeek文字/委派2场景通过，`mission-726b66b71cb33d0a` COMPLETED、89.32秒，唯一结果回流，成功代答0次；进程/端口与临时目录清理。本地main、未push；原生UI PRD及成功恢复不外推。详见[opt.221发版记录](../plans/2026-10-24-unified-session-realtime/阶段3b-记录.md#opt221-发版)。

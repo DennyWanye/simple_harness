@@ -32,6 +32,7 @@ from typing import TYPE_CHECKING, Any, cast
 import httpx
 
 from simple_harness.execution.provider_admission import LocalProviderAdmission
+from simple_harness.providers.redaction import SecretRedactor
 
 if TYPE_CHECKING:
     from .session import Session, SessionPolicy
@@ -78,7 +79,6 @@ from ..runtime.connectors_publish import FilePublishConnector
 from ..runtime.deepseek_meter import deepseek_meter_binding
 from ..runtime.delta_router import OutputStream
 from ..runtime.domain_tools import DomainTool
-from ..runtime.model_fallback import LEDGER_NAME, read_model_calls
 from ..runtime.planning_operations import SourceUnavailable
 from ..runtime.sandbox import SandboxUnavailable
 from ..runtime.sandbox_run import sandbox_run_tool
@@ -553,13 +553,19 @@ class OrchestrationHost:
         if self._given_provider is not None:
             self.provider = self.output_stream.attach(self._given_provider)
             self.thinking_provider = self.output_stream.attach(self._given_thinking_provider)
+            redactor = SecretRedactor.from_secrets(extra=self.secret_values())
+            for provider in (self.provider, self.thinking_provider):
+                if provider is not None:
+                    provider.audit_redactor = redactor
             return
         if self.model is None:
             raise HostUnavailable("未配置模型：给 model=ModelConfig(...) 或 provider=")
         if self._http_client is None:
             self._http_client = httpx.AsyncClient()
             self._own_client = True
-        plain, thinking = build_providers(self.model, self._http_client, state_dir=self.root)
+        plain, thinking = build_providers(
+            self.model, self._http_client, extra_secrets=self.secret_values()
+        )
         self.provider = self.output_stream.attach(plain)
         self.thinking_provider = self.output_stream.attach(thinking)
 
@@ -1556,11 +1562,6 @@ class OrchestrationHost:
                 raise HostRequestError(
                     "invalid_request", f"allowed_actions 里的 {item!r} 不是已注册连接器的操作"
                 )
-
-    def model_calls(self, *, limit: int = 100) -> list[dict[str, Any]]:
-        """模型回退台账：换用备用模型的每次调用（实际模型、原因、请求号、用量），最新的在后。"""
-
-        return read_model_calls(self.root / LEDGER_NAME, limit=limit)
 
     # ------------------------------------------------------------ 快速聊天
     async def chat(

@@ -29,6 +29,7 @@ from simple_harness.providers import (
     ProviderTarget,
     ProviderUsage,
 )
+from simple_harness.providers.attempts import invoke_provider
 from simple_harness.providers.errors import ProviderError, ProviderRequestRejectedError
 
 from .experiment import ExecutionCounters, ExperimentBudget
@@ -110,6 +111,8 @@ class MeteredProvider:
     A provider failure/cancellation is counted as a call with unknown usage:
     whether it reached the wire or incurred tokens cannot be proven here.
     """
+
+    manages_provider_attempts = True
 
     def __init__(
         self,
@@ -375,7 +378,7 @@ class MeteredProvider:
                 try:
                     self._publish()  # Persist admission before the physical side effect.
                     try:
-                        response = await self.provider.invoke(request, cancel=cancel)
+                        response = await invoke_provider(self.provider, request, cancel=cancel)
                     except asyncio.CancelledError:
                         row["status"] = "cancelled_unknown_usage"
                         self.unknown_usage_calls += 1

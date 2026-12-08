@@ -18,6 +18,8 @@ from simple_harness.execution.provider_invocations import (
     provider_request_json,
     provider_response_from_json,
 )
+from simple_harness.providers.base import PROVIDER_REASONING_KEY
+from simple_harness.providers.reasoning import REPLAY_FIELDS_KEY, REPLAY_TARGET_KEY
 
 from ..assurance.codec import MAX_RECORD_BYTES, AssuranceError, canonical, fingerprint
 
@@ -97,6 +99,25 @@ def read_actual_review_turn(bridge: AgentBridge, intent: DispatchIntent) -> Actu
         )
 
 
+_PRIVATE_REPLAY_KEYS = frozenset({PROVIDER_REASONING_KEY, REPLAY_FIELDS_KEY, REPLAY_TARGET_KEY})
+
+
+def _request_evidence(request: dict) -> dict:
+    # 两个输入哈希绑定实际请求，跨库可见的证据副本只展示普通消息。
+    messages = []
+    for message in request["messages"]:
+        metadata = message.get("metadata", {})
+        if _PRIVATE_REPLAY_KEYS.intersection(metadata):
+            message = {
+                **message,
+                "metadata": {
+                    key: value for key, value in metadata.items() if key not in _PRIVATE_REPLAY_KEYS
+                },
+            }
+        messages.append(message)
+    return {**request, "messages": messages}
+
+
 def _exposure(
     uow: Any, run_id: str, turn: Any, result: AgentTurnResult, *, native_context: Any = None
 ) -> dict:
@@ -121,8 +142,8 @@ def _exposure(
         return _native_exposure(uow, provider, request_id, result, native_context)
     if provider is None or selection is None:
         raise AssuranceError("REVIEW_PROVIDER_INPUT_UNAVAILABLE")
-    response = thaw_json(provider.response_json) if provider.response_json is not None else None
     try:
+        response = thaw_json(provider.response_json)
         request = uow.read_provider_request(provider.request_ref, provider.request_fingerprint)
         decoded_request = provider_request_from_json(RequestId(request_id), request)
         decoded_response = provider_response_from_json(response)
@@ -175,6 +196,7 @@ def _exposure(
                     "message_hash": item.content_hash,
                 }
             )
+    evidence_request = _request_evidence(request)
     return {
         "provider_invocation_id": provider.invocation_id,
         "provider_request_id": request_id,
@@ -182,7 +204,8 @@ def _exposure(
         # Fingerprint of the wire copy the Provider physically received (§4); it
         # differs from the persisted composed request only on tool turns.
         "wire_input_hash": selection.request_hash,
-        "provider_request": request,
+        "provider_request": evidence_request,
+        "provider_request_evidence_hash": fingerprint(evidence_request),
         "provider_response_hash": fingerprint(response),
         "response_model": decoded_response.model,
         "selection_id": selection.selection_id,
@@ -203,8 +226,8 @@ def _native_exposure(
     journal messages whose exact bytes are in that wire count as exposure — nothing is
     relaxed relative to the legacy selection proof (host-final-arp10, 2026-09-24)."""
 
-    response = thaw_json(provider.response_json) if provider.response_json is not None else None
     try:
+        response = thaw_json(provider.response_json)
         request = uow.read_provider_request(provider.request_ref, provider.request_fingerprint)
         decoded_request = provider_request_from_json(RequestId(request_id), request)
         decoded_response = provider_response_from_json(response)
@@ -243,7 +266,10 @@ def _native_exposure(
         body = message.to_dict()
         sent.append(body)
         metadata = dict(body.get("metadata") or {})
-        if metadata.pop("provider_reasoning_content", None) is not None:
+        if _PRIVATE_REPLAY_KEYS.intersection(metadata):
+            metadata = {
+                key: val for key, val in metadata.items() if key not in _PRIVATE_REPLAY_KEYS
+            }
             stripped = dict(body)
             if metadata:
                 stripped["metadata"] = metadata
@@ -267,12 +293,14 @@ def _native_exposure(
                     "message_hash": item.content_hash,
                 }
             )
+    evidence_request = _request_evidence(request)
     return {
         "provider_invocation_id": provider.invocation_id,
         "provider_request_id": request_id,
         "provider_input_hash": provider.request_fingerprint,
         "wire_input_hash": frozen.planned_request_hash,
-        "provider_request": request,
+        "provider_request": evidence_request,
+        "provider_request_evidence_hash": fingerprint(evidence_request),
         "provider_response_hash": fingerprint(response),
         "response_model": decoded_response.model,
         "selection_id": frozen.context_id,
@@ -303,7 +331,7 @@ def _selection_binds_request(
     # private reasoning (both from durable ledgers; no bytes are invented).
     for replay in (False, True):
         wire_messages, _ = restore_wire_messages(
-            tuple(request.messages), uow.database.connection, run_id, replay_reasoning=replay
+            tuple(request.messages), uow.database, run_id, replay_reasoning=replay
         )
         if selection.request_hash == provider_request_fingerprint(
             replace(request, messages=wire_messages)

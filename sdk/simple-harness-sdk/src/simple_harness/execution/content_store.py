@@ -146,10 +146,11 @@ def put_object(database: Database, kind: str, value: JsonValue) -> str:
     ref = _digest(kind, data)
     connection = database.connection
     existing = connection.execute(
-        "SELECT * FROM request_objects WHERE object_ref=?", (ref,)
+        "SELECT kind, encoding_version, byte_length FROM request_objects WHERE object_ref=?", (ref,)
     ).fetchone()
     if existing is not None:
-        _object_bytes(database, existing, kind, ref)
+        if tuple(existing) != (kind, ENCODING_VERSION, len(data)):
+            raise RequestIntegrityError()
         return ref
     inline: bytes | None = data
     if len(data) > INLINE_LIMIT:

@@ -31,6 +31,7 @@ from simple_harness.execution.recovery import (
     recovery_identity,
 )
 from simple_harness.execution.request_envelope import read_request_max_output_tokens
+from simple_harness.execution.response_objects import read_response_objects, store_response_objects
 from simple_harness.execution.uow import (
     ExecutionLease,
     FaultHook,
@@ -156,7 +157,7 @@ class ProviderInvocationMixin(ExecutionUnitOfWorkCore, ProviderAccountingMixin):
                 None if row["estimator_digest"] is None else str(row["estimator_digest"])
             ),
             budget_charge=BudgetCharge.from_json(usage["budget"]),
-            response_json=(
+            response_snapshot=(
                 None if row["response_json"] is None else json.loads(str(row["response_json"]))
             ),
             usage_json=usage,
@@ -167,9 +168,22 @@ class ProviderInvocationMixin(ExecutionUnitOfWorkCore, ProviderAccountingMixin):
             version=int(row["version"]),
             request_ref=str(row["request_ref"]),
             _request_reader=self,
+            engine_turn_id=row["engine_turn_id"],
             handoff_attempt=int(row["handoff_attempt"]),
             rehandoff_count=int(row["rehandoff_count"]),
         )
+
+    def store_provider_response_snapshot(
+        self, expanded: dict[str, JsonValue]
+    ) -> dict[str, JsonValue]:
+        with self.database.transaction():
+            return store_response_objects(self.database, expanded)
+
+    def read_provider_response_snapshot(self, stored: dict[str, JsonValue]) -> dict[str, JsonValue]:
+        return read_response_objects(self.database, stored, private=True)
+
+    def read_public_provider_response(self, stored: dict[str, JsonValue]) -> dict[str, JsonValue]:
+        return read_response_objects(self.database, stored, private=False)
 
     def read_request_max_output_tokens(self, ref: str, fingerprint: str) -> int | None:
         return read_request_max_output_tokens(self.database, ref, fingerprint)
@@ -296,6 +310,7 @@ class ProviderInvocationMixin(ExecutionUnitOfWorkCore, ProviderAccountingMixin):
                 existing = self._provider_invocation_record(existing_row)
                 if (
                     existing.invocation_id != record.invocation_id
+                    or existing.engine_turn_id != record.engine_turn_id
                     or existing.request_ref != record.request_ref
                     or existing.request_fingerprint != record.request_fingerprint
                     or existing.target_digest != record.target_digest
@@ -364,17 +379,18 @@ class ProviderInvocationMixin(ExecutionUnitOfWorkCore, ProviderAccountingMixin):
             connection.execute(
                 """
                 INSERT INTO provider_invocations(
-                    invocation_id, run_id, request_id, request_fingerprint,
+                    invocation_id, run_id, request_id, request_fingerprint, engine_turn_id,
                     request_ref, target_json, target_digest, estimator_json, estimator_digest,
                     state, response_json, usage_json, error_code, claimed_at,
                     handed_off_at, settled_at, version, handoff_attempt, rehandoff_count
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'claimed', NULL, ?, NULL, ?, NULL, NULL, ?, 0, 0)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'claimed', NULL, ?, NULL, ?, NULL, NULL, ?, 0, 0)
                 """,  # noqa: E501
                 (
                     record.invocation_id,
                     record.run_id.value,
                     record.request_id.value,
                     record.request_fingerprint,
+                    record.engine_turn_id,
                     record.request_ref,
                     target_json,
                     record.target_digest,
@@ -504,11 +520,6 @@ class ProviderInvocationMixin(ExecutionUnitOfWorkCore, ProviderAccountingMixin):
             ProviderInvocationState.UNKNOWN,
         }:
             raise ValueError("provider settlement requires a terminal state")
-        response_json = (
-            None
-            if record.response_json is None
-            else canonical_json(_thaw_json(record.response_json))
-        )
         usage_json = (
             None if record.usage_json is None else canonical_json(_thaw_json(record.usage_json))
         )
@@ -555,6 +566,12 @@ class ProviderInvocationMixin(ExecutionUnitOfWorkCore, ProviderAccountingMixin):
                     if current is None:
                         raise UnitOfWorkNotFound(record.invocation_id)
                     return self._provider_invocation_record(current)
+            response_json = None
+            if record.response_snapshot is not None:
+                expanded = _thaw_json(record.response_snapshot)
+                if not isinstance(expanded, dict):
+                    raise TypeError("provider response snapshot must be an object")
+                response_json = canonical_json(store_response_objects(self.database, expanded))
             changed = connection.execute(
                 """
                 UPDATE provider_invocations
@@ -611,28 +628,18 @@ class ProviderInvocationMixin(ExecutionUnitOfWorkCore, ProviderAccountingMixin):
         if outcome is ResolutionOutcome.COMPLETED:
             if response_json is None or usage_json is None:
                 raise ValueError("completed Provider resolution requires response and usage")
-            response_payload = json.loads(canonical_json(response_json))  # type: ignore[arg-type]
-            usage_payload = json.loads(canonical_json(usage_json))  # type: ignore[arg-type]
-            if not isinstance(response_payload, dict) or not isinstance(usage_payload, dict):
+            if not isinstance(response_json, dict) or not isinstance(usage_json, dict):
                 raise TypeError("Provider resolution payloads must be objects")
-            if response_payload.get("request_id") != record.request_id.value:
+            if response_json.get("request_id") != record.request_id.value:
                 raise UnitOfWorkConflict("Provider resolution request identity mismatch")
-            usage_payload = dict(usage_payload)
+            response_payload = response_json
+            usage_payload = dict(usage_json)
             usage_payload["budget"] = budget_charge.to_json()
         else:
             if response_json is not None or usage_json is not None:
                 raise ValueError("not-started Provider resolution cannot carry response")
             response_payload = None
             usage_payload = None
-        resolution_payload: dict[str, JsonValue] = {
-            "outcome": outcome.value,
-            "evidence_ref": evidence_ref,
-            "request_fingerprint": record.request_fingerprint,
-            "target_digest": record.target_digest,
-            "response": response_payload,
-            "usage": usage_payload,
-        }
-        outcome_hash = hashlib.sha256(canonical_json(resolution_payload).encode()).hexdigest()
         resolution_id = f"resolution:{recovery_identity(RecoveryKind.PROVIDER, record.invocation_id, record.handoff_attempt)}"  # noqa: E501
         with self.database.transaction() as connection:
             current_row = connection.execute(
@@ -650,6 +657,17 @@ class ProviderInvocationMixin(ExecutionUnitOfWorkCore, ProviderAccountingMixin):
                 or current.handoff_attempt != record.handoff_attempt
             ):
                 raise UnitOfWorkConflict("Provider reconciliation identity conflict")
+            if response_payload is not None:
+                response_payload = store_response_objects(self.database, response_payload)
+            resolution_payload: dict[str, JsonValue] = {
+                "outcome": outcome.value,
+                "evidence_ref": evidence_ref,
+                "request_fingerprint": record.request_fingerprint,
+                "target_digest": record.target_digest,
+                "response": response_payload,
+                "usage": usage_payload,
+            }
+            outcome_hash = hashlib.sha256(canonical_json(resolution_payload).encode()).hexdigest()
             existing = connection.execute(
                 """
                 SELECT * FROM reconciliation_resolutions

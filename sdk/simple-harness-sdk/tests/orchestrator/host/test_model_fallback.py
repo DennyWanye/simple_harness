@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: 2026 DennyWanye
 # SPDX-License-Identifier: Apache-2.0
-"""首选失败换备用：只换传输层失败、每请求一次、同一运行黏住、新运行回首选、回执模型规范化、台账。"""
+"""首选失败换备用：只换传输层失败、每请求一次、同一运行黏住、新运行回首选、回执模型规范化。"""
 
 from __future__ import annotations
 
@@ -8,7 +8,8 @@ import asyncio
 
 import pytest
 
-from agent_orchestrator.runtime.model_fallback import FallbackProvider, read_model_calls
+from agent_orchestrator.runtime import model_fallback
+from agent_orchestrator.runtime.model_fallback import FallbackProvider
 from simple_harness.contracts import Message, MessageRole
 from simple_harness.contracts.identity import RequestId
 from simple_harness.providers.base import (
@@ -62,7 +63,6 @@ def test_transport_failure_falls_back_once_sticks_per_run_and_normalises_the_ech
         sol,
         primary_model="gpt-5.6-luna",
         fallback_model="gpt-6.1-sol",
-        ledger_path=tmp_path / "model-calls.jsonl",
     )
     first = _go(provider.invoke(_req("run-a", 1), cancel=CancelToken()))
     assert first.model == "gpt-5.6-luna"  # 内核按绑定名核对回显、信任用量
@@ -75,10 +75,8 @@ def test_transport_failure_falls_back_once_sticks_per_run_and_normalises_the_ech
     assert (
         third.model == "gpt-5.6-luna" and luna.calls[-1] == "run-b:provider-turn:1"
     )  # 新运行回首选
-    rows = read_model_calls(tmp_path / "model-calls.jsonl")
-    assert [r["outcome"] for r in rows] == ["fallback_used", "fallback_used"]
-    assert rows[0]["actual_model"] == "gpt-6.1-sol" and "ProviderServerError" in rows[0]["reason"]
-    assert rows[0]["usage"]["input_tokens"] == 10 and rows[0]["provider_request_id"] == "prov-1"
+    assert not hasattr(model_fallback, "read_model_calls")
+    assert not (tmp_path / "model-calls.jsonl").exists()
 
 
 def test_a_timeout_is_left_to_the_kernel_as_unknown_not_fallen_back():
@@ -105,7 +103,7 @@ def test_a_rejected_request_is_not_retried_on_the_fallback():
     assert sol.calls == []
 
 
-def test_when_both_fail_the_fallback_error_surfaces_and_is_booked(tmp_path):
+def test_when_both_fail_the_fallback_error_surfaces():
     luna = Stub("gpt-5.6-luna", [ProviderServerError(public_message="500")])
     sol = Stub("gpt-6.1-sol", [ProviderServerError(public_message="503")])
     provider = FallbackProvider(
@@ -113,9 +111,7 @@ def test_when_both_fail_the_fallback_error_surfaces_and_is_booked(tmp_path):
         sol,
         primary_model="gpt-5.6-luna",
         fallback_model="gpt-6.1-sol",
-        ledger_path=tmp_path / "model-calls.jsonl",
     )
     with pytest.raises(ProviderServerError, match="503"):
         _go(provider.invoke(_req("run-d", 1), cancel=CancelToken()))
-    [row] = read_model_calls(tmp_path / "model-calls.jsonl")
-    assert row["outcome"] == "fallback_failed" and "503" in row["error"]
+    assert luna.calls == sol.calls == ["run-d:provider-turn:1"]

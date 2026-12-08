@@ -172,6 +172,11 @@ class AuditReader(Protocol):
 | **4．关联、用量、上下文与审计事实，4–6 人日** | 改 `A/host/{session,session_chat,chat,delegation}.py`、任务 intent 写方和 schema、`A/runtime/{provider_budget_guard,legacy_provider_slots,native_plane}.py`、`H/agents/context/port.py`、ARP composer/recall 接缝、`A/observability/business_replay_inventory.json`。新增 `tests/orchestrator/host/test_audit_turn_lineage.py`、`test_audit_decisions.py`：同一 Run 连续两轮、nudge、换代、同键重放、跨 profile 委派、无模型任务、重启结算均精确归属；库中无 invocation baseline；配置、压缩、实际检索命中/跳过、等待/拒绝、已知单价和未知费用均可遍历。 | `T tests/orchestrator/host/test_audit_turn_lineage.py tests/orchestrator/host/test_audit_decisions.py tests/orchestrator/host/test_session_replay.py tests/orchestrator/p35/test_first_request_budget.py tests/agents/arp/test_arp_index_recall.py tests/orchestrator/step04/test_retrieval_context.py tests/orchestrator/full_target/test_business_replay_inventory.py tests/unit/execution/test_budget.py` |
 | **5．公开 reader、导出、文档与发布验证，6–8 人日** | 新增 `A/host/audit.py` 及 SDK 内部只读遍历器、类型和公开导出。新增 `tests/orchestrator/host/test_audit_reader.py`、`test_audit_jsonl.py`、`test_audit_session_end_to_end.py`。红测覆盖小页遍历无重漏、翻页时状态变化、新成员下次读、过期游标、未绑定源、跨主体和跨根越权、损坏 blob、无 trailer、读操作零业务写入。端到端用真实 Session 入口及本地可观测 HTTP/工具端点，对照主备实际出站、委派、工具返回和字节摘要。更新 SDK 文档与架构，完成独立评审和第六节发布门。 | `T tests/orchestrator/host/test_audit_reader.py tests/orchestrator/host/test_audit_jsonl.py tests/orchestrator/host/test_audit_session_end_to_end.py tests/integration/runtime/test_run_operation_audit_pages.py tests/test_public_api.py` |
 
+**单元 1 与 2a 联合回归（2026-12-09 审查补充）**。本计划后续每次修改后，用同一次 `T` 运行以下两组共 18 个文件，分别统计通过、失败和跳过。
+
+- 2a 组为上表单元 2a 的 6 个文件，加 `tests/execution/test_audit_request_envelope.py`、`tests/providers/test_audit_redaction.py`、`tests/providers/test_thinking_mode.py`。
+- 第 1 步组为上表单元 1 中从 `tests/unit/execution/test_provider_invocations.py` 到 `tests/integration/execution/test_workflow_launch_admission_h16.py` 的 8 个文件，加 `tests/agents/arp/test_arp_schema_v11.py`。
+
 开发注释用中文说明约束与原因，标识符用英文。凡任务库新增业务字段，同步更新 replay inventory 和对应表守护。默认能力随新建库启用，不设灰度开关。各步的真实验证状态写入 `sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md`、根 `ARCHITECTURE/AGENT_ORCHESTRATION.md`、`SDK_EXTRACTION.md`、`PROJECT_STATUS.md` 与索引，更新日期；真实证据未取得的项目标待验。
 
 ## 六、发版与 AIPhone 接入要点

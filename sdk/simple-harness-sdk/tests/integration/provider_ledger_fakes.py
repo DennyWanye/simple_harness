@@ -28,6 +28,12 @@ class InMemoryProviderRequests:
     def __init__(self) -> None:
         self.requests: dict[str, ProviderRequest] = {}
 
+    def store_provider_response_snapshot(self, expanded):
+        return expanded
+
+    def read_provider_response_snapshot(self, stored):
+        return stored
+
     def store_provider_request(self, request: ProviderRequest) -> str:
         ref = hashlib.sha256(
             f"fixture:{provider_request_fingerprint(request)}".encode()
@@ -51,6 +57,22 @@ class FakeProviderInvocationUnitOfWork(InMemoryProviderRequests):
         super().__init__()
         self.records: dict[str, ProviderInvocationRecord] = {}
         self.operations: list[str] = []
+        self.attempts: list[dict] = []
+
+    def start_provider_attempt(self, invocation_id, handoff_attempt, **fields):
+        self.attempts.append(
+            dict(fields, invocation_id=invocation_id, handoff_attempt=handoff_attempt)
+        )
+        return len(self.attempts)
+
+    def latest_attempt_target(self, invocation_id, handoff_attempt):
+        for row in reversed(self.attempts):
+            if row["invocation_id"] == invocation_id and row["handoff_attempt"] == handoff_attempt:
+                return ProviderTarget(**row["target"])
+        return None
+
+    def finish_provider_attempt(self, attempt_id, **fields):
+        self.attempts[attempt_id - 1].update(fields)
 
     def claim_provider_invocation(
         self, record, *, budget_policy, execution_lease

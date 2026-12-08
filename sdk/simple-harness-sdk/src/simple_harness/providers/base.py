@@ -252,6 +252,59 @@ class ProviderRequest:
 
 
 @dataclass(frozen=True, slots=True)
+class ReasoningBlock:
+    """一个已处理的思考片段。偏移以该片段已确认的 UTF-8 字节计。"""
+
+    format: str
+    completeness: str
+    source_field: str | None
+    content: str | None = field(repr=False)
+    confirmed_offset: int
+    redaction_rules: tuple[str, ...] = ()
+    aliases: tuple[str, ...] = ()
+    reason: str | None = None
+
+    def to_json(self) -> dict[str, JsonValue]:
+        return {
+            "format": self.format,
+            "completeness": self.completeness,
+            "source_field": self.source_field,
+            "content": self.content,
+            "confirmed_offset": self.confirmed_offset,
+            "redaction_rules": list(self.redaction_rules),
+            "aliases": list(self.aliases),
+            "reason": self.reason,
+        }
+
+    @classmethod
+    def from_json(cls, value: object) -> ReasoningBlock:
+        if not isinstance(value, dict) or set(value) != set(cls.__dataclass_fields__):
+            raise ValueError("stored reasoning block fields differ")
+        if value["format"] not in ("text", "opaque", "opaque_ref", "unrecognized") or value[
+            "completeness"
+        ] not in ("complete", "partial", "truncated", "not_returned", "unavailable"):
+            raise ValueError("stored reasoning block status is invalid")
+        for name in ("content", "source_field", "reason"):
+            if value[name] is not None and not isinstance(value[name], str):
+                raise ValueError("stored reasoning block text is invalid")
+        for name in ("redaction_rules", "aliases"):
+            if not isinstance(value[name], list) or not all(
+                isinstance(v, str) for v in value[name]
+            ):
+                raise ValueError("stored reasoning block labels are invalid")
+        offset = value["confirmed_offset"]
+        if type(offset) is not int or offset != len((value["content"] or "").encode("utf-8")):
+            raise ValueError("stored reasoning block offset differs")
+        return cls(
+            **{
+                **value,
+                "redaction_rules": tuple(value["redaction_rules"]),
+                "aliases": tuple(value["aliases"]),
+            }
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class ProviderResponse:
     """Normalized result of exactly one provider invocation."""
 
@@ -263,19 +316,47 @@ class ProviderResponse:
     finish_reason: str | None = None
     provider_request_id: str | None = None
     opaque_continuation_ref: str | None = None
-    # Private reasoning returned by a thinking-mode provider.  Never public content: it
-    # is only replayed to the same provider on later requests of the same run.
-    reasoning_content: str | None = None
+    # 普通消费者只读取已脱敏思考；回放材料只由同一目标的协议适配器消费。
+    reasoning_content: str | None = field(default=None, repr=False)
+    reasoning_blocks: tuple[ReasoningBlock, ...] = ()
+    body_redaction_rules: tuple[str, ...] = ()
+    private_reasoning_content: str | None = field(default=None, repr=False)
+    private_replay_fields: str | None = field(default=None, repr=False)
+    private_replay_target: str | None = field(default=None, repr=False)
+
+    # dataclasses.replace 会保留标记；只有对应的内容对象未换过，出口才可跳过二次处理。
+    _projected_material: tuple[object, ...] | None = field(default=None, repr=False, compare=False)
+
+    def _material(self) -> tuple[object, ...]:
+        return (
+            self.message,
+            self.reasoning_blocks,
+            self.reasoning_content,
+            self.body_redaction_rules,
+            self.private_reasoning_content,
+            self.private_replay_fields,
+            self.private_replay_target,
+        )
+
+    def _mark_projected(self) -> ProviderResponse:
+        object.__setattr__(self, "_projected_material", self._material())
+        return self
+
+    def _is_projected(self) -> bool:
+        return self._projected_material is not None and all(
+            a is b for a, b in zip(self._projected_material, self._material(), strict=True)
+        )
 
     def __post_init__(self) -> None:
         if not isinstance(self.request_id, RequestId):
             raise TypeError("request_id must use RequestId")
-        if self.reasoning_content is not None and (
-            not isinstance(self.reasoning_content, str)
-            or "\x00" in self.reasoning_content
-            or len(self.reasoning_content.encode("utf-8")) > MAX_REASONING_BYTES
-        ):
-            raise ValueError("reasoning_content must be bounded text")
+        for text in (self.reasoning_content, self.private_reasoning_content):
+            if text is not None and (
+                not isinstance(text, str)
+                or "\x00" in text
+                or len(text.encode()) > MAX_REASONING_BYTES
+            ):
+                raise ValueError("reasoning_content must be bounded text")
         if not isinstance(self.message, Message):
             raise TypeError("message must use Message")
         object.__setattr__(self, "tool_calls", tuple(self.tool_calls))

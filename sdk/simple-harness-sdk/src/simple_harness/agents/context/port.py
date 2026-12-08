@@ -29,6 +29,7 @@ from simple_harness.contracts import JsonValue, RunId, canonical_json, thaw_json
 from simple_harness.contracts.messages import Message
 from simple_harness.execution.base_agent import AgentJournalRecord
 from simple_harness.execution.provider_invocations import provider_request_fingerprint
+from simple_harness.execution.response_objects import read_replay_continuation
 from simple_harness.execution.sqlite.uow import SqliteExecutionUnitOfWork
 from simple_harness.execution.uow import ExecutionLease
 from simple_harness.providers import ProviderRequest, ProviderToolSpec
@@ -55,7 +56,7 @@ class ContextRequiredContentTooLarge(ProviderRequestRejectedError):
 
     def __init__(self, *, detail: dict[str, JsonValue]) -> None:
         super().__init__()
-        self.detail = detail
+        self.detail = dict(detail)
 
 
 def _classify(append_id: str, run_id: str) -> tuple[str, str | None, str]:
@@ -140,12 +141,11 @@ class JournalContextPort:
         ).fetchone()
         if row is None:
             return 0  # not settled yet: not cached, the group may still be in flight
-        try:
-            continuation = json.loads(str(row[0])).get("continuation") or {}
-        except (TypeError, ValueError, AttributeError):
-            continuation = {}
-        text = continuation.get("reasoning_content") if isinstance(continuation, dict) else None
-        overhead = self._tokenizer.count_text(text) if isinstance(text, str) and text else 0
+        continuation = read_replay_continuation(self._uow.database, json.loads(row[0]))
+        fields = (continuation.get("reasoning_content"), continuation.get("replay_fields"))
+        overhead = sum(
+            self._tokenizer.count_text(text) for text in fields if isinstance(text, str) and text
+        )
         self._counts[key] = overhead
         return overhead
 

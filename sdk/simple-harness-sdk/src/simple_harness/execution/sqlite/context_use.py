@@ -327,7 +327,7 @@ def verify_terminal(uow, run_id, request_id, checkpoint, lease, now):
             or record.state.value != "succeeded"
             or record.handoff_attempt < 1
             or record.handed_off_at is None
-            or record.response_json is None
+            or record.response_snapshot is None
         ):
             raise ValueError("context_use_terminal_invocation_unconsumed")
         grant = read_grant(connection, invocation_id, record.handoff_attempt)
@@ -343,7 +343,7 @@ def verify_terminal(uow, run_id, request_id, checkpoint, lease, now):
             phase="response_reserved",
             request_ref=record.request_ref,
         )
-        response = thaw_json(record.response_json)
+        response = thaw_json(record.response_snapshot)
         if (
             record.request_fingerprint != grant.attempt.request_fingerprint
             or response != checkpoint.get("provider_response_snapshot")

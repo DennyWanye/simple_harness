@@ -18,6 +18,8 @@ from typing import Protocol, cast, runtime_checkable
 from simple_harness.contracts import FrozenJsonValue, JsonValue, canonical_json, thaw_json
 from simple_harness.contracts.messages import Message
 from simple_harness.providers import ProviderRequest, ProviderToolSpec
+from simple_harness.providers.base import PROVIDER_REASONING_KEY
+from simple_harness.providers.reasoning import REPLAY_FIELDS_KEY
 
 
 @runtime_checkable
@@ -78,10 +80,11 @@ def message_text(message: Message) -> str:
     calls = message.metadata.get("provider_tool_calls") if message.metadata else None
     if calls:
         parts.append(canonical_json(thaw_json(cast(FrozenJsonValue, calls))))
-    # Thinking mode: replayed private reasoning is rendered on the wire, so it is counted.
-    reasoning = message.metadata.get("provider_reasoning_content") if message.metadata else None
-    if isinstance(reasoning, str) and reasoning:
-        parts.append(reasoning)
+    # 私有回放会实际发送，恢复的文本与结构化协议材料都应计入请求。
+    for key in (PROVIDER_REASONING_KEY, REPLAY_FIELDS_KEY):
+        value = message.metadata.get(key)
+        if isinstance(value, str) and value:
+            parts.append(value)
     return "\n".join(parts)
 
 

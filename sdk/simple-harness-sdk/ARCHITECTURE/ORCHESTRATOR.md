@@ -1,8 +1,53 @@
+最后更新：2026-12-09（`sdk/audit-export` 工作区源码，审计导出单元 2a）。
+
+### 非流式模型调用与回退
+
+- ReAct 将引擎回合号传入逻辑调用。执行库按 `provider_invocations.engine_turn_id` 建索引，同一逻辑调用的重放检查回合身份。每次实际出站之前独立提交 `provider_attempts`，唯一键为 `(invocation_id, handoff_attempt, physical_ordinal)`。主备两次出站各占一行，黏性命中沿用原失败行的 `fallback_from`，准入拒绝和已完成调用重放都不会新增行。
+- 内置适配器将发给 HTTP 客户端的最终应用层 body 脱敏后写入 wire/audit 信封。自定义 provider 的默认可见范围为 SDK 请求和返回，保存 sdk/audit 信封。记录实际请求模型、规范化前的报告模型、请求号、起止时间、finish 与可空用量。认证头不进入信封。
+- 正文和可读思考在模型出口进行一次脱敏，工具参数按原值交给执行器。逻辑成功回复与物理尝试共用 `content_ref`、`reasoning_ref`。两个引用分别寻址含正文和规则的 `attempt_content` 对象、有序块数组 `attempt_reasoning`。ReAct 检查点及成功核对回执也保存这些引用。故障尝试另有 `error_ref`。思考块保序，含来源、别名、格式、完整性、规则和已确认的 UTF-8 字节数。正常结束且未返回思考标为 `not_returned`，无法判定标为 `unavailable`，截断注明 provider 长度或本地协议上限。
+- `REASONING_REPLAY` 将整个私有续接字典按规范 JSON 存为一个 `private_continuation` 对象。原始思考、`replay_fields` 字符串和物理目标身份均原样保存。相同的续接对象可由执行账和检查点复用。审计只读取 `attempt_content` 和 `attempt_reasoning`；执行器仅向同目标回传私有材料。即使原始思考与公开思考相同，也有意在私有对象中保留一份，以直接还原回放字符串的字节。工具参数在逻辑提议中按原值内联。
+- HTTP 分类和 JSON 错误映射前保留审计诊断。工具参数解析失败仍可读取独立取得的正文、思考与用量。返回的用量不全时，已报告的非负计数逐字段保留，缺失字段为 null。内容卷写入失败而执行库仍可提交时，物理尝试保留 provider 结果状态、可得用量及 `disk_failure`。若逻辑结算也无法持久化所需内容，执行库将该调用标为 `unknown`。已有大对象写命中只检查类型、编码版本和字节数，读取仍验证完整摘要。
+- 物理记账默认启用。流式增量、工具观察、调用树遍历和公开 reader 由后继单元实施。
+
+宿主按需从 `record.response_json` 取得冻结的公开回复。`read_run_operation_audit` 的 provider 结果摘要与这份回复的规范 JSON 一致。元数据查询直接使用落库的 `public_response_hash`。展开回复时验证内容对象的类型、摘要和公开回复摘要。缺失、损坏或错指对象会使恢复报完整性错误。
+
+#### 本地验证
+
+私有续接简化后，单元 2a 的 9 个文件 88 通过，第 1 步的 9 个文件 315 通过、14 项因缺少可选 Memory SDK 跳过，合计 0 失败。测试核对公开对象和私有对象的数量、原始字符串字节、跨目标回放隔离，以及公开读路径访问的对象类型。4 个改动的 Python 文件均通过 Ruff、格式和 mypy 检查。联跑记录为 `.local-test-evidence/2026-12-09/private-continuation/tests.xml`，SHA-256 为 `eeb27a49125256a6c7c4775eed535d17525bd6be145d87b6aac192628058013c`。
+
+子工作流完成后，父 ReAct Run 可从 v1 公开回复快照续接工具批次。恢复器按检查点版本和完整字段集选择解码路径，缺少观测的思考记为 `unavailable`，引用型快照仍校验内容对象和摘要。`engine_turn_id` 随 SDK 调用协调器进入逻辑账。H16 原用例验证父 Run 完成、最终 provider 调用一次、子完成消息只追加一次。
+
+联合回归覆盖 18 个文件，2a 组 91 通过，第 1 步组 315 通过、14 跳过，合计 0 失败。14 项跳过均来自 `test_context_use_durable.py` 对可选包 `simple_harness_memory` 的依赖。3 个本次改动的 Python 文件通过 Ruff、格式和 mypy 检查。原始结果位于 `.local-test-evidence/2026-12-09/react-child-resume/tests.xml`，SHA-256 为 `0deb1e15bebc271267c3bb52f65baaaba680d7d72ef2cc764dafcb94d076ee70`。[联合回归清单](../../../plans/2026-12-09-agent-audit-export/00-PLAN.md#五分步实施)
+
+回复去重复核运行单元 2a 首轮验收的 9 个文件，共 90 项通过，0 失败、0 跳过。单次成功后的 SQL 查询核对逻辑与物理记录的两枚引用以及正文、思考原始字节出现次数。结构化回放覆盖别名、签名、密文及扩展字段；BaseAgent 第二轮通过 OpenAI 适配器发给 HTTP 测试传输层的思考值与首轮原值逐字节一致。ReAct 检查点与逻辑回复的引用快照一致。强制缺失 blob、替换同类引用或中断结算事务均有覆盖。宿主读回复和核对操作摘要的两种调用方式均通过。24 个改动 Python 文件通过 Ruff、格式检查及限定文件的 mypy，17 个生产文件另通过默认导入模式的 mypy。预算缓存测试夹具已改用标准成功回复，本轮 pytest 仍限定在原 9 个文件。
+
+去重复核证据位于仓库根目录 `.local-test-evidence/2026-12-09/provider-response-dedup/`。
+
+| 文件 | SHA-256 |
+|---|---|
+| `format.txt` | `19c2e88957b1c3c58a4a7ed24fc196278e5a0541d48dc9f317a488583e59f74e` |
+| `mypy-source.txt` | `59cc4d21606d1f60735af82101c6094ef4d27a1054cb5061988711c9db04c37e` |
+| `mypy.txt` | `fa935e779fe5886f2480e415c7e46616bdedad407f9da1cca28e7d341d95f4d7` |
+| `pytest.txt` | `be38c3af3f33e8acf0750d705b8a6ea16674833ae2411fce25cee601e3bf60e0` |
+| `ruff.txt` | `82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18` |
+
+首轮验收的建表测试在单元 1 基点按预期失败。该轮定向 9 个 pytest 文件、77 项通过，0 失败、0 跳过。HTTP/1.1 客户端与服务端通过已连接的本地套接字交互，服务端收到请求时由独立 SQLite 连接验证起始行。BaseAgent 与原生 ARP 测试另核对真实回合归属和装饰器去重。额外运行 `tests/providers/test_thinking_mode.py` 验证关思考模式下返回的可读思考仍持久化；新增 `test_audit_redaction.py` 验证共享规则。35 个改动 Python 文件通过 Ruff 检查、格式检查和限定文件的 mypy，25 个改动生产文件另通过默认导入模式 mypy。[实施计划与单元 2a 测试清单](../../../plans/2026-12-09-agent-audit-export/00-PLAN.md)
+
+证据位于仓库根目录 `.local-test-evidence/2026-12-09/provider-attempts/`。
+
+| 文件 | SHA-256 |
+|---|---|
+| `format.txt` | `3e8c2dbca935b383c59c039636d312f0fa02f46e79ad8aca0b66c972c27bad86` |
+| `mypy-source.txt` | `521e53066a363ec69a3862127d20de642114463485e6923ba593c38250537f8d` |
+| `mypy.txt` | `32c1f154f636757bc9df6843701b18b495673a7cf2e0f68b592d2055d6ae6c07` |
+| `pytest.txt` | `668a575474fb29afd183e49a633b431ee8dc774a9f8292ed8595b85398cfcffd` |
+| `ruff.txt` | `82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18` |
+
 最后更新：2026-12-09（`sdk/audit-export` 工作区源码，审计导出单元 1）。
 
 - Host 数据根格式 v1，代次为首次初始化后持久化的 UUID。基础执行 schema 为 v12，原生 ARP 在事务中启用专用表后为 v13。未标记的非空目录、错误代次格式及旧执行库均明确要求新根。
 - `provider_invocations.request_ref` 外键指向 `request_envelopes`。信封含格式版本、协议、投影、执行库域、语义指纹、标量、参数和元数据引用、工具 schema 引用，以及有序的角色、原位置和完整消息引用。逻辑请求的模型由原有调用目标提供，wire body 自带的模型保存在对应信封标量中。
-- `request_objects` 按类型、编码版本和规范 JSON 字节寻址。对象不超过 65,536 字节内联，较大对象在同卷写临时文件、验证、同步并原子发布到 `content/<域>/<前两位>/<摘要>`，随后提交数据库引用。重复消息保留每个位置，原样和已处理投影可在同域内复用相同内容。实际 wire 采集、脱敏生产链与公开读取属于后续单元。
+- `request_objects` 按类型、编码版本和规范 JSON 字节寻址。对象不超过 65,536 字节内联，较大对象在同卷写临时文件、验证、同步并原子发布到 `content/<域>/<前两位>/<摘要>`，随后提交数据库引用。重复消息保留每个位置，原样和已处理投影可在同域内复用相同内容。此项为单元 1 的验证边界。
 - checkpoint 在 invocation claim 前保存 `provider_request_ref` 和 `provider_request_fingerprint`。恢复与授权检查校验引用；同一 `(run_id, request_id)` 只认相同的调用身份与原请求。重建后按既有规范字节重算 SHA-256。预算只取标量，Assurance 与 Host 的 frozen JSON 属性共用请求重建器。
 - 验证场景 `request-envelope`：新文件红测 3 失败；最终计划内九文件 319 通过、0 失败、14 跳过（可选 Memory SDK）。覆盖实际 Host 的任务池与 Session 聊天池、大对象落盘失败后重试、重复消息和私有 replay 原值往返、子进程在 claim 前退出后仅派发一次、同键漂移、内容损坏、宿主 checkpoint 端口返回错误请求时拒绝出站。额外定向 `tests/agents/arp/test_arp_schema_v11.py` 7 通过，验证新 schema 启用、重开和部分建表回滚。40 个改动 Python 文件的 Ruff 静态及格式检查通过，29 个改动包源码文件通过 mypy。
 

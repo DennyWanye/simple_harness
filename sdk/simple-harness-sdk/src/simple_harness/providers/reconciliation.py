@@ -105,7 +105,7 @@ class ProviderAccountingIdentity:
             record.target_digest,
             record.estimator_digest,
             sha256(
-                canonical_json(thaw_json(cast(FrozenJsonValue, record.response_json))).encode()
+                canonical_json(thaw_json(cast(FrozenJsonValue, record.response_snapshot))).encode()
             ).hexdigest(),
             record.state.value,
             record.version,

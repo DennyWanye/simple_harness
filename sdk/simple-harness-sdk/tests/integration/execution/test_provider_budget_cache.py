@@ -14,9 +14,10 @@ from simple_harness.execution.provider_invocations import (
     ProviderInvocationRecord,
     provider_invocation_id,
     provider_request_fingerprint,
+    provider_response_json,
 )
 from simple_harness.execution.sqlite import Database, SqliteExecutionUnitOfWork
-from simple_harness.providers import ProviderRequest, ProviderTarget
+from simple_harness.providers import ProviderRequest, ProviderResponse, ProviderTarget
 
 RUN = RunId("run-1")
 
@@ -80,7 +81,9 @@ def _settle_known(uow, record: ProviderInvocationRecord, micros: int) -> Provide
     charge = BudgetCharge(BudgetChargeKind.TRUSTED_USAGE, micros, "price-v1")
     return uow.settle_provider_invocation(
         record.settle_succeeded(
-            response_json={"text": "ok"},
+            response_json=provider_response_json(
+                ProviderResponse(record.request_id, Message(MessageRole.ASSISTANT, "ok"))
+            ),
             usage_json={
                 "usage": {"input_tokens": 1, "output_tokens": 1},
                 "budget": charge.to_json(),
@@ -148,7 +151,9 @@ def test_a_changed_row_is_decoded_again_and_a_row_awaiting_accounting_every_time
     handed = _handed_off(uow, lease, 2)
     pending = uow.settle_provider_invocation(
         handed.settle_succeeded(
-            response_json={"text": "ok"},
+            response_json=provider_response_json(
+                ProviderResponse(handed.request_id, Message(MessageRole.ASSISTANT, "ok"))
+            ),
             usage_json={"usage": None, "budget": BudgetCharge.unknown().to_json()},
             at=31.0,
             expected_version=handed.version,

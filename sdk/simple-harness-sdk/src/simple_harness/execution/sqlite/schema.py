@@ -81,6 +81,56 @@ def fresh_descriptor() -> Migration:
 ALTER TABLE provider_invocations DROP COLUMN request_json;
 ALTER TABLE provider_invocations ADD COLUMN request_ref TEXT NOT NULL
     REFERENCES request_envelopes(request_ref);
+ALTER TABLE provider_invocations ADD COLUMN content_ref TEXT
+    GENERATED ALWAYS AS (json_extract(response_json, '$.content_ref')) VIRTUAL
+    REFERENCES request_objects(object_ref)
+    CHECK(response_json IS NULL OR content_ref IS NOT NULL);
+ALTER TABLE provider_invocations ADD COLUMN reasoning_ref TEXT
+    GENERATED ALWAYS AS (json_extract(response_json, '$.reasoning_ref')) VIRTUAL
+    REFERENCES request_objects(object_ref)
+    CHECK(response_json IS NULL OR reasoning_ref IS NOT NULL);
+ALTER TABLE provider_invocations ADD COLUMN private_continuation_ref TEXT
+    GENERATED ALWAYS AS (json_extract(response_json, '$.private_continuation_ref')) VIRTUAL
+    REFERENCES request_objects(object_ref)
+    CHECK((private_continuation_ref IS NOT NULL) =
+          (json_extract(response_json, '$.continuation.schema_version') IS 2));
+ALTER TABLE provider_invocations ADD COLUMN public_response_hash TEXT
+    GENERATED ALWAYS AS (json_extract(response_json, '$.public_response_hash')) VIRTUAL
+    CHECK(response_json IS NULL OR (public_response_hash IS NOT NULL
+                                    AND length(public_response_hash) = 64));
+ALTER TABLE provider_invocations ADD COLUMN engine_turn_id TEXT;
+CREATE INDEX provider_invocations_engine_turn_idx ON provider_invocations(engine_turn_id)
+    WHERE engine_turn_id IS NOT NULL;
+CREATE TABLE provider_attempts (
+    attempt_id INTEGER PRIMARY KEY,
+    invocation_id TEXT NOT NULL REFERENCES provider_invocations(invocation_id) ON DELETE CASCADE,
+    handoff_attempt INTEGER NOT NULL CHECK(handoff_attempt >= 1),
+    physical_ordinal INTEGER NOT NULL CHECK(physical_ordinal >= 1),
+    visibility TEXT NOT NULL CHECK(visibility IN ('wire', 'sdk_boundary')),
+    target_json TEXT NOT NULL CHECK(json_valid(target_json)),
+    requested_model TEXT,
+    reported_model TEXT,
+    provider_request_id TEXT,
+    started_at REAL NOT NULL,
+    finished_at REAL,
+    status TEXT NOT NULL CHECK(status IN ('started', 'succeeded', 'failed')),
+    retry_of INTEGER REFERENCES provider_attempts(attempt_id) ON DELETE SET NULL,
+    fallback_from INTEGER REFERENCES provider_attempts(attempt_id) ON DELETE SET NULL,
+    wire_request_ref TEXT REFERENCES request_envelopes(request_ref),
+    sdk_request_ref TEXT REFERENCES request_envelopes(request_ref),
+    redaction_rules_json TEXT
+        CHECK(redaction_rules_json IS NULL OR json_valid(redaction_rules_json)),
+    usage_json TEXT CHECK(usage_json IS NULL OR json_valid(usage_json)),
+    finish_reason TEXT,
+    content_ref TEXT REFERENCES request_objects(object_ref),
+    reasoning_ref TEXT REFERENCES request_objects(object_ref),
+    error_ref TEXT REFERENCES request_objects(object_ref),
+    UNIQUE(invocation_id, handoff_attempt, physical_ordinal),
+    CHECK((status = 'started') = (finished_at IS NULL)),
+    CHECK(status != 'failed' OR error_ref IS NOT NULL),
+    CHECK(status != 'started' OR error_ref IS NULL),
+    CHECK((visibility = 'wire') = (wire_request_ref IS NOT NULL))
+) STRICT;
 """
     )
     return Migration(SCHEMA_VERSION, "0012_fresh", sql, hashlib.sha256(sql.encode()).hexdigest())

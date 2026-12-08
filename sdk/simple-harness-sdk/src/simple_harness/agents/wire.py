@@ -20,13 +20,17 @@ import sqlite3
 from dataclasses import replace
 
 from simple_harness.contracts import JsonValue, Message, MessageRole
+from simple_harness.execution.response_objects import read_replay_continuation
+from simple_harness.execution.sqlite.database import Database
 from simple_harness.providers import ProviderRequest, ProviderResponse
+from simple_harness.providers.attempts import invoke_provider
 from simple_harness.providers.base import (
     PROVIDER_REASONING_KEY,
     ProviderContinuationCapability,
     ProviderContinuationMode,
 )
 from simple_harness.providers.errors import ProviderProtocolError
+from simple_harness.providers.reasoning import REPLAY_FIELDS_KEY, REPLAY_TARGET_KEY
 
 PROVIDER_TOOL_CALLS_KEY = "provider_tool_calls"
 REQUEST_ID_MARKER = ":provider-turn:"
@@ -47,35 +51,44 @@ def replays_reasoning(provider: object) -> bool:
     return continuation_capability_of(provider).mode is ProviderContinuationMode.REASONING_REPLAY
 
 
-def _ledger_reasoning(connection: sqlite3.Connection, run_id: str) -> dict[int, str]:
-    """Private reasoning of each succeeded provider turn of the run, by turn ordinal.
-
-    Read from the durable response's private continuation (schema 2, REASONING_REPLAY);
-    never from Context, which holds public content only."""
-
-    reasoning: dict[int, str] = {}
+def _ledger_reasoning(
+    database: Database, run_id: str, messages: tuple[Message, ...]
+) -> dict[int, dict[str, str]]:
+    """只解引用本次实际入选、且需要补充续接材料的助手消息。"""
     prefix = run_id + REQUEST_ID_MARKER
-    for request_id, response_json in connection.execute(
-        "SELECT request_id, response_json FROM provider_invocations"
-        " WHERE run_id=? AND state='succeeded' AND response_json IS NOT NULL"
-        " ORDER BY settled_at, invocation_id",
-        (run_id,),
+    wanted = {
+        f"{prefix}{ordinal}": ordinal
+        for message in messages
+        if message.role is MessageRole.ASSISTANT
+        and PROVIDER_REASONING_KEY not in message.metadata
+        and type(ordinal := message.metadata.get("provider_turn_ordinal")) is int
+    }
+    reasoning: dict[int, dict[str, str]] = {}
+    if not wanted:
+        return reasoning
+    for request_id, response_json in database.connection.execute(
+        "SELECT request_id, response_json FROM provider_invocations WHERE run_id=?"
+        " AND request_id IN (SELECT value FROM json_each(?))"
+        " AND state='succeeded' AND response_json IS NOT NULL",
+        (run_id, json.dumps(list(wanted))),
     ):
-        request_id = str(request_id)
-        if not request_id.startswith(prefix) or not request_id[len(prefix) :].isdigit():
-            continue
-        try:
-            continuation = json.loads(str(response_json)).get("continuation") or {}
-        except (TypeError, ValueError, AttributeError):
-            continue
-        text = continuation.get("reasoning_content") if isinstance(continuation, dict) else None
-        if isinstance(text, str):
-            reasoning[int(request_id[len(prefix) :])] = text
+        continuation = read_replay_continuation(database, json.loads(response_json))
+        fields = {
+            key: continuation[name]
+            for name, key in (
+                ("reasoning_content", PROVIDER_REASONING_KEY),
+                ("replay_fields", REPLAY_FIELDS_KEY),
+                ("replay_target", REPLAY_TARGET_KEY),
+            )
+            if isinstance(continuation.get(name), str)
+        }
+        if fields:
+            reasoning[wanted[request_id]] = fields
     return reasoning
 
 
 def restore_reasoning(
-    messages: tuple[Message, ...], reasoning: dict[int, str]
+    messages: tuple[Message, ...], reasoning: dict[int, str] | dict[int, dict[str, str]]
 ) -> tuple[Message, ...]:
     """Attach each assistant message's own earlier reasoning to a wire copy.
 
@@ -90,7 +103,7 @@ def restore_reasoning(
     for message in messages:
         if message.role is MessageRole.ASSISTANT and PROVIDER_REASONING_KEY not in message.metadata:
             stamped = message.metadata.get("provider_turn_ordinal")
-            text = (
+            fields = (
                 reasoning.get(stamped, "")
                 if isinstance(stamped, int) and not isinstance(stamped, bool)
                 else ""
@@ -100,7 +113,10 @@ def restore_reasoning(
                 message.content,
                 name=message.name,
                 call_id=message.call_id,
-                metadata={**dict(message.metadata), PROVIDER_REASONING_KEY: text},
+                metadata={
+                    **dict(message.metadata),
+                    **({PROVIDER_REASONING_KEY: fields} if isinstance(fields, str) else fields),
+                },
             )
         restored.append(message)
     return tuple(restored)
@@ -108,7 +124,7 @@ def restore_reasoning(
 
 def restore_wire_messages(
     messages: tuple[Message, ...],
-    connection: sqlite3.Connection,
+    database: Database,
     run_id: str,
     *,
     replay_reasoning: bool,
@@ -117,9 +133,9 @@ def restore_wire_messages(
     while the turn ordinal stamps are still present, then the issued tool calls."""
 
     if replay_reasoning and any(m.role is MessageRole.ASSISTANT for m in messages):
-        messages = restore_reasoning(messages, _ledger_reasoning(connection, run_id))
+        messages = restore_reasoning(messages, _ledger_reasoning(database, run_id, messages))
     if any(m.role is MessageRole.TOOL for m in messages):
-        return restore_tool_calls(messages, _ledger_groups(connection, run_id))
+        return restore_tool_calls(messages, _ledger_groups(database.connection, run_id))
     return messages, 0
 
 
@@ -242,6 +258,8 @@ def _is_empty_final(response: ProviderResponse) -> bool:
 class AgentProviderWire:
     """Consumer ``ProviderPort`` decorator used by ``assemble_runtime``."""
 
+    manages_provider_attempts = True
+
     def __init__(  # type: ignore[no-untyped-def]
         self,
         inner,
@@ -261,6 +279,10 @@ class AgentProviderWire:
         self.last_request: ProviderRequest | None = None
         self.in_flight = 0
         self.max_in_flight = 0
+
+    @property
+    def audit_redactor(self):
+        return getattr(self._inner, "audit_redactor", None)
 
     @property
     def deployment_capacity(self):
@@ -283,7 +305,7 @@ class AgentProviderWire:
         ):
             messages, fallbacks = restore_wire_messages(
                 tuple(request.messages),
-                self._database.connection,
+                self._database,
                 run_id,
                 replay_reasoning=self._replay_reasoning,
             )
@@ -327,7 +349,7 @@ class AgentProviderWire:
         self.in_flight += 1
         self.max_in_flight = max(self.max_in_flight, self.in_flight)
         try:
-            return await self._inner.invoke(request, cancel=cancel)
+            return await invoke_provider(self._inner, request, cancel=cancel)
         finally:
             self.in_flight -= 1
 

@@ -151,7 +151,7 @@ def test_claim_host_projection_and_replay_drift(tmp_path):
             run_id=run.value, owner_id="o", namespace="runtime.kernel", now=2, lease_ttl_seconds=100
         )
 
-        def claim(request):
+        def claim(request, engine_turn_id="engine-turn"):
             record = ProviderInvocationRecord.claimed(
                 invocation_id=provider_invocation_id(run, request.request_id),
                 run_id=run,
@@ -163,6 +163,7 @@ def test_claim_host_projection_and_replay_drift(tmp_path):
                 estimator_digest=None,
                 reservation=BudgetCharge.unknown(),
                 claimed_at=3,
+                engine_turn_id=engine_turn_id,
             )
             return uow.claim_provider_invocation(
                 record, execution_lease=lease, budget_policy=BudgetPolicy(refuse_on_unknown=False)
@@ -203,6 +204,7 @@ def test_claim_host_projection_and_replay_drift(tmp_path):
             expected_version=handed.version,
         )
         parent = uow.read_provider_invocation(record.invocation_id)
+        assert parent.engine_turn_id == "engine-turn"
         assert parent.state.value == "succeeded" and parent.version == 3
         assert parent.response_json is not None and parent.request_json is not None
         call = provider_response_from_json(thaw_json(parent.response_json)).tool_calls[0]
@@ -212,6 +214,8 @@ def test_claim_host_projection_and_replay_drift(tmp_path):
         )
         assert provider_request_fingerprint(reconstructed) == parent.request_fingerprint
         assert claim(request).invocation_id == record.invocation_id
+        with pytest.raises(ProviderInvocationConflictError):
+            claim(request, engine_turn_id="other-turn")
         with pytest.raises(ProviderInvocationConflictError):
             claim(request_for("changed"))
         # 主键和指纹仍然匹配时，重放也必须检查已提交的正文。
@@ -440,3 +444,19 @@ def test_host_task_and_session_pools_bind_content_to_the_same_new_root(tmp_path)
             await host.close()
 
     asyncio.run(case())
+
+
+def test_existing_large_object_write_never_reads_blob(tmp_path, monkeypatch):
+    from simple_harness.execution import content_store
+
+    value = "历史消息" * 65536
+    with Database.open(tmp_path / "execution.db") as db:
+        with db.transaction():
+            expected = content_store.put_object(db, "message", value)
+
+        def unexpected_read(*args):
+            pytest.fail("复用大对象时重新读取了文件")
+
+        with db.transaction():
+            monkeypatch.setattr(content_store, "_read_blob", unexpected_read)
+            assert content_store.put_object(db, "message", value) == expected

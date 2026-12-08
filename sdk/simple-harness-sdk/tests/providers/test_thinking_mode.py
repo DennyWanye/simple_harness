@@ -1,13 +1,7 @@
 # SPDX-FileCopyrightText: 2026 DennyWanye
 # SPDX-License-Identifier: Apache-2.0
 
-"""Thinking mode on the OpenAI-compatible adapter (user decision 2026-09-24: support both).
-
-Enabled: the switch is sent, the returned reasoning is kept privately on the response and
-replayed from assistant metadata; disabled: the switch is sent and reasoning is dropped;
-None: the legacy request, unchanged.  The mode is part of the target identity and the
-counted payload, and selects the continuation capability.
-"""
+"""思考开关、可读思考持久化与同一提供方私有回放。"""
 
 from __future__ import annotations
 
@@ -16,6 +10,7 @@ import json
 
 import httpx
 import pytest
+
 from simple_harness.contracts import Message, MessageRole, RequestId
 from simple_harness.providers import OpenAICompatibleProvider, ProviderRequest, Secret
 from simple_harness.providers.base import PROVIDER_REASONING_KEY, ProviderContinuationMode
@@ -80,7 +75,7 @@ def test_the_switch_is_sent_counted_and_part_of_the_identity() -> None:
     asyncio.run(exercise())
 
 
-def test_reasoning_is_kept_privately_only_when_replayed() -> None:
+def test_display_reasoning_always_available_and_raw_value_only_when_replayed() -> None:
     async def exercise() -> None:
         async with httpx.AsyncClient() as client:
             request = ProviderRequest(
@@ -90,7 +85,8 @@ def test_reasoning_is_kept_privately_only_when_replayed() -> None:
                 parsed = _provider(client, thinking=mode)._parse_response(
                     request, _response("先想一想"), httpx.Response(200)
                 )
-                assert parsed.reasoning_content == expected
+                assert parsed.reasoning_content == "先想一想"
+                assert parsed.private_reasoning_content == expected
                 assert (
                     parsed.message.content == "ok" and dict(parsed.message.metadata) == {}
                 )  # never public

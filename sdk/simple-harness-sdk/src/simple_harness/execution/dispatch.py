@@ -42,12 +42,19 @@ from simple_harness.providers import (
     ProviderRequestRejectedError,
     ProviderResponse,
     ProviderServerError,
+    ProviderTarget,
     ProviderUsage,
+)
+from simple_harness.providers.attempts import (
+    ResponseProjectionError,
+    bind_attempt_writer,
+    invoke_provider,
 )
 from simple_harness.providers.base import (
     ProviderContinuationCapability,
     ProviderContinuationMode,
 )
+from simple_harness.providers.reasoning import project_response
 
 from .budget import (
     BudgetCharge,
@@ -84,6 +91,10 @@ class ProviderInvocationUnitOfWork(Protocol):
     def store_provider_request(self, request: ProviderRequest) -> str: ...
     def read_provider_request(self, ref: str, fingerprint: str) -> dict[str, JsonValue]: ...
 
+    def read_provider_response_snapshot(
+        self, stored: dict[str, JsonValue]
+    ) -> dict[str, JsonValue]: ...
+
     def claim_provider_invocation(
         self,
         record: ProviderInvocationRecord,
@@ -94,6 +105,10 @@ class ProviderInvocationUnitOfWork(Protocol):
     ) -> ProviderInvocationRecord: ...
 
     def read_provider_invocation(self, invocation_id: str) -> ProviderInvocationRecord | None: ...
+
+    def latest_attempt_target(
+        self, invocation_id: str, handoff_attempt: int
+    ) -> ProviderTarget | None: ...
 
     def prepare_provider_context_use(self, attempt, *, execution_lease, now, retry=False): ...
     def read_provider_context_use_grant(self, invocation_id, handoff_ordinal): ...
@@ -384,6 +399,7 @@ class ProviderInvocationCoordinator:
         *,
         execution_lease: ExecutionLease,
         context_use=None,
+        engine_turn_id: str | None = None,
     ) -> ProviderInvocationRecord:
 
         with runtime_operation(
@@ -399,6 +415,7 @@ class ProviderInvocationCoordinator:
                 execution_lease=execution_lease,
                 binding=self.resolve(run_id),
                 context_use=context_use,
+                engine_turn_id=engine_turn_id,
             )
 
     async def _prepare_claim_with_binding(
@@ -409,6 +426,7 @@ class ProviderInvocationCoordinator:
         execution_lease: ExecutionLease,
         binding: ProviderBinding,
         context_use=None,
+        engine_turn_id: str | None = None,
     ) -> ProviderInvocationRecord:
         if execution_lease.run_id != run_id.value or execution_lease.namespace != "runtime.kernel":
             raise ProviderInvocationConflictError(
@@ -427,6 +445,7 @@ class ProviderInvocationCoordinator:
             run_id=run_id,
             request_id=request.request_id,
             request_fingerprint=fingerprint,
+            engine_turn_id=engine_turn_id,
             target=binding.provider.target,
             estimator_snapshot=(
                 None if binding.estimator is None else binding.estimator.snapshot_json()
@@ -467,6 +486,7 @@ class ProviderInvocationCoordinator:
         if (
             claimed.run_id != run_id
             or claimed.request_id != request.request_id
+            or claimed.engine_turn_id != engine_turn_id
             or claimed.request_ref != record.request_ref
             or claimed.request_fingerprint != fingerprint
             or claimed.target != binding.provider.target
@@ -553,6 +573,7 @@ class ProviderInvocationCoordinator:
         execution_lease: ExecutionLease,
         workflow_lease: WorkflowLease | None = None,
         context_use=None,
+        engine_turn_id: str | None = None,
     ) -> ProviderResponse:
         if execution_lease.run_id != run_id.value or execution_lease.namespace != "runtime.kernel":
             raise ProviderInvocationConflictError(
@@ -573,14 +594,16 @@ class ProviderInvocationCoordinator:
                 execution_lease=execution_lease,
                 binding=binding,
                 context_use=context_use,
+                engine_turn_id=engine_turn_id,
             )
             receipt["invocation"] = record.invocation_id
             receipt["version"] = record.version
         if record.state is ProviderInvocationState.SUCCEEDED:
-            if record.response_json is None:
+            if record.response_snapshot is None:
                 raise ProviderInvocationUnknownError(record)
             return provider_response_from_json(
-                thaw_json(cast(FrozenJsonValue, record.response_json)),
+                thaw_json(cast(FrozenJsonValue, record.response_snapshot)),
+                read_objects=self._uow.read_provider_response_snapshot,
                 expected_capability=binding.continuation_capability,
             )
         if record.state is ProviderInvocationState.FAILED:
@@ -682,8 +705,21 @@ class ProviderInvocationCoordinator:
                 raise
             self._emit_attempt(handed_off, outcome=Outcome.STARTED)
 
+            projection_error = None
             try:
-                response = await binding.provider.invoke(wire_request, cancel=cancel)
+                with bind_attempt_writer(
+                    self._uow,
+                    binding.provider.target,
+                    handed_off.run_id.value,
+                    handed_off.invocation_id,
+                    handed_off.handoff_attempt,
+                    self._clock,
+                    getattr(binding.provider, "audit_redactor", None),
+                ):
+                    response = await invoke_provider(binding.provider, wire_request, cancel=cancel)
+            except ResponseProjectionError as exc:
+                response = exc.response
+                projection_error = exc
             except _DEFINITE_PROVIDER_FAILURES as exc:
                 failed = handed_off.settle_failed(
                     error_code=str(exc.code),
@@ -745,6 +781,8 @@ class ProviderInvocationCoordinator:
                 "budget": charge.to_json(),
             }
             try:
+                if projection_error is not None:
+                    raise ValueError("provider response cannot be projected") from projection_error
                 durable_response = provider_response_json(
                     response, capability=binding.continuation_capability
                 )
@@ -773,7 +811,8 @@ class ProviderInvocationCoordinator:
                 current = self._uow.read_provider_invocation(record.invocation_id)
                 if current is not None and current.state is ProviderInvocationState.SUCCEEDED:
                     return provider_response_from_json(
-                        thaw_json(cast(FrozenJsonValue, current.response_json)),
+                        thaw_json(cast(FrozenJsonValue, current.response_snapshot)),
+                        read_objects=self._uow.read_provider_response_snapshot,
                         expected_capability=binding.continuation_capability,
                     )
                 if current is not None and current.state is ProviderInvocationState.HANDED_OFF:
@@ -934,6 +973,17 @@ class ProviderInvocationCoordinator:
                     raise ProviderInvocationConflictError(
                         "Reconciled Provider response belongs to another request."
                     )
+                binding = self.resolve(record.run_id)
+                # 核对返回可能来自备用，回放材料仍绑定到原交接最后一次实际出站。
+                target = self._uow.latest_attempt_target(
+                    record.invocation_id, record.handoff_attempt
+                )
+                response = project_response(
+                    response,
+                    capability=binding.continuation_capability,
+                    target=target or record.target,
+                    redactor=getattr(binding.provider, "audit_redactor", None),
+                )
                 charge = self._response_charge_for_record(response, record)
                 usage_json = {
                     "usage": (
@@ -952,7 +1002,7 @@ class ProviderInvocationCoordinator:
                     outcome=ResolutionOutcome.COMPLETED,
                     response_json=provider_response_json(
                         response,
-                        capability=self.resolve(record.run_id).continuation_capability,
+                        capability=binding.continuation_capability,
                     ),
                     usage_json=usage_json,
                     budget_charge=charge,

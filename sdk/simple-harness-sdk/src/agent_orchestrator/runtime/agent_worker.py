@@ -200,7 +200,7 @@ class AgentBridge:
 
         models: set[str] = set()
         for record in self._runtime.uow.list_provider_invocations(RunId(agent_id)):
-            response = record.response_json
+            response = record.response_snapshot
             if isinstance(response, Mapping) and isinstance(response.get("model"), str):
                 models.add(str(response["model"]))
         return models
