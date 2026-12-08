@@ -12,10 +12,27 @@ import re
 import sqlite3
 import stat
 import tempfile
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Protocol
 
 from simple_harness.contracts import JsonValue, canonical_json
+
+_blob_observer: ContextVar[Callable[[Path], None] | None] = ContextVar(
+    "audit_blob_observer", default=None
+)
+
+
+@contextmanager
+def observe_blob_reads(observer: Callable[[Path], None]) -> Iterator[None]:
+    """让只读投影记住实际读取的外置对象，包括请求信封内间接引用的对象。"""
+    token = _blob_observer.set(observer)
+    try:
+        yield
+    finally:
+        _blob_observer.reset(token)
 
 
 class ContentDatabase(Protocol):
@@ -142,7 +159,11 @@ def _object_bytes(database: ContentDatabase, row: sqlite3.Row, kind: str, ref: s
     size = row["byte_length"]
     data = row["inline_bytes"]
     if data is None:
-        data = _read_blob(_blob_path(database, ref), size)
+        path = _blob_path(database, ref)
+        observer = _blob_observer.get()
+        if observer is not None:
+            observer(path)
+        data = _read_blob(path, size)
     if len(data) != size or _digest(kind, data) != ref:
         raise RequestIntegrityError()
     return data

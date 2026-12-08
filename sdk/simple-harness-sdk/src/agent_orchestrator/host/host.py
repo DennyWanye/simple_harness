@@ -27,7 +27,9 @@ import time
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path, PurePosixPath
+from threading import Lock
 from typing import TYPE_CHECKING, Any, cast
+from weakref import WeakValueDictionary
 
 import httpx
 
@@ -35,6 +37,8 @@ from simple_harness.execution.provider_admission import LocalProviderAdmission
 from simple_harness.providers.redaction import SecretRedactor
 
 if TYPE_CHECKING:
+    from ._audit_reader import Reader
+    from .audit import AuditReader
     from .session import Session, SessionPolicy
 
 from ..api import facade, policies
@@ -437,6 +441,9 @@ class OrchestrationHost:
         self._last_watermark: Any = None
         self._driver: asyncio.Task[None] | None = None
         self._sessions: dict[str, Any] = {}
+        self._audit_readers: WeakValueDictionary[str, Reader] = WeakValueDictionary()
+        self._audit_reader_lock = Lock()
+        self._last_audit_reader: Reader | None = None
         self._session_open_lock = asyncio.Lock()
 
         def notify_and_wake(payload: Mapping[str, Any]) -> None:
@@ -475,6 +482,18 @@ class OrchestrationHost:
         if self.state not in ("available", "quarantined"):
             raise HostUnavailable(self.reason or "编排宿主没有启动")
         return self
+
+    def audit(self, *, session_id: str) -> AuditReader:
+        from ._audit_reader import Reader
+
+        with self._audit_reader_lock:
+            reader = self._audit_readers.get(session_id) if isinstance(session_id, str) else None
+            if reader is None:
+                reader = Reader(self, session_id)
+                self._audit_readers[session_id] = reader
+            # 连续的历史查询可直接用 host.audit(...).content(...)，调用方无需另存 reader。
+            self._last_audit_reader = reader
+            return reader
 
     async def open_session(
         self,

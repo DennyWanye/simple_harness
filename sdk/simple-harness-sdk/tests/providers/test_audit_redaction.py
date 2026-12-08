@@ -61,7 +61,10 @@ def test_error_body_preserves_public_bytes_and_handles_broken_input():
     malformed = '{"code":1, "token":"s3cret", "password":"unterminated'
     clean, rules = redactor.error_body(malformed)
     assert clean == '{"code":1, "token":"[REDACTED]", "password":"[REDACTED]"'
-    assert rules == {"/token": ["authentication_field"], "/password": ["authentication_field"]}
+    assert rules == {
+        "/token": ["authentication_field"],
+        "/password": ["authentication_field", "ambiguous_sensitive_tail"],
+    }
 
 
 def test_error_projection_retains_json_spelling_whitespace_and_duplicate_fields():
@@ -106,3 +109,50 @@ def test_a_shared_adapter_redacts_only_the_calling_hosts_deployment_secret():
         assert adapter.text(text) == "[REDACTED], first-credential, second-credential"
 
     asyncio.run(exercise())
+
+
+def test_invalid_auth_value_ends_at_its_delimiter_and_scan_continues():
+    value = """CFG = {"api_key": secret("hidden,argument", {"x": "also-hidden"}),
+    "token": other_value, "public": "kept"}
+def main(): return "sk-mustmask1234"
+"""
+    safe, paths = SecretRedactor().error_body(value)
+    assert '"public": "kept"' in safe and "def main(): return" in safe
+    assert not any(s in safe for s in ("hidden", "other_value", "sk-mustmask1234"))
+    assert paths["/api_key"] == paths["/token"] == ["authentication_field"]
+
+
+def test_long_unclosed_value_recovers_at_next_line():
+    value = '"password": ' + "z" * 100_000 + '\nnext public line ("sk-canary123456")'
+    safe, rules = SecretRedactor().error_body(value)
+    assert "next public line (" in safe
+    assert "zz" not in safe and "sk-canary123456" not in safe
+    assert "authentication_field" in rules["/password"]
+
+
+def test_cache_context_tracks_local_deployment_and_environment_secrets(monkeypatch):
+    redactor = SecretRedactor.from_secrets(extra=("instance-credential",))
+    monkeypatch.setenv("SH_APIKEY", "first-environment-value")
+    before = redactor.cache_fingerprint()
+    assert b"instance-credential" not in repr(before).encode()
+    assert before != SecretRedactor().cache_fingerprint()
+    with SecretRedactor.from_secrets(extra=("deployment-credential",)).deployment_scope():
+        assert redactor.cache_fingerprint() != before
+    assert redactor.cache_fingerprint() == before
+    monkeypatch.setenv("SH_APIKEY", "second-environment-value")
+    assert redactor.cache_fingerprint() != before
+
+
+def test_unclosed_single_line_value_reports_uncertain_tail():
+    body = 'sample {"api_key": nested("do not disclose", ... def main()'
+    safe, findings = SecretRedactor().error_body(body)
+    assert "do not disclose" not in safe
+    assert "def main()" in safe or "ambiguous_sensitive_tail" in findings["/api_key"]
+
+
+def test_public_text_masks_literal_echo_of_credential_and_keeps_suffix():
+    source = 'cfg = {"password": "short-local-key"}\nprint("short-local-key")\ndef main(): pass'
+    safe, rules = SecretRedactor().text_with_rules(source, credential_fields=True)
+    assert safe == 'cfg = {"password": "[REDACTED]"}\nprint("[REDACTED]")\ndef main(): pass'
+    assert "authentication_field" in rules
+    assert SecretRedactor().text_with_rules(safe, credential_fields=True)[0] == safe

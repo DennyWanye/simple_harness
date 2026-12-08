@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -16,6 +17,7 @@ from typing import Any
 from .base import Secret
 
 REDACTED = "[REDACTED]"
+_CACHE_KEY = os.urandom(16)
 _deployment_values: ContextVar[tuple[str, ...]] = ContextVar(
     "provider_deployment_secrets", default=()
 )
@@ -78,6 +80,34 @@ OPAQUE_TYPES = frozenset(
 _JSON_KEY = re.compile(r'"(?:[^"\\]|\\.)*"\s*:\s*')
 
 
+def _unparsed_value_end(text: str, start: int) -> tuple[int, bool]:
+    """找非 JSON 表达式的外层边界。引号、索引和调用内的逗号可能仍是凭据的一部分。"""
+    depth = 0
+    quote = ""
+    escaped = False
+    for index in range(start, len(text)):
+        char = text[index]
+        if quote:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == quote:
+                quote = ""
+        elif char in ("'", '"'):
+            quote = char
+        elif char in "([{":
+            depth += 1
+        elif char in ")]}":
+            if depth == 0:
+                return index, False
+            depth -= 1
+        elif depth == 0 and char in ",\r\n":
+            return index, False
+    # 直到 EOF 都没有找到结束边界。公开投影必须表明疑似值吞掉了余文。
+    return len(text), True
+
+
 def is_opaque_field(kind: object, key: str) -> bool:
     return key in _OPAQUE_FIELDS or (
         isinstance(kind, str)
@@ -125,6 +155,11 @@ class SecretRedactor:
     """凭据只随提供方实例持有，避免跨宿主串用部署密钥。"""
 
     _values: tuple[str, ...] = ()
+
+    def cache_fingerprint(self) -> bytes:
+        """给进程内缓存比较当前规则环境，缓存无需保留或暴露凭据。"""
+        values = (*self._values, *_deployment_values.get(), *environment_secrets())
+        return hashlib.blake2b(json.dumps(values).encode(), key=_CACHE_KEY, digest_size=32).digest()
 
     @classmethod
     def from_secrets(cls, *secrets: Secret, extra: Iterable[str] = ()) -> SecretRedactor:
@@ -249,7 +284,12 @@ class SecretRedactor:
             position = limit
         return result
 
-    def text_with_rules(self, value: str) -> tuple[str, tuple[str, ...]]:
+    def text_with_rules(
+        self, value: str, *, credential_fields: bool = False
+    ) -> tuple[str, tuple[str, ...]]:
+        if credential_fields and '"' in value and ":" in value:
+            clean, paths = self._mask_fields(value, mask_arguments=False)
+            return clean, tuple(dict.fromkeys(name for names in paths.values() for name in names))
         return self.text_parts_with_rules((value,))[0]
 
     def text(self, value: object) -> str:
@@ -348,33 +388,60 @@ class SecretRedactor:
             parsed = json.loads(text)
             return self._json_text(text, parsed, preserve_opaque=preserve_opaque)
         except (ValueError, RecursionError):
-            # 截断或语法错误仍可能含认证字段。只在值可解码时继续保留后文。
-            decoder = json.JSONDecoder()
-            parts: list[str] = []
-            end = 0
-            found: dict[str, list[str]] = {}
-            for match in _JSON_KEY.finditer(text):
-                if match.start() < end:
-                    continue
-                try:
-                    key = json.loads(match.group().rsplit(":", 1)[0])
-                except ValueError:
-                    continue
-                mode = _field_mode(None, key)
-                if mode not in {"authentication_field", "json_string"}:
-                    continue
-                parts.extend((text[end : match.end()], json.dumps(REDACTED)))
-                try:
-                    _, end = decoder.raw_decode(text, match.end())
-                except (ValueError, RecursionError):
-                    end = len(text)
-                found["/" + key] = [
-                    "authentication_field" if mode == "authentication_field" else "incomplete_json"
-                ]
-            cleaned, rules = self.text_with_rules("".join((*parts, text[end:])))
-            if rules:
-                found[""] = list(rules)
-            return cleaned, found
+            return self._mask_fields(text, mask_arguments=True)
+
+    def _mask_fields(self, text: str, *, mask_arguments: bool) -> tuple[str, dict[str, list[str]]]:
+        # 只在已识别的字段值上找边界，其他文本保留原先的逐段凭据匹配。
+        decoder = json.JSONDecoder()
+        parts: list[str] = []
+        literals: set[str] = set()
+        end = 0
+        found: dict[str, list[str]] = {}
+        for match in _JSON_KEY.finditer(text):
+            if match.start() < end:
+                continue
+            try:
+                key = json.loads(match.group().rsplit(":", 1)[0])
+            except ValueError:
+                continue
+            mode = _field_mode(None, key)
+            if mode != "authentication_field" and not (mask_arguments and mode == "json_string"):
+                continue
+            parts.extend((text[end : match.end()], json.dumps(REDACTED)))
+            start = match.end()
+            truncated = False
+            try:
+                literal, end = decoder.raw_decode(text, start)
+                # 有效的 JSON 前缀也可能是代码表达式的一部分，例如 "prefix" + variable。
+                following = end
+                while following < len(text) and text[following] in " \t":
+                    following += 1
+                if following < len(text) and text[following] not in ",)}]\r\n":
+                    end, truncated = _unparsed_value_end(text, start)
+                elif (
+                    mode == "authentication_field"
+                    and isinstance(literal, str)
+                    and literal != REDACTED
+                ):
+                    literals.add(literal)
+            except (ValueError, RecursionError):
+                end, truncated = _unparsed_value_end(text, start)
+            names = [
+                "authentication_field" if mode == "authentication_field" else "incomplete_json"
+            ]
+            if truncated:
+                names.append("ambiguous_sensitive_tail")
+            found["/" + key] = names
+        parts.append(text[end:])
+        # 关联字段里识别到的凭据也可能出现在后文。跳过刚插入的掩码，保证重复投影幂等。
+        rules: list[str] = []
+        with SecretRedactor.from_secrets(extra=literals).deployment_scope():
+            for index in range(0, len(parts), 2):
+                parts[index], applied = self.text_with_rules(parts[index])
+                rules.extend(applied)
+        if rules:
+            found[""] = list(dict.fromkeys(rules))
+        return "".join(parts), found
 
     def _json_text(
         self, text: str, parsed: Any, *, preserve_opaque: bool
@@ -405,7 +472,7 @@ class SecretRedactor:
                     clean, inner = self.error_body(raw, preserve_opaque=preserve_opaque)
                     findings.update({path + subpath: names for subpath, names in inner.items()})
                 else:
-                    clean, rules = self.text_with_rules(raw)
+                    clean, rules = self.text_with_rules(raw, credential_fields=True)
                     if rules:
                         findings[path] = list(rules)
                 if clean != raw:

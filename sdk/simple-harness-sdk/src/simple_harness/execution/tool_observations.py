@@ -101,6 +101,8 @@ def append_observation(
             "retryable": content.retryable,
         }
     clean, rules = SecretRedactor.from_inputs(content).value_with_rules(content, audit_text=True)
+    if any("ambiguous_sensitive_tail" in names for names in rules.values()):
+        completeness = "truncated"
     connection = database.connection
     # 结算或清空人工命令时与业务写入同进退，独立的片段则立即提交。
     with nullcontext() if connection.in_transaction else database.transaction():

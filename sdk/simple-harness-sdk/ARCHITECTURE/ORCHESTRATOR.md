@@ -1,6 +1,18 @@
-最后更新：2026-12-09（`sdk/audit-export` 工作区源码，审计导出单元 4）。
+最后更新：2026-12-09（`sdk/audit-export` 工作区源码，审计导出单元 5）。
 
-指定累计回归在 47 个文件中取得 902 通过、0 失败、14 项可选记忆 SDK 跳过。
+### 公开运行审计
+
+`session.audit` 和 `host.audit(session_id=...)` 返回同一会话的同一 reader 实例。打开历史账只按业务编号读取 SQLite 与已校验的内容对象。进程内页游标固定成员身份、跨库关系和每库高水位，翻页期间释放事务。没有可证明归属的独立 Run 拒绝访问。公开内容引用复核 scope 内的可达关系、确认长度和摘要；成功封口时，可证明来源的正文与思考片段按原偏移取回。来源损坏或缺失反馈在 `gaps` 中。
+
+1,114,142 字节的真实工具返回按 64 KiB 分 18 次读完，含首页共建图一次、投影和渲染目标各一次。来源或授权关系变化会使复用失效。工具、公开正文和思考中的源码经脱敏后仍保留后续函数，无法确定结束边界的敏感尾部在引用上注明截断原因。[分块与权限回归](../tests/orchestrator/host/test_audit_reader.py) · [源码保尾验证](../tests/orchestrator/host/test_audit_session_end_to_end.py)
+
+本地 HTTP 测试以真实 Session 进行工具调用、委派和模型主备回退。首轮 4 个实际 HTTP 请求逐个与物理尝试的模型及请求摘要一致，工具端实际收到的参数与审计提案一致。中断用例保留 33 字节已确认思考，导出覆盖为 `incomplete`。JSONL 的对象、分段、字节及逐行摘要由离线 verifier 核验。[接口、各类 facts 和 AIPhone 示例](../docs/orchestration-host.md#运行审计) · [验收测试](../tests/orchestrator/host/test_audit_session_end_to_end.py)
+
+任务库和产物从 Host 已知装配路径读取，独立子目录内的任务库也通过同一组校验。模型发起的委派沿用户回合、Run 号及调用号连接实际工具效果。完整 Mission 验证读取了 2 个任务、1 个 Attempt、6 个派发意图与 3 份已按哈希核对的产物。任务接管和取消分别沿原 override 及任务事件展示。
+
+本地原始证据位于仓库根目录 `.local-test-evidence/2026-12-09/unit5/`。52 文件累计命令的清单和 JUnit 记录分别为 `files` 与 `verified-unit5.xml`。当前是工作树源码验证，部署验收清单保持 `NOT_RUN`。
+
+单元 4 的累计回归在 47 个文件中取得 902 通过、0 失败、14 项可选记忆 SDK 跳过。
 
 ### 回合关联、用量与准入决定
 

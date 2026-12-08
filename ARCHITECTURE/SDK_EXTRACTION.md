@@ -1,4 +1,6 @@
-最后更新：2026-12-09（`sdk/audit-export`，审计导出单元 4）。
+最后更新：2026-12-09（`sdk/audit-export`，审计导出单元 5）。
+
+SDK 的 `agent_orchestrator.host.audit` 是分页、公开内容和 JSONL 的公共契约，`agent_orchestrator.host` 重导出所有契约及离线校验函数。消费者用已有 Host 的身份查看历史。数据根代次、主体、Session、scope 与运行中的 owner 限定内容引用的使用范围。SDK 版本及宿主安装身份仍按原发布流程管理。[使用示例](../sdk/simple-harness-sdk/docs/orchestration-host.md#运行审计)
 
 SDK 源码使用第 2 版数据根与第 50 版任务库。运行审计补齐执行库相对路径、引擎回合、实际角色、压缩引用和准入状态。物理费用复用冻结价格；缺模型或价格证据时保留未知。当前工作树的部署清单按 wheel 实际文件生成，正式发布门仍为 `NOT_RUN`。[SDK 架构与验证](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)
 

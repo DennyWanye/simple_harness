@@ -32,6 +32,15 @@ from ..artifacts.workspace_base import (
 from ..governance.permissions import Principal
 from ..runtime.domain_tools import DomainTool, ToolCallContext
 from ..runtime.tool_catalog import CatalogEntry, ToolCatalog
+from .audit import (
+    AuditManifest,
+    AuditNode,
+    AuditPage,
+    AuditReader,
+    AuditScope,
+    ContentRef,
+    verify_audit_jsonl,
+)
 from .authorization import (
     AuthorizationDecision,
     AuthorizationPort,
@@ -63,6 +72,13 @@ from .settings import (
 
 __all__ = (
     "ERROR_CODES",
+    "AuditManifest",
+    "AuditNode",
+    "AuditPage",
+    "AuditReader",
+    "AuditScope",
+    "ContentRef",
+    "verify_audit_jsonl",
     "AuthorizationDecision",
     "AuthorizationPort",
     "AuthorizationRequest",

@@ -1,4 +1,6 @@
-最后更新：2026-12-09（`sdk/audit-export`，审计导出单元 4）。
+最后更新：2026-12-09（`sdk/audit-export`，审计导出单元 5）。
+
+SDK 源码现提供运行审计入口。已认证 Host 可以用会话号分页查看历史、读取已确认的公开内容并导出可离线核验的 JSONL。手机接入示例及字段表见[运行审计](../sdk/simple-harness-sdk/docs/orchestration-host.md#运行审计)，本地验证情况见 [SDK 编排架构](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)。
 
 SDK 审计导出单元 4 已在真实 Session 和执行池上验证提交身份、跨 profile 委派、按引擎回合结算、上下文引用与准入事实。字段关系和本地验证记录见[单元 4 交付报告](../plans/2026-12-09-agent-audit-export/step4-delivery.md)。
 

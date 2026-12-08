@@ -38,6 +38,10 @@ def _read(marker: Path) -> str:
         raise DataRootIncompatible() from error
 
 
+def read_data_root_generation(root: Path) -> str:
+    return _read(root / _MARKER)
+
+
 def open_data_root(root: Path) -> str:
     root.mkdir(parents=True, exist_ok=True)
     marker = root / _MARKER

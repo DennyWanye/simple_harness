@@ -1,4 +1,6 @@
-最后更新：2026-12-09（`sdk/audit-export`，审计导出单元 4）。
+最后更新：2026-12-09（`sdk/audit-export`，审计导出单元 5）。
+
+Session 和 Host 的运行审计共用只读入口。同一会话复用 reader，连续分块读取已脱敏的工具结果时复用可达成员与正文投影。首读固定成员和各库高水位，后续页面用业务主键读当前状态。历史 Session 验证覆盖数据库与 WAL 的读前读后字节、游标持有期间的 checkpoint，以及跨主体和跨数据根拒绝。流式思考中断时只导出已确认的片段，导出方将物理尝试的缺口写入最终覆盖结果。[实现边界与证据](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)
 
 SDK 的用户回合现在通过只增绑定定位实际执行库与引擎回合。任务派发意图保留角色、profile、Agent 和预计回合，结果消费及获批续办按两端的会话号与记录号关联。正常聊天和恢复结算共用按引擎回合读取 effective usage 的查询。[字段关系与验证记录](../plans/2026-12-09-agent-audit-export/step4-delivery.md)
 

@@ -29,6 +29,7 @@ PUBLIC_MODULES: tuple[str, ...] = (
     "agent_orchestrator.graph.structural_diff",
     "agent_orchestrator.graph.view_contracts",
     "agent_orchestrator.host",
+    "agent_orchestrator.host.audit",
     "agent_orchestrator.host.authorization",
     "agent_orchestrator.host.chat",
     "agent_orchestrator.host.continuation",

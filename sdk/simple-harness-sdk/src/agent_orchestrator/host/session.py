@@ -9,6 +9,7 @@ import time
 from collections.abc import AsyncIterator, Mapping
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass
+from functools import cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -27,6 +28,7 @@ from .session_ledger import SessionError, SessionLedger, digest, encoded
 from .session_tree import CONFIG_VERSION, PROTOCOL_VERSION, Children, Commands, registered_parent
 
 if TYPE_CHECKING:
+    from .audit import AuditReader
     from .realtime_bridge import VoiceBinding
 
 _UNSET = object()
@@ -60,6 +62,10 @@ class SessionPolicy:
 
 
 class Session:
+    @cached_property
+    def audit(self) -> AuditReader:
+        return self._host.audit(session_id=self.session_id)
+
     def __init__(
         self,
         host: Any,
