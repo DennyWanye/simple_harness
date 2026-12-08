@@ -21,6 +21,7 @@ from types import MappingProxyType
 from typing import Any
 
 from simple_harness.contracts import canonical_json
+from simple_harness.execution.admission_audit import AdmissionAudit
 from simple_harness.execution.provider_admission import (
     ProviderAdmissionDenied,
     ProviderAdmissionFailure,
@@ -220,8 +221,7 @@ def valid_usage(record) -> tuple[int, int] | None:
 def request_output_cap(record) -> int | None:
     """The proven upper bound of a call's output: its request's own ``max_output_tokens``."""
 
-    request = getattr(record, "request_json", None)
-    return _positive(request.get("max_output_tokens")) if isinstance(request, Mapping) else None
+    return _positive(record.request_max_output_tokens)
 
 
 _usage = valid_usage
@@ -254,7 +254,7 @@ class ProviderBudgetCommitAdapter:
         self.owner = owner
         self.fingerprint = fingerprint
 
-    def authority(self, *, agent_id: str, turn_id: str):
+    def authority(self, *, agent_id: str, turn_id: str, audit=None):
         rows = self.store.connection.execute(
             "SELECT intent_id FROM dispatch_intents WHERE agent_id=? AND expected_turn_id=?",
             (agent_id, turn_id),
@@ -262,6 +262,10 @@ class ProviderBudgetCommitAdapter:
         if len(rows) != 1:
             raise _deny("provider request has no unique durable dispatch intent")
         intent = self.store.get_intent(rows[0][0])
+        if audit is not None:
+            audit.mission_id = intent.mission_id
+            audit.subject_id = intent.subject_id
+            audit.intent_id = intent.intent_id
         mission = self.store.get_mission(intent.mission_id)
         if mission is None or mission.status in TERMINAL_MISSION:
             raise _deny("provider subject Mission is terminal")
@@ -319,7 +323,9 @@ class ProviderBudgetCommitAdapter:
             )
         reservation = self.commit.ledger.reservation(intent.subject_id)
         if reservation is None or reservation["state"] != "RESERVED":
-            raise _deny("provider subject has no live budget reservation")
+            raise _deny(
+                "provider subject has no live budget reservation", reason_code="reservation_missing"
+            )
         return intent, reservation
 
     def _accepted_operation_review(self, intent, task) -> bool:
@@ -407,8 +413,16 @@ class ProviderBudgetGuard:
     async def acquire(
         self, *, request, record, cancel, uow, execution_lease
     ) -> ProviderAdmissionTicket:
+        audit = AdmissionAudit(
+            self.store,
+            record,
+            "provider_budget",
+            request.max_output_tokens,
+            slot_limit=self.max_slots,
+        )
         try:
             return await self._acquire(
+                audit=audit,
                 request=request,
                 record=record,
                 cancel=cancel,
@@ -422,7 +436,18 @@ class ProviderBudgetGuard:
                 handoff_ordinal=record.handoff_attempt + 1,
                 bound_protocol=self.estimator.bound_protocol,
             )
-            exc.detail = exc.admission_detail.to_json()
+            detail = exc.admission_detail
+            exc.detail = detail.to_json()
+            audit.write(
+                "expired" if detail.reason_code == "deadline" else "denied",
+                detail.reason_code,
+                requested=detail.requested,
+                remaining=detail.remaining,
+                dimension=detail.dimension,
+            )
+            raise
+        except asyncio.CancelledError:
+            audit.write("denied", "cancelled")
             raise
         finally:
             self._waiting.pop(record.invocation_id, None)
@@ -445,14 +470,17 @@ class ProviderBudgetGuard:
         return (agent_id, turn_id) in self._waiting.values()
 
     async def _acquire(
-        self, *, request, record, cancel, uow, execution_lease
+        self, *, audit, request, record, cancel, uow, execution_lease
     ) -> ProviderAdmissionTicket:
         # Resolve identities from SDK records, never provider-message metadata.
         binding = uow.read_agent_binding_for_run(record.run_id.value)
         turn = uow.read_open_agent_turn(record.run_id.value)
         if binding is None or turn is None or binding.agent_id != turn.agent_id:
             raise _deny("provider admission requires a live SDK Agent turn")
+        audit.engine_turn_id = turn.turn_id
         profile = binding.config_json.get("model_profile_ref")
+        if self.profile_slots is not None:
+            audit.profile_slot_limit = self.profile_slots.get(profile)
         if self.profile_slots is not None and profile not in self.profile_slots:
             raise _deny("provider profile has no declared physical slot limit")
         limits = binding.config_json.get("limits", {})
@@ -470,6 +498,7 @@ class ProviderBudgetGuard:
                 "provider input estimator unavailable for this request",
                 reason_code="estimator_unavailable",
             ) from exc
+        audit.input_upper = public_input
         output = _tokens(request.max_output_tokens, "maximum output", positive=True)
         wire_hash = provider_request_fingerprint(request)
         ticket = ProviderAdmissionTicket(
@@ -494,7 +523,7 @@ class ProviderBudgetGuard:
                         "provider SDK runtime lease is no longer current", reason_code=LEASE_LOST
                     )
                 intent, reservation = self.adapter.authority(
-                    agent_id=binding.agent_id, turn_id=turn.turn_id
+                    agent_id=binding.agent_id, turn_id=turn.turn_id, audit=audit
                 )
                 # The grant and ticket carry the identity the request was frozen with
                 # (accepted by ``authority``), so every later equality check agrees.
@@ -611,6 +640,7 @@ class ProviderBudgetGuard:
                         )
                     prior_output += cap
                 extra = prior_output if self.estimator.requires_prior_output_reserve else 0
+                audit.prior_output_upper = extra
                 upper = public_input + extra + output
                 row = self._row(ticket)
                 if row is not None and row["state"] != "RELEASED":
@@ -736,7 +766,9 @@ class ProviderBudgetGuard:
                             self.store.now,
                         ),
                     )
+                    audit.write("granted", "slot_available")
                     return ticket
+            audit.wait()
             self._waiting[record.invocation_id] = (binding.agent_id, turn.turn_id)
             await asyncio.sleep(self.poll_seconds)
 
@@ -752,8 +784,8 @@ class ProviderBudgetGuard:
     def _mark_wire_terminal(self, ticket) -> None:
         self._ensure_wire_terminal_table()
         self.store.connection.execute(
-            f"INSERT OR IGNORE INTO {WIRE_TERMINAL_TABLE} (invocation_id, handoff_ordinal, marked_at)"
-            " VALUES (?,?,?)",
+            f"INSERT OR IGNORE INTO {WIRE_TERMINAL_TABLE} "
+            "(invocation_id, handoff_ordinal, marked_at) VALUES (?,?,?)",
             (ticket.invocation_id, ticket.handoff_ordinal, self.store.now),
         )
 

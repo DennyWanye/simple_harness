@@ -31,6 +31,7 @@ CONTEXT_NAMESPACE = "react.context.v1"
 class ContextSnapshot:
     revision: int
     messages: tuple[Message, ...]
+    appended_tool_message: Message | None = None
 
     def __post_init__(self) -> None:
         if isinstance(self.revision, bool) or self.revision < 0:

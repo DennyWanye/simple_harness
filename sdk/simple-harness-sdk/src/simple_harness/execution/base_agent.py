@@ -105,6 +105,8 @@ class AgentContextSelectionRecord:
     request_tokens: int | None
     created_at: float
     updated_at: float
+    summary_id: str | None = None
+    recall_ref: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -310,9 +310,8 @@ class CommandIngressMixin(ExecutionUnitOfWorkCore):
             )
         return record
 
-    @staticmethod
     def _settle_applied_command(
-        connection: sqlite3.Connection, *, claim: CommandClaim, now: float
+        self, connection: sqlite3.Connection, *, claim: CommandClaim, now: float
     ) -> None:
         changed = connection.execute(
             """
@@ -326,7 +325,14 @@ class CommandIngressMixin(ExecutionUnitOfWorkCore):
         if changed != 1:
             raise UnitOfWorkConflict("command apply stale-result fence failed")
 
-        record_command_event(connection, claim.receipt.command_id, "applied", now=now, claim=claim)
+        record_command_event(
+            connection,
+            claim.receipt.command_id,
+            "applied",
+            now=now,
+            claim=claim,
+            database=self.database,
+        )
 
     @staticmethod
     def _insert_conversation_output(

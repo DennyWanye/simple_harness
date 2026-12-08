@@ -7,8 +7,10 @@ import dataclasses as dc
 import time
 
 import pytest
+
 import simple_harness as h
 from simple_harness.execution.budget import BudgetPolicy, FrozenPriceEstimator
+from simple_harness.execution.content_store import RequestIntegrityError
 from simple_harness.execution.dispatch import (
     ProviderInvocationCoordinator,
     ProviderInvocationUnknownError,
@@ -35,9 +37,6 @@ from .test_context_use_public_memory import (
     digest,
     requires_memory_sdk,
 )
-
-# 全部用例都要真实记忆 SDK（simple_harness_memory）出具的回执，没装就跳过。
-pytestmark = requires_memory_sdk
 
 
 class LocalProvider:
@@ -163,7 +162,7 @@ async def setup(tmp_path):
         phase="provider_reserved",
         provider_turns_reserved_total=1,
         provider_request_id=request.request_id.value,
-        provider_request_snapshot=wire,
+        provider_request_ref=uow.store_provider_request(request),
         provider_request_fingerprint=attempt.request_fingerprint,
         **snapshot_fields(attempt, request),
     )
@@ -194,6 +193,7 @@ async def invoke(uow, fixture, provider, lease, request, attempt):
 
 
 @pytest.mark.parametrize("failure", ["memory_commit", "claim_transaction", "lost_lease"])
+@requires_memory_sdk
 def test_original_time_and_atomic_claim_after_real_authorization(tmp_path, monkeypatch, failure):
     async def run():
         fixture, db, uow, lease, request, attempt, provider = await setup(tmp_path)
@@ -269,6 +269,7 @@ def test_original_time_and_atomic_claim_after_real_authorization(tmp_path, monke
 
 
 @pytest.mark.parametrize("suppress_before_retry", [False, True])
+@requires_memory_sdk
 def test_unknown_never_resends_and_confirmed_not_started_needs_new_grant(
     tmp_path, suppress_before_retry
 ):
@@ -319,6 +320,7 @@ def test_unknown_never_resends_and_confirmed_not_started_needs_new_grant(
     asyncio.run(run())
 
 
+@requires_memory_sdk
 def test_concurrent_same_request_has_one_real_durable_handoff(tmp_path):
     async def run():
         fixture, db, uow, lease, request, attempt, provider = await setup(tmp_path)
@@ -351,6 +353,7 @@ def test_concurrent_same_request_has_one_real_durable_handoff(tmp_path):
     asyncio.run(run())
 
 
+@requires_memory_sdk
 def test_actual_claimed_continuation_cannot_borrow_root_receipt(tmp_path):
     async def run():
         fixture, db, uow, lease, request, attempt, provider = await setup(tmp_path)
@@ -410,7 +413,7 @@ def test_actual_claimed_continuation_cannot_borrow_root_receipt(tmp_path):
                 context_use_attempt=new_attempt.to_json(),
                 provider_turns_reserved_total=2,
                 provider_request_id=new_request.request_id.value,
-                provider_request_snapshot=wire,
+                provider_request_ref=uow.store_provider_request(new_request),
                 provider_request_fingerprint=new_attempt.request_fingerprint,
                 **snapshot_fields(new_attempt, new_request),
             )
@@ -433,6 +436,7 @@ def test_actual_claimed_continuation_cannot_borrow_root_receipt(tmp_path):
 @pytest.mark.parametrize(
     "change", ["reopen", "late", "request", "scope", "response", "snapshot", "missing_grant"]
 )
+@requires_memory_sdk
 def test_terminal_requires_actual_consumed_bundle_and_response(tmp_path, change):
     async def run():
         fixture, db, uow, lease, request, attempt, provider = await setup(tmp_path)
@@ -517,3 +521,64 @@ def test_terminal_requires_actual_consumed_bundle_and_response(tmp_path, change)
             await fixture.close()
 
     asyncio.run(run())
+
+
+def test_context_use_guard_resolves_checkpoint_request_before_preparing_attempt(tmp_path):
+    with Database.open(tmp_path / "guard.db") as database:
+        uow = SqliteExecutionUnitOfWork(database)
+        uow.configure_context_use_authority("scope")
+        run = h.RunId("guard-run")
+        uow.create_with_start_snapshot(
+            execution_session_id="session",
+            run_id=run.value,
+            request_id="root",
+            profile_key="agent.general",
+            driver_kind="react",
+            snapshot={"turn_id": "turn"},
+            event_id="created",
+            now=1,
+        )
+        _, lease = uow.claim_runtime_activation(
+            run_id=run.value,
+            owner_id="worker",
+            namespace="runtime.kernel",
+            now=2,
+            lease_ttl_seconds=10,
+        )
+        request = ProviderRequest(h.RequestId("reserved"), (h.Message(h.MessageRole.USER, "ask"),))
+        attempt = h.ProviderContextUseAttemptV1(
+            "scope",
+            "subject",
+            run.value,
+            "turn",
+            None,
+            request.request_id.value,
+            1,
+            1,
+            "snapshot",
+            1,
+            provider_request_fingerprint(request),
+            2.0,
+            (),
+        )
+        checkpoint = DurableReactCheckpoint(uow, clock=lambda: 2.0)
+        state, version = checkpoint.load_or_create(run, lease)
+        state = dc.replace(
+            state,
+            source_schema_version=7,
+            active_turn_id="turn",
+            phase="provider_reserved",
+            context_use_authority_scope="scope",
+            context_use_attempt=attempt.to_json(),
+            provider_turns_reserved_total=1,
+            provider_request_id=request.request_id.value,
+            provider_request_ref=uow.store_provider_request(request),
+            provider_request_fingerprint=attempt.request_fingerprint,
+            **snapshot_fields(attempt, request),
+        )
+        checkpoint.cas(run, lease, version, state)
+        assert uow.prepare_provider_context_use(attempt, execution_lease=lease, now=2) == attempt
+        # 隔离对象损坏的情形，checkpoint、授权请求和它们的指纹仍然能相互吻合。
+        database.connection.execute("DELETE FROM request_objects WHERE kind='message'")
+        with pytest.raises(RequestIntegrityError):
+            uow.prepare_provider_context_use(attempt, execution_lease=lease, now=2)

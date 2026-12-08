@@ -21,6 +21,12 @@ from simple_harness.contracts import (
     freeze_json,
     thaw_json,
 )
+from simple_harness.execution.content_store import (
+    ContentDatabase,
+    RequestIntegrityError,
+    put_object,
+    read_object,
+)
 from simple_harness.execution.contracts.children import (
     AttachmentPolicy,
     ChildSignalAckReceipt,
@@ -51,6 +57,7 @@ from simple_harness.execution.uow import (
     UnitOfWorkConflict,
     WorkflowCheckpoint,
 )
+from simple_harness.providers.redaction import SecretRedactor
 from simple_harness.runtime.orchestration import (
     StartInputSchema,
     WorkflowLaunchRequest,
@@ -860,10 +867,43 @@ def _tool_result_json(result: ToolResult) -> str:
     )
 
 
-def _tool_result(value: object) -> ToolResult | None:
+def _store_effect_result(
+    database: ContentDatabase, result: ToolResult, arguments: object
+) -> dict[str, JsonValue]:
+    # 执行回放保留原值。与公开观察相同的值共用对象，含凭据的原值使用私有类型。
+    encoded = _tool_result_json(result)
+    envelope = json.loads(encoded)
+    value = envelope.pop("value")
+    clean, _ = SecretRedactor.from_inputs(arguments).value_with_rules(value, audit_text=True)
+    kind = "private_effect_value" if clean != value else "tool_observation"
+    return {
+        **envelope,
+        "value_ref": put_object(database, kind, value),
+        "value_kind": kind,
+        "result_hash": hashlib.sha256(encoded.encode()).hexdigest(),
+    }
+
+
+def _expand_effect_result(database: ContentDatabase, payload: dict) -> dict:
+    if "value_ref" not in payload:
+        return payload
+    expanded = dict(payload)
+    kind, ref = expanded.pop("value_kind"), expanded.pop("value_ref")
+    if kind not in ("private_effect_value", "tool_observation"):
+        raise RequestIntegrityError()
+    expected = expanded.pop("result_hash")
+    expanded["value"] = read_object(database, kind, ref)
+    if hashlib.sha256(canonical_json(expanded).encode()).hexdigest() != expected:
+        raise RequestIntegrityError()
+    return expanded
+
+
+def _tool_result(value: object, database: ContentDatabase | None = None) -> ToolResult | None:
     if value is None:
         return None
     payload = json.loads(str(value))
+    if database is not None:
+        payload = _expand_effect_result(database, payload)
     return ToolResult(
         call_id=CallId(str(payload["call_id"])),
         outcome=ToolOutcome(str(payload["outcome"])),
@@ -874,7 +914,7 @@ def _tool_result(value: object) -> ToolResult | None:
     )
 
 
-def _effect_record(row: sqlite3.Row) -> EffectRecord:
+def _effect_record(row: sqlite3.Row, database: ContentDatabase) -> EffectRecord:
     envelope_json = row["task_execution_envelope_json"]
     envelope_hash = row["task_execution_envelope_hash"]
     if (envelope_json is None) != (envelope_hash is None):
@@ -902,7 +942,7 @@ def _effect_record(row: sqlite3.Row) -> EffectRecord:
             None if row["handoff_receipt_ref"] is None else str(row["handoff_receipt_ref"])
         ),
         evidence_ref=(None if row["evidence_ref"] is None else str(row["evidence_ref"])),
-        result=_tool_result(row["result_json"]),
+        result=_tool_result(row["result_json"], database),
         raw_call_id=(None if row["raw_call_id"] is None else str(row["raw_call_id"])),
         turn_ordinal=int(row["turn_ordinal"]),
         call_ordinal=int(row["call_ordinal"]),
@@ -926,7 +966,12 @@ def _wait_blocker_record(row: sqlite3.Row) -> WaitBlockerRecord:
     )
 
 
-def _reconciliation_resolution(row: sqlite3.Row) -> ReconciliationResolution:
+def _reconciliation_resolution(
+    row: sqlite3.Row, database: ContentDatabase
+) -> ReconciliationResolution:
+    payload = json.loads(str(row["payload_json"]))
+    if row["kind"] == "tool" and isinstance(payload.get("result"), dict):
+        payload["result"] = _expand_effect_result(database, payload["result"])
     return ReconciliationResolution(
         resolution_id=str(row["resolution_id"]),
         kind=RecoveryKind(str(row["kind"])),
@@ -935,5 +980,5 @@ def _reconciliation_resolution(row: sqlite3.Row) -> ReconciliationResolution:
         outcome=ResolutionOutcome(str(row["outcome"])),
         outcome_hash=str(row["outcome_hash"]),
         evidence_ref=str(row["evidence_ref"]),
-        payload=json.loads(str(row["payload_json"])),
+        payload=payload,
     )

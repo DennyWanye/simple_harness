@@ -28,6 +28,7 @@ from simple_harness.providers import (
     ProviderResponse,
     ProviderTarget,
 )
+from simple_harness.providers.attempts import invoke_provider
 from simple_harness.tools import (
     AuthorizationDecision,
     AuthorizationReceipt,
@@ -219,6 +220,8 @@ class _ConsumerAuthorizationAdapter:
 class _ConsumerProviderAdapter:
     """Adapts consumer ProviderPort to SDK provider interface."""
 
+    manages_provider_attempts = True
+
     def __init__(self, consumer_port: ProviderPort, model: str):
         self._port = consumer_port
         self.target = ProviderTarget(
@@ -228,6 +231,10 @@ class _ConsumerProviderAdapter:
             endpoint_identity="consumer-endpoint",
             adapter_key="consumer-adapter",
         )
+
+    @property
+    def audit_redactor(self):
+        return getattr(self._port, "audit_redactor", None)
 
     @property
     def deployment_capacity(self):
@@ -246,7 +253,7 @@ class _ConsumerProviderAdapter:
         cancel,
     ) -> ProviderResponse:
         """Forward to consumer provider."""
-        return await self._port.invoke(request, cancel=cancel)
+        return await invoke_provider(self._port, request, cancel=cancel)
 
 
 class _ConsumerToolExecutorAdapter:
@@ -417,7 +424,9 @@ async def _build_consumer_runtime(
 
     # Build provider coordinator
     provider_adapter = _ConsumerProviderAdapter(ports.provider, ports.model)
-    estimator = ports.policies.estimator or FrozenPriceEstimator("consumer-v1", "consumer", 0, 0)
+    estimator = ports.policies.estimator or FrozenPriceEstimator(
+        "consumer-v1", "consumer", 0, 0, admission_placeholder=True
+    )
     budget_policy = ports.policies.budget_policy
     provider_coordinator = ProviderInvocationCoordinator(
         uow=uow,

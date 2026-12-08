@@ -248,7 +248,7 @@ def test_mission_and_chat_share_capacity_and_keep_budget_identity(tmp_path, monk
         provider = CountingProvider()
         provider.held.update(provider._answer)
         host = await open_host(
-            tmp_path, provider, taskgraph_ports=current_source_ports(tmp_path, monkeypatch)
+            tmp_path / "host", provider, taskgraph_ports=current_source_ports(tmp_path, monkeypatch)
         )
         jobs = []
         try:
@@ -369,9 +369,17 @@ def test_same_invocation_ids_in_distinct_databases_release_both_slots(tmp_path):
             session_run = next(iter(session._chat._runs))
             chat_run = next(iter(host.chat_service._runs))
             assert session_run == chat_run
-            assert {
-                row[1] for row in session._chat._invocation_rows(session_pool, session_run)
-            } == {row[1] for row in host.chat_service._invocation_rows(chat_pool, chat_run)}
+
+            def invocation_ids(pool, run_id):
+                return {
+                    r[0]
+                    for r in pool.runtime.uow.database.connection.execute(
+                        "SELECT invocation_id FROM provider_invocations WHERE run_id=?", (run_id,)
+                    )
+                }
+
+            session_calls = invocation_ids(session_pool, session_run)
+            assert len(session_calls) == 1 and session_calls == invocation_ids(chat_pool, chat_run)
             provider.release.set()
             replies = await asyncio.wait_for(asyncio.gather(*jobs), 10)
             assert all(reply["state"] == "committed" for reply in replies)
@@ -430,7 +438,7 @@ def test_budget_admission_denial_releases_shared_slot_before_handoff(tmp_path, m
         provider = CountingProvider()
         provider.held.clear()
         host = await open_host(
-            tmp_path, provider, taskgraph_ports=current_source_ports(tmp_path, monkeypatch)
+            tmp_path / "host", provider, taskgraph_ports=current_source_ports(tmp_path, monkeypatch)
         )
         denied = asyncio.Event()
         job = None

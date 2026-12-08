@@ -658,8 +658,7 @@ class Continuation:
             for event_id in queued["payload"]:
                 notice = self.store.get("inbox", event_id)
                 if notice["applied_turn_id"] is None:
-                    notice["applied_turn_id"] = turn_id
-                    self.store.put("inbox", event_id, notice)
+                    self.store.apply_notice(notice, turn_id)
                     applied.append(event_id)
                 state = self.store.get("continuation_results", event_id)
                 state["state"] = "applied"

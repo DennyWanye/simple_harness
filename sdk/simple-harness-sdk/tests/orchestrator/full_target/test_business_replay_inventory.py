@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import copy
 import json
+import sqlite3
 
 import pytest
 
@@ -29,8 +30,51 @@ def test_every_table_and_field_of_the_current_schema_is_classified(tmp_path):
         store.close()
     tables = inventory()["tables"]
     assert {entry["class"] for entry in tables.values()} == set(CLASSES)
+    assert {"store_id", "invocation_id"} <= set(tables["imported_usage"]["fields"])
     business = [entry for entry in tables.values() if entry["class"] == "business"]
     assert business and all(entry["rebuild"] in {"immutable_source", "fold"} for entry in business)
+
+
+@pytest.mark.parametrize("table", ["budget_reservation_denials", "provider_admission_decisions"])
+def test_execution_binding_and_budget_decisions_are_in_the_inventory(tmp_path, table):
+    store = Store.open(tmp_path / "audit.db")
+    try:
+        tables = inventory()["tables"]
+        assert {"store_id", "profile_id", "role"} <= set(tables["dispatch_intents"]["fields"])
+        assert tables["chat_turn_bindings"]["class"] == "global"
+        assert tables[table]["rebuild"] == "immutable_source"
+        store.connection.execute(f"DROP TRIGGER {table}_immutable_delete")
+        with pytest.raises(InventoryError, match=f"{table}.*DELETE"):
+            check_inventory(store)
+    finally:
+        store.close()
+
+
+def test_unbound_admission_is_named_on_the_deployment_timeline(tmp_path):
+    store = Store.open(tmp_path / "unbound.db")
+    try:
+        with store.transaction() as db:
+            db.execute(
+                "INSERT INTO provider_admission_decisions"
+                "(run_id,invocation_id,handoff_ordinal,gate,state,reason,observed_at) "
+                "VALUES ('run','call',1,'local','denied','no_subject',1)"
+            )
+        replacement = (
+            "INSERT OR REPLACE INTO provider_admission_decisions"
+            "(seq,run_id,invocation_id,handoff_ordinal,gate,state,reason,observed_at)"
+            " VALUES (1,'different-run','different-call',1,'local','granted','slot',2)"
+        )
+        with pytest.raises(sqlite3.IntegrityError):
+            with store.transaction() as db:
+                db.execute(replacement)
+        matches = [
+            row
+            for row in store.list_events("deployment", types=["RowsWritten"])
+            if any(item["table"] == "provider_admission_decisions" for item in row.payload["named"])
+        ]
+        assert len(matches) == 1
+    finally:
+        store.close()
 
 
 def test_an_unclassified_table_or_field_fails_the_guard(tmp_path):

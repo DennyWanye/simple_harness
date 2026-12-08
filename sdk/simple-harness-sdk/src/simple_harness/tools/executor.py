@@ -36,6 +36,7 @@ from simple_harness.execution.uow import (
 )
 from simple_harness.observability import CorrelationContext, ObservabilityRuntime, Outcome
 from simple_harness.providers import ProviderToolSpec
+from simple_harness.providers.redaction import SecretRedactor
 from simple_harness.workflow.lease import WorkflowLease
 
 from .authorization import (
@@ -48,6 +49,7 @@ from .authorization import (
 )
 from .contracts import JsonObject, ToolCall, ToolContext, ToolResult
 from .errors import UnknownToolError
+from .observations import current_tool_origin, observe_error
 from .reconciliation import (
     ReconciliationState,
     ToolReconciliationPort,
@@ -123,7 +125,7 @@ class EffectExecutor:
                 "lease_epoch": record.fence_epoch,
                 "state_version": record.version,
                 "to_state": record.state.value,
-                "error_code": error_code,
+                "error_code": None if error_code is None else SecretRedactor().text(error_code),
             },
         )
 
@@ -277,31 +279,61 @@ class EffectExecutor:
                 )
 
         record("requested")
-        try:
-            result = await self._execute_audited(
-                effect_id=effect_id,
-                call=call,
-                context=context,
-                execution_lease=execution_lease,
-                run_fence=run_fence,
-                workflow_lease=workflow_lease,
+        propose = getattr(self._uow, "record_tool_proposal", None)
+        bind = getattr(self._uow, "tool_observer", None)
+        observe = None
+        if not terminal_replay and propose is not None and bind is not None:
+            propose(
+                run_id=context.run_id.value,
+                call_id=call.call_id.value,
                 raw_call_id=raw_call_id,
-                turn_ordinal=turn_ordinal,
-                call_ordinal=call_ordinal,
+                name=call.name,
+                arguments=thaw_json(call.arguments),
             )
+            observe = bind(
+                context.run_id.value, call.call_id.value, raw_call_id, arguments=call.arguments
+            )
+        try:
+            with SecretRedactor.from_inputs(call.arguments).deployment_scope():
+                result = await self._execute_audited(
+                    effect_id=effect_id,
+                    call=call,
+                    context=context,
+                    execution_lease=execution_lease,
+                    run_fence=run_fence,
+                    workflow_lease=workflow_lease,
+                    raw_call_id=raw_call_id,
+                    turn_ordinal=turn_ordinal,
+                    call_ordinal=call_ordinal,
+                )
         except ToolAuthorizationPending:
             record("waiting")
+            if observe is not None:
+                observe("waiting", {"reason": "authorization_required"}, "complete")
             raise
         except Exception as exc:
             # No durable effect means this failure happened before physical handoff.
             # Never overwrite a handed-off/unknown effect because audit failed.
             if self._uow.read_effect(effect_id) is None:
-                record("failed", getattr(exc, "code", getattr(exc, "error_code", None)))
+                code = getattr(exc, "code", getattr(exc, "error_code", None))
+                record("failed", code)
+                if observe is not None:
+                    observe_error(observe, exc, "tool_preflight", code or "tool_preflight_failed")
+                    observe("rejected", {"error_code": code or "tool_preflight_failed"}, "complete")
             raise
         # Only pre-effect outcomes need this extra fact. Effect settlements have
         # their own canonical transaction and must not be relabelled on replay.
         if result.effect is None:
             record(result.result.outcome.value, result.result.error_code)
+            if observe is not None:
+                observe(
+                    "rejected",
+                    {
+                        "error_code": result.result.error_code,
+                        "public_message": result.result.public_message,
+                    },
+                    "complete",
+                )
         return result
 
     async def _execute_audited(
@@ -386,7 +418,7 @@ class EffectExecutor:
         prepared = await self._prepared(effect_id=effect_id, call=call, context=trusted_context)
         logger.info(
             "tool.invoked",
-            extra={"tool": call.name, "args_keys": list(arguments)[:20]},
+            extra=SecretRedactor().value({"tool": call.name, "args_keys": list(arguments)[:20]}),
         )
         authorization_receipt_ref: str | None = None
         read_decision = getattr(self._uow, "read_decision", None)
@@ -450,7 +482,9 @@ class EffectExecutor:
                 "tool.denied",
                 extra={
                     "tool": call.name,
-                    "reason": authorization.reason_code or "authorization_denied",
+                    "reason": SecretRedactor().text(
+                        authorization.reason_code or "authorization_denied"
+                    ),
                     "path": "immediate",
                 },
             )
@@ -535,7 +569,25 @@ class EffectExecutor:
             workflow_lease=workflow_lease,
             now=self._clock(),
         )
+        bind = getattr(self._uow, "tool_observer", None)
+        if bind is not None:
+            trusted_context = replace(
+                trusted_context,
+                observe=bind(
+                    context.run_id.value,
+                    call.call_id.value,
+                    raw_call_id,
+                    effect_id.value,
+                    handed_off.handoff_attempt,
+                ),
+            )
         self._emit_attempt(handed_off, outcome=Outcome.STARTED)
+        origin = getattr(self._uow, "tool_origin", None)
+        token = current_tool_origin.set(
+            origin(context.run_id.value, call.call_id.value, raw_call_id)
+            if origin is not None
+            else None
+        )
         try:
             result = await self._registry.invoke(
                 call,
@@ -556,6 +608,8 @@ class EffectExecutor:
                 unknown, outcome=Outcome.DEGRADED, error_code="tool_dispatch_interrupted"
             )
             raise
+        finally:
+            current_tool_origin.reset(token)
         if result.call_id != call.call_id:
             result = ToolResult(
                 call_id=call.call_id,
@@ -592,7 +646,23 @@ class EffectExecutor:
     ) -> EffectRecord:
         if record.state not in {EffectState.HANDED_OFF, EffectState.UNKNOWN}:
             return record
-        observation = await self._reconciliation.observe(record)
+        bind = getattr(self._uow, "tool_observer", None)
+        observe = (
+            None
+            if bind is None
+            else bind(
+                record.run_id.value,
+                record.call_id.value,
+                record.raw_call_id,
+                record.effect_id.value,
+                record.handoff_attempt,
+            )
+        )
+        try:
+            observation = await self._reconciliation.observe(record)
+        except Exception as exc:
+            observe_error(observe, exc, "tool_reconciliation", "tool_reconciliation_failed")
+            raise
         if observation.state is ReconciliationState.COMPLETED:
             assert observation.result is not None
             return self._uow.record_tool_reconciliation(
@@ -609,6 +679,12 @@ class EffectExecutor:
                 result=None,
                 evidence_ref=observation.evidence_ref,
                 now=self._clock(),
+            )
+        if observe is not None:
+            observe(
+                "reconciliation",
+                {"outcome": observation.state.value, "evidence_ref": observation.evidence_ref},
+                "complete",
             )
         if record.state is EffectState.UNKNOWN:
             return record

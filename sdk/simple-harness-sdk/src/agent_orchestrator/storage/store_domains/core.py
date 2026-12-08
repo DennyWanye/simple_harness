@@ -41,6 +41,7 @@ class StoreCore:
         self._source_naming = False  # set by open(): see storage/source_records.py
         self._armed: set[str] = set()
         self._skips: dict[str, int] = {}
+        self._budget_denials: list[tuple[str, str, str, str, int, int, float]] = []
         self._times: dict[str, int] = {}
         self.fired: list[str] = []
         self._readonly = False
@@ -60,6 +61,11 @@ class StoreCore:
         )
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys = ON")
+        # SQLite 的 REPLACE 也必须触发只增事实表的删除守卫。
+        connection.execute("PRAGMA recursive_triggers = ON")
+        if connection.execute("PRAGMA recursive_triggers").fetchone()[0] != 1:
+            connection.close()
+            raise StoreError("SQLite recursive triggers are unavailable")
         connection.execute("PRAGMA journal_mode = WAL")
         connection.execute("PRAGMA synchronous = FULL")
         store = cls(connection, resolved, clock)
@@ -243,6 +249,27 @@ class StoreCore:
             )
 
     # ------------------------------------------------------------- transactions
+    def retain_budget_denial(
+        self,
+        mission_id: str,
+        subject_id: str,
+        account_id: str,
+        dimension: str,
+        requested: int,
+        remaining: int,
+    ) -> None:
+        # 原申请及其嵌套写入可能整体回滚；拒绝这一事实必须保留在最外层事务边界。
+        self._budget_denials.append(
+            (mission_id, subject_id, account_id, dimension, requested, remaining, self.now)
+        )
+
+    def _write_budget_denials(self) -> None:
+        self._connection.executemany(
+            "INSERT INTO budget_reservation_denials(mission_id,subject_id,account_id,"
+            "dimension,requested,remaining,observed_at) VALUES (?,?,?,?,?,?,?)",
+            self._budget_denials,
+        )
+
     @staticmethod
     def _current_task() -> object | None:
         try:
@@ -294,9 +321,23 @@ class StoreCore:
                 yield self._connection
             except BaseException:
                 self._connection.execute("ROLLBACK")
+                if self._budget_denials:
+                    self._connection.execute("BEGIN IMMEDIATE")
+                    try:
+                        if self._source_naming:
+                            begin(self._connection)
+                        self._write_budget_denials()
+                        if self._source_naming:
+                            record_written_rows(self, self._connection)
+                        self._connection.execute("COMMIT")
+                    except BaseException:
+                        self._connection.execute("ROLLBACK")
+                        raise
                 raise
             else:
                 try:
+                    if self._budget_denials:
+                        self._write_budget_denials()
                     if self._source_naming:
                         record_written_rows(self, self._connection)
                     self._connection.execute("COMMIT")
@@ -307,6 +348,7 @@ class StoreCore:
                         self._connection.execute("ROLLBACK")
                     raise
             finally:
+                self._budget_denials.clear()
                 self._depth = 0
                 self._holder = None
 

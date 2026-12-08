@@ -6,6 +6,7 @@ from __future__ import annotations
 from dataclasses import FrozenInstanceError
 
 import pytest
+
 from simple_harness.contracts import RequestId, RunId
 from simple_harness.contracts.messages import Message, MessageRole
 from simple_harness.execution.budget import (
@@ -66,6 +67,7 @@ def test_record_is_immutable_and_transition_graph_is_closed() -> None:
         invocation_id="a" * 64,
         run_id=RunId("run-1"),
         request_id=RequestId("request-1"),
+        request_ref="c" * 64,
         request_fingerprint="b" * 64,
         target=_target(),
         estimator_snapshot=estimator.snapshot_json(),
@@ -97,6 +99,7 @@ def test_stale_version_is_rejected() -> None:
         invocation_id="a" * 64,
         run_id=RunId("run-1"),
         request_id=RequestId("request-1"),
+        request_ref="c" * 64,
         request_fingerprint="b" * 64,
         target=_target(),
         estimator_snapshot=None,

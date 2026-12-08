@@ -9,7 +9,9 @@ import asyncio
 import json
 import logging
 import re
-from collections.abc import Callable, Mapping, Sequence
+import sqlite3
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import replace
 from enum import StrEnum
 from ipaddress import ip_address, ip_network
 from typing import Any, cast
@@ -21,6 +23,7 @@ from simple_harness.contracts.identity import CallId
 from simple_harness.contracts.json import JsonValue, validate_json_value
 from simple_harness.contracts.messages import Message, MessageRole
 
+from .attempts import PhysicalAttempt, physical_attempt
 from .base import (
     PROVIDER_REASONING_KEY,
     REASONING_EFFORTS,
@@ -35,7 +38,7 @@ from .base import (
     ProviderUsage,
     Secret,
 )
-from .chat_stream import ChatStream
+from .chat_stream import RETAINED_LIMIT, ChatStream
 from .deepseek_strict import (
     DEEPSEEK_STRICT_ADAPTER_KEY,
     DEEPSEEK_STRICT_TOOL_SCHEMA_MODE,
@@ -52,7 +55,14 @@ from .errors import (
     ProviderTimeoutError,
     ProviderTransportError,
 )
+from .reasoning import (
+    REPLAY_FIELDS_KEY,
+    apply_replay_fields,
+    project_response,
+    request_for_replay_target,
+)
 from .redaction import SecretRedactor
+from .stream_projection import Part
 
 LEGACY_TOOL_SCHEMA_MODE = "legacy"
 _STREAM_IDLE_TIMEOUT_SECONDS = 180.0
@@ -151,6 +161,8 @@ class _ProtocolErrorWithUsage(ProviderProtocolError):
         finish_reason: str | None,
     ) -> None:
         super().__init__(public_message=str(cause), private_cause=cause)
+        self.audit_reasoning_blocks = getattr(cause, "audit_reasoning_blocks", None)
+        self.audit_response = getattr(cause, "audit_response", None)
         self.detail: dict[str, JsonValue] = {
             "usage": {
                 "input_tokens": usage.input_tokens,
@@ -165,6 +177,59 @@ class _ProtocolErrorWithUsage(ProviderProtocolError):
         if isinstance(cause, _ToolCallParseError):
             self.detail["parse_stage"] = "tool_parse"
             self.detail["tool_parse_reason"] = cause.reason.value
+
+
+_EVENT_DELIMITER = re.compile(rb"\r\n|[\r\n]")
+
+
+class _EventLines:
+    """只保留尚无行尾的字节，使断连和取消也能取回可辨认前缀。"""
+
+    def __init__(self) -> None:
+        self.pending = bytearray()
+        self.after_cr = False
+
+    def feed(self, chunk: bytes) -> Iterator[str]:
+        skip = int(self.after_cr and chunk.startswith(b"\n"))
+        start = skip
+        self.after_cr = chunk.endswith(b"\r")
+        for delimiter in _EVENT_DELIMITER.finditer(chunk, skip):
+            # 起点固定，以便同一传输块中的每条 SSE 行独立解码、提交。
+            self._extend(chunk[start : delimiter.start()])
+            yield self._decode()
+            start = delimiter.end()
+        self._extend(chunk[start:])
+
+    def _extend(self, data: bytes) -> None:
+        room = RETAINED_LIMIT - len(self.pending)
+        self.pending.extend(data[:room])
+        if len(data) > room:
+            raise ProviderProtocolError(
+                public_message="invalid chat stream: line exceeds memory bound"
+            )
+
+    def _decode(self) -> str:
+        try:
+            line = self.pending.decode("utf-8")
+        except UnicodeDecodeError:
+            raise ProviderProtocolError(
+                public_message="invalid chat stream: invalid UTF-8"
+            ) from None
+        self.pending.clear()
+        return line
+
+    def require_complete(self) -> None:
+        if self.pending:
+            try:
+                self.pending.decode("utf-8")
+            except UnicodeDecodeError:
+                raise ProviderProtocolError(
+                    public_message="invalid chat stream: incomplete UTF-8"
+                ) from None
+            raise ProviderProtocolError(public_message="invalid chat stream: incomplete line")
+
+    def tail(self) -> str:
+        return self.pending.decode("utf-8", errors="replace")
 
 
 class _IdleTimeoutStream(httpx.AsyncByteStream):
@@ -197,6 +262,8 @@ class _IdleTimeoutStream(httpx.AsyncByteStream):
 class OpenAICompatibleProvider:
     """Perform one OpenAI-compatible chat-completions request per invocation."""
 
+    manages_provider_attempts = True
+
     __slots__ = (
         "_extra_body",
         "_response_model_aliases",
@@ -227,6 +294,7 @@ class OpenAICompatibleProvider:
         allow_private_http: bool = False,
         stream: bool = False,
         extra_body: Mapping[str, Any] | None = None,
+        extra_secrets: Sequence[str] = (),
         response_model_aliases: Sequence[str] = (),
         thinking: str | None = None,
         reasoning_effort: str | None = None,
@@ -349,7 +417,7 @@ class OpenAICompatibleProvider:
             if stream
             else timeout
         )
-        self._redactor = SecretRedactor.from_secrets(secret)
+        self._redactor = SecretRedactor.from_secrets(secret, extra=extra_secrets)
         self._target = ProviderTarget(
             provider_id=provider_id or str(hostname),
             model=model,
@@ -366,6 +434,10 @@ class OpenAICompatibleProvider:
                 + ("" if reasoning_effort is None else f".effort-{reasoning_effort}")
             ),
         )
+
+    @property
+    def audit_redactor(self) -> SecretRedactor:
+        return self._redactor
 
     @property
     def target(self) -> ProviderTarget:
@@ -410,9 +482,20 @@ class OpenAICompatibleProvider:
             await asyncio.gather(cancel_task, return_exceptions=True)
 
     async def _post_once(self, request: ProviderRequest) -> ProviderResponse:
+        body = self._request_payload(request)
+        if self._stream:
+            body.update(stream=True, stream_options={"include_usage": True})
+        with physical_attempt(self.target, wire_body=body, redactor=self._redactor) as attempt:
+            result = await self._send(request, body, attempt)
+            attempt.response = result
+            return result
+
+    async def _send(
+        self, request: ProviderRequest, body: dict[str, Any], attempt: PhysicalAttempt
+    ) -> ProviderResponse:
         try:
             if self._stream:
-                return await self._stream_once(request)
+                return await self._stream_once(request, body, attempt)
             response = await self._client.post(
                 self._endpoint,
                 headers={
@@ -420,12 +503,18 @@ class OpenAICompatibleProvider:
                     "Content-Type": "application/json",
                     **self._request_identity_header(request),
                 },
-                json=self._request_payload(request),
+                json=body,
                 timeout=self._timeout,
             )
+        except asyncio.CancelledError:
+            if self._stream:
+                attempt.stage = "stream_cancelled"
+            raise
         except httpx.TimeoutException as exc:
+            attempt.observe_error(exc, stage="stream_timeout" if self._stream else "transport")
             raise ProviderTimeoutError(private_cause=self._redactor.exception(exc)) from None
         except httpx.RequestError as exc:
+            attempt.observe_error(exc, stage="stream_disconnect" if self._stream else "transport")
             category = next(
                 (
                     kind.__name__
@@ -447,14 +536,50 @@ class OpenAICompatibleProvider:
                 private_cause=self._redactor.exception(exc), transport_error_type=category
             ) from None
 
-        self._check_response_status(response, request_id=request.request_id.value)
+        self._observe_status(response, attempt, request.request_id.value)
         try:
             payload = response.json()
-        except (ValueError, UnicodeError):
+        except (ValueError, UnicodeError) as exc:
+            attempt.observe_body(response.text, stage="decode_json")
+            attempt.observe_error(exc, stage="decode_json")
             raise ProviderProtocolError(
                 private_cause=RuntimeError("response body was not valid JSON")
             ) from None
-        return self._parse_response(request, payload, response)
+        attempt.observe_payload(payload)
+        try:
+            return self._parse_response(request, payload, response)
+        except (ValueError, TypeError, ProviderProtocolError) as exc:
+            attempt.observe_protocol_error(exc)
+            attempt.observe_body(response.text, stage="parse_response")
+            if isinstance(payload, Mapping):
+                self._observe_error_usage(payload, attempt)
+            raise
+
+    def _observe_status(
+        self, response: httpx.Response, attempt: PhysicalAttempt, request_id: str
+    ) -> None:
+        attempt.status = response.status_code
+        if header_id := response.headers.get("x-request-id"):
+            attempt.request_id = self._redactor.text(header_id)
+        if not response.is_success:
+            attempt.observe_body(response.text, stage="http_status")
+            try:
+                payload = response.json()
+            except (ValueError, UnicodeError):
+                payload = None
+            attempt.observe_payload(payload)
+            if isinstance(payload, Mapping):
+                self._observe_error_usage(payload, attempt)
+        self._check_response_status(response, request_id=request_id)
+
+    def _observe_error_usage(self, payload: Mapping, attempt: PhysicalAttempt) -> None:
+        usage = payload.get("usage")
+        if isinstance(usage, Mapping):
+            fields = self._usage_fields(usage)
+            attempt.usage = {
+                name: value if type(value) is int and value >= 0 else None
+                for name, value in fields.items()
+            }
 
     def _check_response_status(self, response: httpx.Response, *, request_id: str) -> None:
         if response.status_code == 403:
@@ -596,8 +721,9 @@ class OpenAICompatibleProvider:
             return {"X-Client-Request-Id": value}
         return {}
 
-    async def _stream_once(self, request: ProviderRequest) -> ProviderResponse:
-        accumulator = ChatStream(on_content=self._content_sink(request))
+    async def _stream_once(
+        self, request: ProviderRequest, body: dict[str, Any], attempt: PhysicalAttempt
+    ) -> ProviderResponse:
         timeout = cast(httpx.Timeout, self._timeout)
         first_timeout = _STREAM_FIRST_BYTE_TIMEOUT_SECONDS if timeout.read is None else timeout.read
         async with self._client.stream(
@@ -608,56 +734,111 @@ class OpenAICompatibleProvider:
                 "Content-Type": "application/json",
                 **self._request_identity_header(request),
             },
-            json={
-                **self._request_payload(request),
-                "stream": True,
-                "stream_options": {"include_usage": True},
-            },
+            json=body,
             timeout=timeout,
         ) as response:
-            if response.status_code >= 400:
+            if not response.is_success:
                 await response.aread()
-            self._check_response_status(response, request_id=request.request_id.value)
-            try:
-                if (
-                    response.headers.get("content-type", "").split(";", 1)[0].strip()
-                    != "text/event-stream"
-                ):
-                    raise ProviderProtocolError(
-                        public_message="invalid chat stream: not text/event-stream"
-                    )
-                # Preserve the caller's first-response budget at both HTTP and byte layers.
-                # Once any raw byte arrives, enforce the shorter byte-idle budget.
-                # Keep httpx's incremental text/line decoding and response close semantics.
-                response.stream = _IdleTimeoutStream(
-                    cast(httpx.AsyncByteStream, response.stream),
-                    min(first_timeout, _STREAM_IDLE_TIMEOUT_SECONDS),
-                    first_timeout=first_timeout,
+            self._observe_status(response, attempt, request.request_id.value)
+            if (
+                response.headers.get("content-type", "").partition(";")[0].strip()
+                != "text/event-stream"
+            ):
+                raise ProviderProtocolError(
+                    public_message="invalid chat stream: not text/event-stream"
                 )
-                async for line in response.aiter_lines():
-                    accumulator.line(line)
+            response.stream = _IdleTimeoutStream(
+                cast(httpx.AsyncByteStream, response.stream),
+                min(first_timeout, _STREAM_IDLE_TIMEOUT_SECONDS),
+                first_timeout=first_timeout,
+            )
+            return await self._read_events(response, request, attempt)
+
+    async def _read_events(
+        self, response: httpx.Response, request: ProviderRequest, attempt: PhysicalAttempt
+    ) -> ProviderResponse:
+        writer = attempt.open_stream()
+        accumulator = ChatStream(
+            redactor=self._redactor,
+            on_content=self._content_sink(request),
+            capture_parts=attempt.commit_stream_parts is not None,
+        )
+        lines = _EventLines()
+
+        async def append(parts: list[Part]) -> None:
+            for part in parts:
+                await writer.append(*part)
+
+        async def append_parts() -> None:
+            parts = accumulator.take_parts()
+            if parts:
+                # 取消只停止读取。当前已解码事件即使跨多个事务也要交接到最后一个字节。
+                pending = asyncio.create_task(append(parts))
+                try:
+                    await asyncio.shield(pending)
+                except asyncio.CancelledError:
+                    await pending
+                    raise
+
+        async def flush_tail() -> None:
+            try:
+                accumulator.end_parts(lines.tail())
+                await append_parts()
+            finally:
+                await writer.close()
+
+        try:
+            try:
+                async for chunk in response.aiter_bytes():
+                    # 等待网络期间计时器也可能发起写盘。先确认上一批才消费下一段。
+                    await writer.ready()
+                    for line in lines.feed(chunk):
+                        previous_finish = accumulator.finish
+                        accumulator.line(line)
+                        # 回调已同步拿到本行的安全预览，再交给异步写盘器。
+                        await append_parts()
+                        if previous_finish is None and accumulator.finish is not None:
+                            writer.flush()
+                        await writer.ready()
+                        if accumulator.done:
+                            break
                     if accumulator.done:
                         break
+                lines.require_complete()
                 payload = accumulator.payload()
-            except httpx.TimeoutException:
-                # A timeout keeps an UNKNOWN handed-off charge, conservatively bounded
-                # by the existing admission cap; never misclassify it as a protocol error.
+                attempt.observe_payload(payload)
+                return self._parse_response(request, payload, response, stream=accumulator)
+            finally:
+                attempt.observe_payload(accumulator.identity)
+                if accumulator.finish is not None:
+                    attempt.finish_reason = self._redactor.text(accumulator.finish)
+                self._observe_error_usage({"usage": accumulator.usage}, attempt)
+                await flush_tail()
+        except (OSError, sqlite3.Error):
+            attempt.stage = "disk_failure"
+            raise
+        except (ProviderProtocolError, httpx.RequestError) as error:
+            # 独立到达的有效计费帧在封口失败时仍属于本次交接。
+            cause = getattr(error, "_private_cause", None)
+            reason = getattr(error, "stream_reason", None) or getattr(cause, "stream_reason", None)
+            if reason == "local_protocol_limit" or "memory bound" in str(error):
+                attempt.stage = "protocol_limit"
+            else:
+                attempt.stage = "stream_protocol"
+            if isinstance(error, httpx.TimeoutException):
                 raise
-            except (ProviderProtocolError, httpx.RequestError) as error:
-                # A valid final usage chunk remains billed even if framing fails.
-                try:
-                    usage = self._parse_usage(accumulator.usage)
-                except ProviderProtocolError:
-                    usage = None
-                if usage is not None:
-                    cause = (
-                        error
-                        if isinstance(error, ProviderProtocolError)
-                        else ProviderProtocolError()
-                    )
-                    raise _ProtocolErrorWithUsage(usage, cause, None) from None
-                raise
-            return self._parse_response(request, payload, response)
+            if isinstance(error, httpx.RequestError):
+                attempt.observe_error(error, stage="stream_disconnect")
+            try:
+                usage = self._parse_usage(accumulator.usage)
+            except ProviderProtocolError:
+                usage = None
+            if usage is not None and not isinstance(error, _ProtocolErrorWithUsage):
+                cause = (
+                    error if isinstance(error, ProviderProtocolError) else ProviderProtocolError()
+                )
+                raise _ProtocolErrorWithUsage(usage, cause, accumulator.finish) from None
+            raise
 
     def _content_sink(self, request: ProviderRequest) -> Callable[[str], None] | None:
         sink = self.delta_sink
@@ -674,7 +855,7 @@ class OpenAICompatibleProvider:
 
     def _request_payload(self, request: ProviderRequest) -> dict[str, Any]:
         payload = openai_chat_request_payload(
-            request,
+            request_for_replay_target(request, self._target),
             model=self._target.model,
             tool_schema_mode=self._tool_schema_mode,
             thinking=self._thinking,
@@ -771,6 +952,9 @@ class OpenAICompatibleProvider:
         reasoning = message.metadata.get(PROVIDER_REASONING_KEY) if role == "assistant" else None
         if isinstance(reasoning, str):
             payload["reasoning_content"] = reasoning
+        fields = message.metadata.get(REPLAY_FIELDS_KEY) if role == "assistant" else None
+        if isinstance(fields, str):
+            apply_replay_fields(payload, fields)
         return payload
 
     @staticmethod
@@ -794,9 +978,11 @@ class OpenAICompatibleProvider:
         request: ProviderRequest,
         payload: Any,
         response: httpx.Response,
+        *,
+        stream: ChatStream | None = None,
     ) -> ProviderResponse:
         try:
-            return self._parse_response_payload(request, payload, response)
+            return self._parse_response_payload(request, payload, response, stream=stream)
         except ProviderProtocolError as error:
             # Parsing a malformed tool call must not turn a known billed response
             # into unknown spend. Never infer usage from text, caps or estimates.
@@ -837,6 +1023,8 @@ class OpenAICompatibleProvider:
         request: ProviderRequest,
         payload: Any,
         response: httpx.Response,
+        *,
+        stream: ChatStream | None = None,
     ) -> ProviderResponse:
         if not isinstance(payload, Mapping):
             raise ProviderProtocolError(public_message="invalid chat response: not an object")
@@ -853,42 +1041,47 @@ class OpenAICompatibleProvider:
             raise ProviderProtocolError(
                 public_message="invalid chat response: message is not an object"
             )
-        content = raw_message.get("content")
-        if content is None:
-            content = ""
-        if not isinstance(content, str):
-            raise ProviderProtocolError(
-                public_message="invalid chat response: content is not a string"
-            )
-
-        tool_calls = self._parse_tool_calls(raw_message.get("tool_calls", []))
-        reasoning = raw_message.get("reasoning_content")
-        if reasoning is not None and not isinstance(reasoning, str):
-            raise ProviderProtocolError(
-                public_message="invalid chat response: reasoning_content is not a string"
-            )
-        usage = self._parse_usage(payload.get("usage"))
-        model = payload.get("model")
-        if model is None or model in self._response_model_aliases:
-            model = self._target.model
         finish_reason = choice.get("finish_reason")
-        provider_request_id = response.headers.get("x-request-id") or payload.get("id")
-        for field_value in (model, finish_reason, provider_request_id):
-            if field_value is not None and not isinstance(field_value, str):
-                raise ProviderProtocolError(
-                    public_message="invalid chat response: model/finish_reason/id is not a string"
-                )
-        return ProviderResponse(
-            request_id=request.request_id,
-            message=Message(role=MessageRole.ASSISTANT, content=content),
+        if stream is not None:
+            parsed = stream.projected_response(
+                request.request_id, self.continuation_capability, self._target
+            )
+        else:
+            parsed = project_response(
+                ProviderResponse(
+                    request_id=request.request_id,
+                    message=Message(role=MessageRole.ASSISTANT, content=""),
+                    finish_reason=finish_reason if isinstance(finish_reason, str) else None,
+                ),
+                capability=self.continuation_capability,
+                redactor=self._redactor,
+                target=self._target,
+                wire_message=raw_message,
+            )
+        try:
+            tool_calls = self._parse_tool_calls(raw_message.get("tool_calls", []))
+            usage = self._parse_usage(payload.get("usage"))
+            model = payload.get("model")
+            provider_request_id = response.headers.get("x-request-id") or payload.get("id")
+            for field_value in (model, finish_reason, provider_request_id):
+                if field_value is not None and not isinstance(field_value, str):
+                    raise ProviderProtocolError(
+                        public_message=(
+                            "invalid chat response: model/finish_reason/id is not a string"
+                        )
+                    )
+            if model is None or model in self._response_model_aliases:
+                model = self._target.model
+        except ProviderProtocolError as error:
+            error.audit_response = parsed  # type: ignore[attr-defined]
+            error.audit_reasoning_blocks = [b.to_json() for b in parsed.reasoning_blocks]  # type: ignore[attr-defined]
+            raise
+        return replace(
+            parsed,
             tool_calls=tool_calls,
             usage=usage,
             model=model,
-            finish_reason=finish_reason,
             provider_request_id=provider_request_id,
-            # Kept only when this provider replays reasoning; otherwise it is dropped here,
-            # exactly as before (never public, never durable).
-            reasoning_content=(reasoning if self._thinking == "enabled" else None),
         )
 
     @staticmethod
@@ -936,38 +1129,30 @@ class OpenAICompatibleProvider:
         return tuple(parsed)
 
     @staticmethod
-    def _parse_usage(raw_usage: Any) -> ProviderUsage | None:
+    def _usage_fields(raw: Mapping) -> dict[str, Any]:
+        prompt_details = raw.get("prompt_tokens_details")
+        completion_details = raw.get("completion_tokens_details")
+        return {
+            "input_tokens": raw.get("prompt_tokens"),
+            "output_tokens": raw.get("completion_tokens"),
+            "total_tokens": raw.get("total_tokens"),
+            "cache_tokens": prompt_details.get("cached_tokens")
+            if isinstance(prompt_details, Mapping)
+            else None,
+            "reasoning_tokens": completion_details.get("reasoning_tokens")
+            if isinstance(completion_details, Mapping)
+            else None,
+        }
+
+    @classmethod
+    def _parse_usage(cls, raw_usage: Any) -> ProviderUsage | None:
         if raw_usage is None:
             return None
         if not isinstance(raw_usage, Mapping):
             raise ProviderProtocolError(
                 public_message="invalid chat response: usage is not an object"
             )
-        prompt = raw_usage.get("prompt_tokens")
-        completion = raw_usage.get("completion_tokens")
-        total = raw_usage.get("total_tokens")
-        if any(
-            isinstance(value, bool) or not isinstance(value, int)
-            for value in (prompt, completion, total)
-        ):
-            raise ProviderProtocolError()
         try:
-            prompt_details = raw_usage.get("prompt_tokens_details")
-            completion_details = raw_usage.get("completion_tokens_details")
-            cache_tokens = (
-                prompt_details.get("cached_tokens") if isinstance(prompt_details, Mapping) else None
-            )
-            reasoning_tokens = (
-                completion_details.get("reasoning_tokens")
-                if isinstance(completion_details, Mapping)
-                else None
-            )
-            return ProviderUsage(
-                cast(int, prompt),
-                cast(int, completion),
-                cast(int, total),
-                cache_tokens=cache_tokens,
-                reasoning_tokens=reasoning_tokens,
-            )
+            return ProviderUsage(**cls._usage_fields(raw_usage))
         except ValueError:
             raise ProviderProtocolError() from None

@@ -328,6 +328,7 @@ class AttemptLifecycleCommitsMixin(CommitServiceCore):
             intent = DispatchIntent(
                 intent_id=ids.intent_id("attempt", attempt_id),
                 kind="attempt",
+                role=attempt.role,
                 subject_id=attempt_id,
                 mission_id=task.mission_id,
                 state="PENDING",
@@ -496,20 +497,31 @@ class AttemptLifecycleCommitsMixin(CommitServiceCore):
             return claimed
 
     def record_agent_created(
-        self, intent_id: str, *, agent_id: str, expected_turn_id: str
+        self,
+        intent_id: str,
+        *,
+        agent_id: str,
+        expected_turn_id: str,
+        store_id: str,
+        profile_id: str,
     ) -> DispatchIntent:
         with self._store.transaction():
             intent = self._require_intent(intent_id)
             if intent.state in {"AGENT_CREATED", "SUBMITTED", "SETTLED"}:
-                if intent.agent_id != agent_id:
-                    raise CommitRejected(
-                        f"intent {intent_id} is bound to agent {intent.agent_id}, not {agent_id}"
-                    )
+                if (
+                    intent.agent_id,
+                    intent.expected_turn_id,
+                    intent.store_id,
+                    intent.profile_id,
+                ) != (agent_id, expected_turn_id, store_id, profile_id):
+                    raise CommitRejected(f"intent {intent_id}: execution binding differs on replay")
                 return intent
             updated = DispatchIntent(
                 **{
                     **intent.to_json(),
                     "state": "AGENT_CREATED",
+                    "store_id": store_id,
+                    "profile_id": profile_id,
                     "version": intent.version + 1,
                     "agent_id": agent_id,
                     "expected_turn_id": expected_turn_id,
@@ -531,6 +543,11 @@ class AttemptLifecycleCommitsMixin(CommitServiceCore):
                     "agent_id": agent_id,
                     "expected_turn_id": expected_turn_id,
                     "kind": intent.kind,
+                    "intent_id": intent_id,
+                    "subject_id": intent.subject_id,
+                    "role": intent.role,
+                    "store_id": store_id,
+                    "profile_id": profile_id,
                 },
             )
             return updated

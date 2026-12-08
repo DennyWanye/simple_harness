@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 
 import pytest
+
 from simple_harness.contracts import RequestId, RunId
 from simple_harness.contracts.messages import Message, MessageRole
 from simple_harness.execution.budget import BudgetPolicy, FrozenPriceEstimator
@@ -158,3 +159,243 @@ def test_same_logical_call_with_different_estimator_has_zero_second_transport() 
     asyncio.run(exercise())
     assert len(uow.records) == 1
     assert provider.calls == 1
+
+
+def _sqlite_handoff(uow):
+    uow.create_with_start_snapshot(
+        execution_session_id="s",
+        run_id="run-1",
+        request_id="root",
+        profile_key="agent.general",
+        driver_kind="react",
+        snapshot={"schema_version": 1},
+        event_id="created",
+        now=1.0,
+    )
+    _, lease = uow.claim_runtime_activation(
+        run_id="run-1",
+        owner_id="owner",
+        namespace="runtime.kernel",
+        now=2.0,
+        lease_ttl_seconds=100.0,
+    )
+    record = asyncio.run(
+        _coordinator(uow, RecordingProvider()).prepare_claim(
+            RunId("run-1"), _request(), execution_lease=lease, engine_turn_id="turn"
+        )
+    )
+    return uow.hand_off_provider_invocation(
+        record.invocation_id,
+        expected_version=record.version,
+        handed_off_at=10.0,
+        execution_lease=lease,
+    )
+
+
+def test_sqlite_attempt_concurrent_start_and_atomic_finish(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from simple_harness.execution.content_store import read_object
+    from simple_harness.execution.sqlite import Database, SqliteExecutionUnitOfWork
+    from simple_harness.execution.uow import UnitOfWorkConflict
+
+    path = tmp_path / "execution.db"
+    with Database.open(path, wal=True) as db:
+        uow = SqliteExecutionUnitOfWork(db)
+        handed = _sqlite_handoff(uow)
+
+        def start_from_another_connection(_):
+            with Database.open(path, wal=True) as writer:
+                return SqliteExecutionUnitOfWork(writer).start_provider_attempt(
+                    handed.invocation_id,
+                    handed.handoff_attempt,
+                    requested_model="m",
+                    target={"model": "m"},
+                    visibility="sdk_boundary",
+                    sdk_body={"messages": [{"role": "user", "content": "hi"}]},
+                )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            ids = list(pool.map(start_from_another_connection, range(2)))
+        assert ids[0] != ids[1]
+        rows = db.connection.execute(
+            "SELECT physical_ordinal,status,usage_json FROM provider_attempts ORDER BY 1"
+        ).fetchall()
+        assert [tuple(row) for row in rows] == [(1, "started", None), (2, "started", None)]
+        uow.finish_provider_attempt(ids[0], content={"body": "ok", "redaction_rules": []})
+        with pytest.raises(UnitOfWorkConflict):
+            uow.finish_provider_attempt(
+                ids[0], content={"body": "replaced", "redaction_rules": []}, error="fail"
+            )
+        row = db.connection.execute(
+            "SELECT status,content_ref,error_ref FROM provider_attempts WHERE attempt_id=?",
+            (ids[0],),
+        ).fetchone()
+        assert row["status"] == "succeeded" and row["error_ref"] is None
+        assert read_object(db, "attempt_content", row["content_ref"]) == {
+            "body": "ok",
+            "redaction_rules": [],
+        }
+        assert (
+            db.connection.execute(
+                "SELECT count(*) FROM request_objects "
+                "WHERE kind IN ('attempt_content','attempt_error')"
+            ).fetchone()[0]
+            == 1
+        )
+
+
+@pytest.mark.parametrize("reconcile", [False, True], ids=["settlement", "reconciliation"])
+def test_sqlite_response_object_failure_cannot_publish_a_partial_response(tmp_path, reconcile):
+    import json
+    import sqlite3
+
+    from simple_harness.contracts import thaw_json
+    from simple_harness.execution.budget import BudgetCharge
+    from simple_harness.execution.provider_invocations import provider_response_json
+    from simple_harness.execution.recovery import ResolutionOutcome
+    from simple_harness.execution.sqlite import Database, SqliteExecutionUnitOfWork
+
+    with Database.open(tmp_path / "execution.db") as db:
+        uow = SqliteExecutionUnitOfWork(db)
+        record = _sqlite_handoff(uow)
+        expanded = provider_response_json(
+            ProviderResponse(
+                record.request_id,
+                Message(MessageRole.ASSISTANT, "body-canary"),
+                reasoning_content="reasoning-canary",
+            )
+        )
+        if reconcile:
+            record = uow.settle_provider_invocation(
+                record.settle_unknown(error_code="timeout", at=12, expected_version=record.version),
+                expected_version=record.version,
+            )
+
+        def persist(snapshot):
+            if reconcile:
+                return uow.record_provider_reconciliation(
+                    record,
+                    outcome=ResolutionOutcome.COMPLETED,
+                    response_json=snapshot,
+                    usage_json={},
+                    budget_charge=BudgetCharge.unknown(),
+                    evidence_ref="confirmed",
+                    now=15,
+                )
+            return uow.settle_provider_invocation(
+                record.settle_succeeded(
+                    response_json=snapshot,
+                    usage_json={"budget": BudgetCharge.unknown().to_json()},
+                    at=15,
+                    expected_version=record.version,
+                ),
+                expected_version=record.version,
+            )
+
+        db.connection.execute(
+            "CREATE TEMP TRIGGER fail_reasoning BEFORE INSERT ON request_objects "
+            "WHEN NEW.kind='attempt_reasoning' BEGIN SELECT RAISE(ABORT,'CAS fault'); END"
+        )
+        with pytest.raises(sqlite3.IntegrityError, match="CAS fault"):
+            persist(expanded)
+        assert uow.read_provider_invocation(record.invocation_id) == record
+        assert (
+            db.connection.execute("SELECT count(*) FROM reconciliation_resolutions").fetchone()[0]
+            == 0
+        )
+        assert (
+            db.connection.execute(
+                "SELECT count(*) FROM request_objects "
+                "WHERE kind IN ('attempt_reasoning','attempt_content')"
+            ).fetchone()[0]
+            == 0
+        )
+        db.connection.execute("DROP TRIGGER fail_reasoning")
+        saved = persist(expanded)
+        stored = thaw_json(saved.response_snapshot)
+        assert "body-canary" not in json.dumps(stored)
+        assert "reasoning-canary" not in json.dumps(stored)
+        assert uow.read_provider_response_snapshot(stored) == expanded
+        assert uow.store_provider_response_snapshot(expanded) == stored
+        with pytest.raises(ValueError):
+            uow.store_provider_response_snapshot({**stored, "reasoning_ref": "0" * 64})
+        with pytest.raises(sqlite3.IntegrityError):
+            db.connection.execute(
+                "UPDATE provider_invocations SET response_json=json_set(response_json,"
+                "'$.reasoning_ref',?) WHERE invocation_id=?",
+                ("0" * 64, record.invocation_id),
+            )
+        if reconcile:
+            assert persist(expanded) == saved
+            payload = json.loads(
+                db.connection.execute(
+                    "SELECT payload_json FROM reconciliation_resolutions"
+                ).fetchone()[0]
+            )
+            assert payload["response"] == stored
+
+
+def test_host_can_decode_and_verify_frozen_response_without_private_replay(tmp_path, monkeypatch):
+    from simple_harness.contracts import CallId, thaw_json
+    from simple_harness.execution import response_objects
+    from simple_harness.execution.audit import audit_hash
+    from simple_harness.execution.budget import BudgetCharge
+    from simple_harness.execution.provider_invocations import (
+        provider_response_from_json,
+        provider_response_json,
+    )
+    from simple_harness.execution.sqlite import Database, SqliteExecutionUnitOfWork
+    from simple_harness.providers import ProviderToolCall
+    from simple_harness.providers.base import (
+        ProviderContinuationCapability,
+        ProviderContinuationMode,
+    )
+
+    with Database.open(tmp_path / "execution.db") as db:
+        uow = SqliteExecutionUnitOfWork(db)
+        handed = _sqlite_handoff(uow)
+        expanded = provider_response_json(
+            ProviderResponse(
+                handed.request_id,
+                Message("assistant", "reply"),
+                tool_calls=(ProviderToolCall(CallId("call"), "lookup", {"q": "A"}),),
+                reasoning_content="Bearer raw-secret-token",
+            ),
+            capability=ProviderContinuationCapability(ProviderContinuationMode.REASONING_REPLAY),
+        )
+        assert expanded["continuation"]["reasoning_content"] == "Bearer raw-secret-token"
+        uow.settle_provider_invocation(
+            handed.settle_succeeded(
+                response_json=expanded,
+                usage_json={"budget": BudgetCharge.unknown().to_json()},
+                at=12,
+                expected_version=handed.version,
+            ),
+            expected_version=handed.version,
+        )
+        reads = []
+        read_object = response_objects.read_object
+
+        def public_read(database, kind, ref):
+            reads.append(kind)
+            assert not kind.startswith("private_")
+            return read_object(database, kind, ref)
+
+        monkeypatch.setattr(response_objects, "read_object", public_read)
+        [head] = [
+            item
+            for item in uow.read_run_operation_audit(handed.run_id).operations
+            if item.kind == "provider" and item.record_type == "head"
+        ]
+        record = uow.read_provider_invocation(handed.invocation_id)
+        assert reads == []
+        raw = thaw_json(record.response_json)
+        decoded = provider_response_from_json(raw)
+        assert audit_hash(raw) == head.result_hash
+        assert decoded.message.content == "reply" and decoded.private_reasoning_content is None
+        assert decoded.tool_calls[0].call_id.value == "call"
+        assert thaw_json(decoded.tool_calls[0].arguments) == {"q": "A"}
+        assert "raw-secret-token" not in decoded.reasoning_content
+        assert record.response_json is record.response_json
+        assert reads == ["attempt_content", "attempt_reasoning"]

@@ -25,7 +25,7 @@ from ..runtime.deepseek_meter import (
     RelayDeepSeekCounter,
     RelayToolMargin,
 )
-from ..runtime.model_fallback import LEDGER_NAME, FallbackProvider
+from ..runtime.model_fallback import FallbackProvider
 from ..runtime.openai_upper_bound_meter import OpenAIUpperBoundCounter, RelayMargin
 from .settings import (
     DEEPSEEK_COUNTER_MODELS,
@@ -63,8 +63,9 @@ def provider_on_client(
     thinking: str | None,
     reasoning_effort: str | None = None,
     timeout: float | None = None,
+    extra_secrets: tuple[str, ...] = (),
 ) -> Any:
-    options: dict[str, Any] = {"stream": True}
+    options: dict[str, Any] = {"stream": True, "extra_secrets": extra_secrets}
     if config.allow_private_http:
         options["allow_private_http"] = True
     if thinking is not None:
@@ -84,28 +85,28 @@ def provider_on_client(
 
 
 def build_providers(
-    config: ModelConfig, client: httpx.AsyncClient, *, state_dir: Path | None = None
+    config: ModelConfig, client: httpx.AsyncClient, *, extra_secrets: tuple[str, ...] = ()
 ) -> tuple[Any, Any]:
     """``(普通提供方, 思考提供方)``；不是 DeepSeek 时思考提供方为 None，只有普通池。
-    配了 ``fallback_model`` 时普通提供方外面套一层回退（台账落在 ``state_dir``）。"""
+    配了 ``fallback_model`` 时普通提供方外面套一层回退。"""
 
     deepseek = is_deepseek(config)
     # DeepSeek 默认思考而不回放思考的工具循环会被拒：名字像 DeepSeek 的（哪怕没有认证计数器）
     # 普通池也显式关思考
     plain_thinking = "disabled" if deepseek or "deepseek" in config.model.lower() else None
-    plain = provider_on_client(client, config, thinking=plain_thinking)
+    plain = provider_on_client(client, config, thinking=plain_thinking, extra_secrets=extra_secrets)
     if config.fallback_model is not None:
         backup = provider_on_client(
             client,
             replace(config, model=config.fallback_model, fallback_model=None),
             thinking="disabled" if "deepseek" in config.fallback_model.lower() else None,
+            extra_secrets=extra_secrets,
         )
         plain = FallbackProvider(
             plain,
             backup,
             primary_model=requested_model(config),
             fallback_model=config.fallback_model,
-            ledger_path=None if state_dir is None else Path(state_dir) / LEDGER_NAME,
         )
     if not deepseek:
         return plain, None
@@ -115,6 +116,7 @@ def build_providers(
         thinking="enabled",
         reasoning_effort=THINKING_EFFORT,
         timeout=THINKING_TIMEOUT,
+        extra_secrets=extra_secrets,
     )
     return plain, thinking
 

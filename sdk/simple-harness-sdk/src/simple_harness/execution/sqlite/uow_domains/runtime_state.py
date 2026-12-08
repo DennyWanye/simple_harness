@@ -804,7 +804,7 @@ class RuntimeStateMixin(ExecutionUnitOfWorkCore):
             """,
             (RecoveryKind(kind).value, ledger_identity, handoff_attempt),
         ).fetchone()
-        return None if row is None else _reconciliation_resolution(row)
+        return None if row is None else _reconciliation_resolution(row, self.database)
 
     def _request_run_cancel_on_connection(
         self,

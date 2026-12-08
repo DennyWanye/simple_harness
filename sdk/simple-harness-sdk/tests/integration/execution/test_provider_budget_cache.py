@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from agent_orchestrator.runtime.provider_budget_guard import request_output_cap
 from simple_harness.contracts import RequestId, RunId
 from simple_harness.contracts.messages import Message, MessageRole
 from simple_harness.execution.budget import BudgetCharge, BudgetChargeKind, BudgetPolicy
@@ -13,10 +14,10 @@ from simple_harness.execution.provider_invocations import (
     ProviderInvocationRecord,
     provider_invocation_id,
     provider_request_fingerprint,
-    provider_request_json,
+    provider_response_json,
 )
 from simple_harness.execution.sqlite import Database, SqliteExecutionUnitOfWork
-from simple_harness.providers import ProviderRequest, ProviderTarget
+from simple_harness.providers import ProviderRequest, ProviderResponse, ProviderTarget
 
 RUN = RunId("run-1")
 
@@ -59,7 +60,7 @@ def _claim(uow, lease, ordinal: int) -> ProviderInvocationRecord:
         estimator_digest=None,
         reservation=BudgetCharge.unknown(),
         claimed_at=10.0 + ordinal,
-        request_json=provider_request_json(request),
+        request_ref=uow.store_provider_request(request),
     )
     # 这里只测快照缓存，不测预算拒绝：允许在途预留未知
     policy = BudgetPolicy(refuse_on_unknown=False)
@@ -80,7 +81,9 @@ def _settle_known(uow, record: ProviderInvocationRecord, micros: int) -> Provide
     charge = BudgetCharge(BudgetChargeKind.TRUSTED_USAGE, micros, "price-v1")
     return uow.settle_provider_invocation(
         record.settle_succeeded(
-            response_json={"text": "ok"},
+            response_json=provider_response_json(
+                ProviderResponse(record.request_id, Message(MessageRole.ASSISTANT, "ok"))
+            ),
             usage_json={
                 "usage": {"input_tokens": 1, "output_tokens": 1},
                 "budget": charge.to_json(),
@@ -148,7 +151,9 @@ def test_a_changed_row_is_decoded_again_and_a_row_awaiting_accounting_every_time
     handed = _handed_off(uow, lease, 2)
     pending = uow.settle_provider_invocation(
         handed.settle_succeeded(
-            response_json={"text": "ok"},
+            response_json=provider_response_json(
+                ProviderResponse(handed.request_id, Message(MessageRole.ASSISTANT, "ok"))
+            ),
             usage_json={"usage": None, "budget": BudgetCharge.unknown().to_json()},
             at=31.0,
             expected_version=handed.version,
@@ -159,3 +164,15 @@ def test_a_changed_row_is_decoded_again_and_a_row_awaiting_accounting_every_time
         seen.clear()
         assert uow.read_provider_budget(RUN).has_unknown_charge
         assert pending.invocation_id in seen
+
+
+def test_budget_cap_reads_only_the_envelope_header(tmp_path, monkeypatch):
+    uow, lease = _world(tmp_path)
+    record = _claim(uow, lease, 1)
+
+    def unexpected_full_request(*args):
+        raise AssertionError("budget read loaded request content")
+
+    monkeypatch.setattr(SqliteExecutionUnitOfWork, "read_provider_request", unexpected_full_request)
+    persisted = uow.read_provider_invocation(record.invocation_id)
+    assert request_output_cap(persisted) == 10

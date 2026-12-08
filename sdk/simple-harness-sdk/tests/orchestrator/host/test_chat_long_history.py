@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """长期主会话：一句话的开销不随历史长。
 
-聊天层算用量、记基线时只解码本回合新增的调用；基线存 rowid 水位而不是整份编号清单。
+聊天层按持久引擎回合只解码本回合的调用。
 改坏检验：`_usage` 改回解码全部记录 → 第 8 句解码次数大于第 2 句，变红。"""
 
 from __future__ import annotations
@@ -41,8 +41,13 @@ def test_turn_decodes_do_not_grow_with_history(tmp_path, monkeypatch):
                 await session.send(f"第 {i} 句", key=f"k{i}")
                 counts.append(len(seen))
             assert counts[-1] == counts[0] <= 4, counts
-            baselines = session._store.rows("invocation_baselines")
-            assert baselines and all(isinstance(value, int) for value in baselines)
+            assert not session._store.rows("invocation_baselines")
+            assert (
+                session._store.connection.execute(
+                    "SELECT COUNT(*) FROM chat_turn_bindings"
+                ).fetchone()[0]
+                == 8
+            )
         finally:
             await session.close()
 

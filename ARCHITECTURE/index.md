@@ -1,3 +1,17 @@
+最后更新：2026-12-09（`sdk/audit-export`，审计导出单元 5）。
+
+SDK 源码现提供运行审计入口。已认证 Host 可以用会话号分页查看历史、读取已确认的公开内容并导出可离线核验的 JSONL。手机接入示例及字段表见[运行审计](../sdk/simple-harness-sdk/docs/orchestration-host.md#运行审计)，本地验证情况见 [SDK 编排架构](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)。
+
+SDK 审计导出单元 4 已在真实 Session 和执行池上验证提交身份、跨 profile 委派、按引擎回合结算、上下文引用与准入事实。字段关系和本地验证记录见[单元 4 交付报告](../plans/2026-12-09-agent-audit-export/step4-delivery.md)。
+
+工具执行与人工控制已接入 SDK 审计。执行库和 Session 账本按调用追加脱敏观察，可分别查看返回全文、实际交给模型的内容和迟到值。四组定向回归共 627 项通过，14 项可选依赖跳过。[SDK 编排边界与验收证据](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)
+
+SDK 流式模型审计先向预览发布安全正文，再分批提交到执行库。成功封口后，逻辑调用和物理尝试共用一份公开正文和一份公开思考。中断时按最后确认偏移读取分段。单元 2b 与两组前序回归共 455 项通过，14 项可选依赖跳过。[SDK 编排边界与验收证据](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)
+
+SDK 模型审计已接通非流式实际出站、回退、脱敏思考与私有回放。单元 2a 与第 1 步联合回归共 403 项通过、14 项可选依赖跳过，覆盖公开回复去重、独立私有续接对象的回放字节和子工作流完成后父 ReAct Run 续接。[SDK 编排边界与验收证据](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)
+
+SDK 执行请求已切换为消息级内容寻址，Host 开始写入前校验数据根。单元 1 定向验证为 319 通过、14 项可选依赖跳过，ARP schema 专项另有 7 通过。详见[编排边界](AGENT_ORCHESTRATION.md)和[SDK 架构与本地验证索引](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)。
+
 最后更新：2026-10-30 14:12:46 +08:00（SDK opt.222 本地发版及 Host 钉版完成）。
 AIPhone P1 同键重放修复经 Opus 独立只读审阅 PASS（2bdc91e4b）后发布；SDK `dd09537dc`，
 Host `003ba129e`，正式安装 `0.13.0.dev20260925+opt.222`，部署清单 VALIDATED，848 项来源与包含清单的 849 项源码／wheel／安装一致。

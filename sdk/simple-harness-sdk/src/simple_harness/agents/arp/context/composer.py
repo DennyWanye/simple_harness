@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 DennyWanye
 # SPDX-License-Identifier: Apache-2.0
 
-"""``NativeContextComposer`` behind the original ``ContextPort`` and ``request_preparer`` (§3.2, §4).
+"""原生上下文组合器通过 ContextPort 与 request_preparer 准备请求。
 
 Two moments, both on the original seams:
 
@@ -68,7 +68,8 @@ def recall_message(item: Mapping[str, Any], text: str) -> Message:
     body = _RECALL_TAG.sub(r"&lt;\1recalled_history", text)
     return Message(
         MessageRole.USER,
-        f'<recalled_history chunk="{item["chunk_id"]}" provenance="{item["provenance"]}" untrusted="true">\n'
+        f'<recalled_history chunk="{item["chunk_id"]}" '
+        f'provenance="{item["provenance"]}" untrusted="true">\n'
         f"{body}\n</recalled_history>",
         metadata={
             "derived": True,
@@ -450,7 +451,7 @@ class ArpContextPort(JournalContextPort):
             messages.extend(self._group_messages(prepared.snapshot.group(group.id)))
         restored, _ = restore_wire_messages(
             tuple(messages),
-            self._connection(),
+            self._uow.database,
             prepared.session.agent_id,
             replay_reasoning=self.replay_reasoning,
         )
@@ -749,7 +750,7 @@ class ArpContextPort(JournalContextPort):
             messages.extend(self._group_messages(snapshot.group(group_id)))
         restored, _ = restore_wire_messages(
             tuple(messages),
-            self._connection(),
+            self._uow.database,
             session.agent_id,
             replay_reasoning=self.replay_reasoning,
         )
@@ -856,7 +857,7 @@ def _shrink(selection: Selection) -> Selection | None:
 
 
 class ArpContextRejected(ProviderRequestRejectedError):
-    """A definite, pre-call refusal of the request by the native composer (never retried blindly)."""
+    """上下文组合失败发生在出站前，调用方可以按确定性拒绝处理。"""
 
     __slots__ = ("arp_code", "detail")
     error_code = "arp_context_rejected"

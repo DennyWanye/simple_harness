@@ -5,7 +5,7 @@ import json
 from simple_harness.contracts import RunId, thaw_json
 from simple_harness.execution.audit import RunAuditUnavailable, audit_hash
 from simple_harness.execution.effects import internal_effect_identity
-from simple_harness.execution.provider_invocations import provider_response_from_json
+from simple_harness.execution.provider_invocations import provider_tool_calls_from_json
 
 from .audit_witness import CLAIM_SOURCES
 from .command_audit import command_coverage
@@ -237,13 +237,13 @@ def _response_coverage(run_id, row, inputs):
     """Every actual proposal has a disposition even when no effect was created."""
 
     raw = json.loads(row["response_json"])
-    response = provider_response_from_json(raw)
+    calls = provider_tool_calls_from_json(raw["tool_calls"])
     proposal_hash = audit_hash(
         {
             "request": row["request_id"],
             "calls": [
                 {"call": c.call_id.value, "name": c.name, "arguments": thaw_json(c.arguments)}
-                for c in response.tool_calls
+                for c in calls
             ],
         }
     )
@@ -266,7 +266,7 @@ def _response_coverage(run_id, row, inputs):
         return {"tool_preflight_interval_unverified"}
     if "completed" not in preflight:
         return set()
-    if not response.tool_calls:
+    if not calls:
         return set()
     prefix = run_id + ":provider-turn:"
     if not row["request_id"].startswith(prefix):
@@ -274,7 +274,7 @@ def _response_coverage(run_id, row, inputs):
     turn_text = row["request_id"][len(prefix) :]
     if not turn_text.isdigit():
         return {"proposal_call_identity_unverified"}
-    for ordinal, call in enumerate(response.tool_calls):
+    for ordinal, call in enumerate(calls):
         internal, effect = internal_effect_identity(
             RunId(run_id), int(turn_text), call.call_id.value, ordinal
         )

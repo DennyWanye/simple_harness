@@ -29,6 +29,8 @@ import logging
 from collections.abc import Callable, Mapping
 from typing import Any
 
+from simple_harness.providers.attempts import invoke_provider
+
 from .model_fallback import run_of
 
 logger = logging.getLogger(__name__)
@@ -212,6 +214,8 @@ class OutputStream:
 class StreamSignals:
     """提供方最外层：一次调用结束发 ``end``、抛错发 ``error``；别的都透传。"""
 
+    manages_provider_attempts = True
+
     def __init__(self, inner: Any, stream: OutputStream) -> None:
         self._inner = inner
         self._stream = stream
@@ -225,7 +229,7 @@ class StreamSignals:
 
     async def invoke(self, request: Any, *, cancel: Any) -> Any:
         try:
-            response = await self._inner.invoke(request, cancel=cancel)
+            response = await invoke_provider(self._inner, request, cancel=cancel)
         except BaseException as error:
             self._stream.failed(request, error)
             raise

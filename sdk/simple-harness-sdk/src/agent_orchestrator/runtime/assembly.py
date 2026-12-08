@@ -27,10 +27,10 @@ from simple_harness.agents.context.budget import ContextPolicy
 from simple_harness.agents.context.tokenizer import TokenizerPort, UpperBoundTokenizer
 from simple_harness.agents.ports import AgentRuntimePorts
 from simple_harness.agents.runtime import AgentRuntime
-from simple_harness.tools.runtime_catalog import ToolExposurePolicy
 from simple_harness.contracts import canonical_json
 from simple_harness.execution.provider_admission import LocalProviderAdmission, ProviderHandoffFence
 from simple_harness.runtime.consumer_adapter import ConsumerRuntimePolicies
+from simple_harness.tools.runtime_catalog import ToolExposurePolicy
 
 from ..artifacts.workspace import WorkspaceManager
 from ..contracts import Budget
@@ -39,6 +39,7 @@ from ..orchestrator.occurrence_tasks import DEFAULT_TASK_MAX_TOKENS
 from ..orchestrator.root_review import DEFAULT_MAX_CUTS_PER_REVISION
 from ..planning.htn.backend_port import PlanningBackend, PlanningLimits
 from ..scheduling.backpressure import BackpressureLimits
+from ..storage.data_root import open_data_root
 from .agent_worker import AgentBridge
 from .control_commands import ControlCommand
 from .domain_tools import DomainTool
@@ -52,6 +53,7 @@ OWNER_SCOPE = "agent-orchestrator"  # D3-10': one scope shared by every orchestr
 @dataclass(frozen=True, slots=True)
 class OrchestratorConfig:
     evidence_root: Path
+    data_root: Path | None = field(default=None, kw_only=True)
     model: str = "agent-model"
     owner_id: str = "agent-orchestrator"
     max_concurrency: int = 2
@@ -482,6 +484,7 @@ def assemble_orchestrator_runtime(
     """One pool per runtime profile (D6-5').  ``provider`` alone is the single-profile
     path every earlier step used: the ``default`` profile with ``config.model``."""
 
+    open_data_root(config.data_root or config.evidence_root)
     config.evidence_root.mkdir(parents=True, exist_ok=True)
     if profiles is None:
         if provider is None:
@@ -542,6 +545,7 @@ def assemble_orchestrator_runtime(
             # authorization port; the ARP factory refuses AllowAll by name.
             authorization=native.authorization,
             database_path=str(database),
+            content_root=(config.data_root or config.evidence_root) / "content",
             tool_executor=gateway,
             tool_exposure_policy=config.tool_exposure_policy,
             tool_names=(*TOOL_NAMES, *config.domain_tools, *config.control_commands),

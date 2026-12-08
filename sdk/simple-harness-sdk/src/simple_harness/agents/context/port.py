@@ -29,6 +29,7 @@ from simple_harness.contracts import JsonValue, RunId, canonical_json, thaw_json
 from simple_harness.contracts.messages import Message
 from simple_harness.execution.base_agent import AgentJournalRecord
 from simple_harness.execution.provider_invocations import provider_request_fingerprint
+from simple_harness.execution.response_objects import read_replay_continuation
 from simple_harness.execution.sqlite.uow import SqliteExecutionUnitOfWork
 from simple_harness.execution.uow import ExecutionLease
 from simple_harness.providers import ProviderRequest, ProviderToolSpec
@@ -55,7 +56,7 @@ class ContextRequiredContentTooLarge(ProviderRequestRejectedError):
 
     def __init__(self, *, detail: dict[str, JsonValue]) -> None:
         super().__init__()
-        self.detail = detail
+        self.detail = dict(detail)
 
 
 def _classify(append_id: str, run_id: str) -> tuple[str, str | None, str]:
@@ -140,12 +141,11 @@ class JournalContextPort:
         ).fetchone()
         if row is None:
             return 0  # not settled yet: not cached, the group may still be in flight
-        try:
-            continuation = json.loads(str(row[0])).get("continuation") or {}
-        except (TypeError, ValueError, AttributeError):
-            continuation = {}
-        text = continuation.get("reasoning_content") if isinstance(continuation, dict) else None
-        overhead = self._tokenizer.count_text(text) if isinstance(text, str) and text else 0
+        continuation = read_replay_continuation(self._uow.database, json.loads(row[0]))
+        fields = (continuation.get("reasoning_content"), continuation.get("replay_fields"))
+        overhead = sum(
+            self._tokenizer.count_text(text) for text in fields if isinstance(text, str) and text
+        )
         self._counts[key] = overhead
         return overhead
 
@@ -228,12 +228,20 @@ class JournalContextPort:
                     "seqs": list(assembly.selected_seqs),
                     "dropped": [list(r) for r in assembly.dropped_ranges],
                     "tools": tool_tokens,
+                    "summary": assembly.summary.to_dict() if assembly.summary else None,
                 }
             ).encode("utf-8")
         ).hexdigest()
         selection_id = (
             f"{agent_id}:selection:{highwater}:{self.policy_hash[:12]}:{assembly_hash[:12]}"
         )
+        summary: dict[str, JsonValue] | None = None
+        if assembly.summary is not None:
+            summary = {
+                "text": assembly.summary.to_dict()["content"],
+                "dropped_ranges": [list(r) for r in assembly.dropped_ranges],
+                "units": len(assembly.dropped_units),
+            }
         self._uow.record_agent_context_selection(
             selection_id=selection_id,
             agent_id=agent_id,
@@ -248,23 +256,12 @@ class JournalContextPort:
             budget_tokens=budget,
             policy_hash=self.policy_hash,
             tokenizer_fingerprint=self._tokenizer.fingerprint,
+            summary_source_hash=assembly.summary_source_hash,
+            summary_json=summary,
+            # 该路径只读 Journal。原生检索的编号已固化在 ARP 请求的 retrieval_receipt_ref。
+            recall_ref=None,
             now=self._clock(),
         )
-        if assembly.summary is not None and assembly.summary_source_hash is not None:
-            self._uow.upsert_agent_summary(
-                agent_id=agent_id,
-                scope="dropped_history",
-                from_seq=assembly.dropped_ranges[0][0],
-                to_seq=assembly.dropped_ranges[-1][1],
-                source_hash=assembly.summary_source_hash,
-                summary_json={
-                    "text": assembly.summary.content,
-                    "dropped_ranges": [list(r) for r in assembly.dropped_ranges],
-                    "units": len(assembly.dropped_units),
-                },
-                generated_by="structural:v1",
-                now=self._clock(),
-            )
         return ContextSnapshot(highwater, messages)
 
     def _read_bounded(
@@ -389,9 +386,16 @@ class JournalContextPort:
             execution_lease=execution_lease,
             now=self._clock(),
         )
-        # A snapshot for the caller's CAS chain (every ReAct append site reads only
-        # ``revision``); selections are recorded only by ``load``, never by appends.
-        return ContextSnapshot(highwater, ())
+        # 重放现有 append 时，预览可能指向早于当前 highwater 的全文，故使用实际落账行。
+        visible = next(
+            (
+                _message(thaw_json(row.message_json))
+                for row in stored
+                if row.kind == "tool_result" and row.visibility == "context"
+            ),
+            None,
+        )
+        return ContextSnapshot(highwater, (), appended_tool_message=visible)
 
     # ---- large tool results --------------------------------------------------
 

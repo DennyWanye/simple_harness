@@ -39,7 +39,6 @@ from simple_harness.execution.sqlite import Database
 from simple_harness.execution.sqlite.base_agent.turns import (
     AgentInstanceCapExceeded as InstanceCapConflict,
 )
-from simple_harness.execution.sqlite.database import ExecutionSchemaIncompatible
 from simple_harness.execution.sqlite.uow import SqliteExecutionUnitOfWork
 from simple_harness.execution.uow import UnitOfWorkConflict
 from simple_harness.providers import ProviderToolSpec
@@ -132,13 +131,7 @@ def assemble_runtime(
 ) -> AssembledRuntime:
     """Compose the kernel for BaseAgents; root and child profiles both drive ``base_agent``."""
 
-    database = Database.open(ports.database_path)
-    if database.schema_version < 10:
-        database.close()
-        raise ExecutionSchemaIncompatible(
-            "execution database requires schema v10 for BaseAgents; "
-            "use migrate_execution_to_v10 (after migrate_execution_to_v9)"
-        )
+    database = Database.open(ports.database_path, content_root=ports.content_root)
     uow = SqliteExecutionUnitOfWork(database)
     tools: tuple[Tool, ...] = ()
     if ports.tool_executor is not None:
@@ -203,7 +196,9 @@ def assemble_runtime(
     continuation_capability = continuation_capability_of(ports.provider)
     replay_reasoning = replays_reasoning(ports.provider)
     # The consumer provider adapter reports pricing_key "consumer"; the estimator must match.
-    estimator = ports.policies.estimator or FrozenPriceEstimator("consumer-v1", "consumer", 0, 0)
+    estimator = ports.policies.estimator or FrozenPriceEstimator(
+        "consumer-v1", "consumer", 0, 0, admission_placeholder=True
+    )
     budget_policy = ports.policies.budget_policy
     provider_coordinator = ProviderInvocationCoordinator(
         uow=uow,

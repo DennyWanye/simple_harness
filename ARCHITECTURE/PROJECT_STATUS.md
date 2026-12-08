@@ -1,3 +1,19 @@
+最后更新：2026-12-09（`sdk/audit-export`，审计导出单元 5）。
+
+运行审计 reader 与 JSONL 导出已接入 SDK 工作树。真实 Session 的首个请求对应 3 条逻辑调用、4 次 HTTP 模型请求和 1 次 HTTP 工具请求。第二次请求复用同一 Agent 后，第一轮导出仍只含第一轮的 4 次出站。复审回归覆盖源码脱敏后的可读尾部，以及 1,114,142 字节工具结果分块读取时的实际建图和渲染次数。当前交付阶段为源码验证，分支为 `sdk/audit-export`；合并及发版由审查人执行。[接口、字节边界与验证](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)
+
+单元 4 的累计回归在 47 个文件中取得 902 通过、0 失败、14 项可选记忆 SDK 跳过。
+
+审计导出单元 4 在 SDK 源码中补齐回合、委派、消费、检索与预算的写入关系。单回合用量按实际引擎编号从所属执行库读取；同号调用跨库分别归属。公开遍历与导出留待单元 5。当前分支为 `sdk/audit-export`，未合并、未发版。[字段与验收证据](../plans/2026-12-09-agent-audit-export/step4-delivery.md)
+
+审计导出单元 3 已在工作树完成源码定向验收。工具调用、错误与人工输入按观察写入，connector 和语音直达在 Session 独立记账。四组指定回归依次为 172、52、88、315 项通过，共 0 失败，14 项缺少可选 Memory SDK 而跳过。任务书的后续单元为调用树遍历和公开 reader，候选源码清单发布门为 `NOT_RUN`。[SDK 编排边界与验收证据](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)
+
+Agent 运行审计导出单元 2b 已完成源码定向验收。成功流的公开正文、思考各存一份，失败或中断的尝试保留已确认分段。用例覆盖 32 KiB / 250 ms 批提交、单批背压、跨片段脱敏、封口事务回滚及进程终止恢复。三个指定组分别 52、88、315 项通过，共 455 项通过、0 失败，14 项缺少可选 Memory SDK 而跳过。[SDK 编排边界与验收证据](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)
+
+Agent 运行审计导出单元 2a 已完成源码定向验收，子工作流完成后的父 ReAct 续接已修复。单元 2a 与第 1 步联跑 18 个文件，在私有续接简化后分别 88 通过、315 通过，共 0 失败；第 1 步有 14 项缺少可选 Memory SDK 而跳过。逻辑调用和对应物理尝试共享公开正文和思考，同目标回放读取一个完整私有对象。逻辑调用、实际出站、非流式思考、私有回放、回退和 provider 错误证据已接通。工具观察、调用树遍历、公开 reader 和发版仍待后续单元。[SDK 编排边界与验收证据](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)
+
+Agent 运行审计导出已完成单元 1 的请求持久化接线：执行库 v12、原生 ARP v13、数据根格式 v1 随新根默认启用。计划内 319 通过、0 失败、14 项缺少可选 Memory SDK 而跳过，ARP schema 专项 7 通过。单元 1 已验证 checkpoint 先于调用记录落盘后冷恢复。详见[单元范围](../plans/2026-12-09-agent-audit-export/00-PLAN.md)及[验证记录](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)。
+
 最后更新：2026-12-01（SDK opt.233 候选第五轮，分支 `sdk/verification-only`）。
 
 SDK 的交付分类已按拼写键核对所有写入、底清单和任务种子。离线宿主复现中，交付步以 `FACTS.md` 原样重写后，最终条目 `facts.md` 标为 `false`，筛选写回得到 `AAAA`。验证尝试的历史关联完整或缺失时均已验证。指定套件 701 通过、37 项环境跳过，另有 102 项规划用途回归通过。SDK 包版本为 opt.232，候选部署清单 861 项源码哈希匹配，发布门 `NOT_RUN`。[模块事实源](AGENT_ORCHESTRATION.md) · [宿主交付契约](../sdk/simple-harness-sdk/docs/orchestration-host.md#交付改动集与写回)

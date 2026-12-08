@@ -119,11 +119,17 @@ class DispatchIntent:
     lease_expires_at: float | None
     replays: int
     created_at: float
+    role: str | None = None
+    store_id: str | None = None
+    profile_id: str | None = None
 
     def to_json(self) -> dict[str, Any]:
         return {
             "intent_id": self.intent_id,
             "kind": self.kind,
+            "role": self.role,
+            "store_id": self.store_id,
+            "profile_id": self.profile_id,
             "subject_id": self.subject_id,
             "mission_id": self.mission_id,
             "state": self.state,
@@ -193,6 +199,9 @@ def _event_from_row(row: sqlite3.Row) -> Event:
 def _intent_from_row(row: sqlite3.Row) -> DispatchIntent:
     return DispatchIntent(
         intent_id=row["intent_id"],
+        role=row["role"],
+        store_id=row["store_id"],
+        profile_id=row["profile_id"],
         kind=row["kind"],
         subject_id=row["subject_id"],
         mission_id=row["mission_id"],

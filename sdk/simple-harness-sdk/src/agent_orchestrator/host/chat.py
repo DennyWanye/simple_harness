@@ -20,8 +20,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import sqlite3
 import time
 from collections.abc import Callable, Mapping
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -32,6 +34,7 @@ from simple_harness.agents.contracts import AgentTurnState
 from simple_harness.agents.runtime import agent_id_for
 from simple_harness.contracts import thaw_json
 from simple_harness.contracts.identity import RunId
+from simple_harness.execution.sqlite import Database, SqliteExecutionUnitOfWork
 
 from ..contracts import Budget
 from ..deployment.native_pools import NATIVE_OUTPUT_TOKENS, calibrated, native_profile_id
@@ -162,8 +165,8 @@ class ChatService:
         # 上次宿主关掉时还在跑的回合：叫醒它跑完（结果进执行库；它的预留已按上限结清）
         try:
             await self._recover_pending_turns()
-        except Exception:  # noqa: BLE001 - 恢复失败不挡新回合
-            logger.exception("chat pool recovery failed")
+        except Exception as error:  # noqa: BLE001 - 恢复失败不挡新回合
+            logger.error("chat pool recovery failed: %s", self._host.safe_error(error))
         self._reconcile_reservations()
 
     async def _recover_pending_turns(self) -> None:
@@ -201,7 +204,9 @@ class ChatService:
                         self._tool_catalog, role, binding.allowed_tools, name, arguments
                     )
                 except ValueError as error:
-                    raise ChatRequestError("not_found_or_forbidden", str(error)) from error
+                    raise ChatRequestError(
+                        "not_found_or_forbidden", self._host.safe_error(error)
+                    ) from error
 
             return invoke
 
@@ -235,10 +240,46 @@ class ChatService:
         return tuple(entry.name for entry in self._tool_catalog.visible(role))
 
     def _budget_subject(self, agent: Any, input_id: str) -> str:
-        return f"{self.reservation_prefix}{agent.agent_id}:{input_id}"
+        return f"{self.reservation_prefix}{self._store_id()}:{agent.agent_id}:{input_id}"
 
-    def _seen_before(self, pool: Any, agent: Any, input_id: str) -> set[str]:
-        return {row[1] for row in self._invocation_rows(pool, agent.run_id)}
+    def _binding_transaction(self):
+        return self._ledger()[0].transaction()
+
+    def _store_id(self) -> str:
+        return self._pool().execution_db.resolve().relative_to(self._host.root.resolve()).as_posix()
+
+    def _register_turn(
+        self, session_id: str, parent: str, subject: str, agent: Any, input_id: str, may_nudge: bool
+    ) -> str:
+        engine_turn_id = agent.turn_id_for(input_id)
+        values = (
+            session_id,
+            parent,
+            self._store_id(),
+            self.profile_id,
+            agent.agent_id,
+            input_id,
+            engine_turn_id,
+            subject,
+            int(may_nudge),
+        )
+        with self._binding_transaction() as db:
+            db.execute(
+                "INSERT INTO chat_turn_bindings(session_id,session_turn_id,store_id,profile_id,"
+                "agent_id,engine_input_id,engine_turn_id,subject_id,may_nudge,observed_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(store_id,engine_turn_id) DO NOTHING",
+                (*values, time.time()),
+            )
+            row = db.execute(
+                "SELECT session_id,session_turn_id,store_id,profile_id,agent_id,engine_input_id,"
+                "engine_turn_id,subject_id,may_nudge FROM chat_turn_bindings "
+                "WHERE store_id=? AND engine_turn_id=?",
+                (values[2], engine_turn_id),
+            ).fetchone()
+            if tuple(row) != values:
+                raise ChatRequestError("idempotency_conflict", "引擎回合已绑定其他输入或预留")
+        return engine_turn_id
 
     async def close(self) -> None:
         assembled, self._assembled = self._assembled, None
@@ -247,8 +288,8 @@ class ChatService:
         if assembled is not None:
             try:
                 await assembled.__aexit__(None, None, None)
-            except Exception:  # noqa: BLE001
-                logger.exception("chat pool close failed")
+            except Exception as error:  # noqa: BLE001
+                logger.error("chat pool close failed: %s", self._host.safe_error(error))
 
     def scope_of(self, run_id: str) -> dict[str, Any] | None:
         """输出流问：这个运行是不是某个聊天会话。"""
@@ -275,23 +316,60 @@ class ChatService:
     # ---- 一回合 --------------------------------------------------------------------------
 
     def _reconcile_reservations(self) -> None:
-        """上次没结清的聊天预留（回合在途时宿主被关、结算时账本打不开）：按上限结清——
-        可以多算不可以少算，也不能让月账永远占着。"""
-
         try:
-            store, ledger = self._ledger()
+            store, _ = self._ledger()
         except ChatRequestError:
             return
-        with store.transaction():
-            rows = store.connection.execute(
-                "SELECT subject_id FROM budget_reservations"
-                " WHERE subject_id LIKE ? AND state = 'RESERVED'",
+        with store.read_view():
+            subjects = store.connection.execute(
+                "SELECT subject_id FROM budget_reservations "
+                "WHERE subject_id LIKE ? AND state='RESERVED'",
                 (self.reservation_prefix + "%",),
             ).fetchall()
-            for (subject,) in rows:
-                ledger.settle_at_upper_bound(subject_id=str(subject))
-        if rows:
-            logger.warning("chat: %d leftover reservations settled at the upper bound", len(rows))
+        for (subject,) in subjects:
+            self._reconcile_subject(subject)
+
+    @contextmanager
+    def _usage_store(self, store_id: str):
+        if store_id == self._store_id():
+            yield self._pool().runtime.uow
+            return
+        # 旧 profile 的预留仍属原库；以只读连接取其结算事实。
+        root = self._host.root.resolve()
+        path = (root / store_id).resolve()
+        if not path.is_relative_to(root):
+            raise ChatRequestError("incompatible_store_version", "执行库不属于当前数据根")
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as conn:
+            conn.row_factory = sqlite3.Row
+            yield SqliteExecutionUnitOfWork(Database(path, conn, content_root=root / "content"))
+
+    def _reconcile_subject(self, subject: str) -> None:
+        with self._binding_transaction() as db:
+            rows = db.execute(
+                "SELECT store_id,engine_turn_id,session_id,session_turn_id,may_nudge "
+                "FROM chat_turn_bindings WHERE subject_id=? ORDER BY seq",
+                (subject,),
+            ).fetchall()
+        if not rows:
+            # 受理或预留后、提交前中断。保留给原输入重试。
+            return
+        store_id, _, session_id, parent, may_nudge = rows[0]
+        if len(rows) == 1 and may_nudge and self._find_turn(session_id, parent) is None:
+            # 首回合落账后仍可能提交工具提醒，这笔联合预留要等原输入重放再结。
+            return
+        if any(row[0] != store_id for row in rows):
+            raise ChatRequestError("idempotency_conflict", "同一预留引用了多个执行库")
+        turns = [row[1] for row in rows]
+        with self._usage_store(store_id) as uow:
+            states = [uow.read_agent_turn(turn) for turn in turns]
+            if any(state is None for state in states):
+                # 已预登记，而 submit 尚未受理。原请求仍可继续使用预留。
+                return
+            terminal = all(
+                state is not None and state.phase in ("committed", "failed") for state in states
+            )
+            facts, _, unknown = self._usage(uow, store_id, turns)
+        self._settle(subject, facts, unknown or not terminal, 0)
 
     def _pool(self) -> Any:
         if self._assembled is None or self.profile_id is None:
@@ -332,7 +410,14 @@ class ChatService:
         subject = self._budget_subject(agent, input_id)
         gateway = self._assembled.gateway
         calls_before = len(gateway.calls)
-        seen_before = self._seen_before(pool, agent, input_id)
+        # 预留也可能被拒绝；提前留下 subject，可从原输入读到拒绝边界。
+        # 保留既有提醒编号。用户键占到提醒后缀或转义前缀时，编码到互斥的输入域。
+        engine_input = input_id
+        if input_id.endswith(":nudge") or input_id.startswith(":user:"):
+            engine_input = f":user:{input_id}:"
+        engine_turns = [
+            self._register_turn(session_id, input_id, subject, agent, engine_input, require_tool)
+        ]
         # 提醒是第二个回合，再有一整份调用额度：预留按两回合算
         self._reserve(
             subject, int(self._host.settings.chat_max_model_calls) * (2 if require_tool else 1)
@@ -343,20 +428,25 @@ class ChatService:
         result: Any = None
         unsubscribe = self._subscribe(agent, session_id, on_delta, started, first_output)
         try:
-            result = await self._complete(session_id, agent, text, input_id)
+            result = await self._complete(session_id, agent, text, engine_input)
             if (
                 require_tool
                 and result.state is AgentTurnState.COMMITTED
                 and not self._tool_calls(gateway, agent.run_id, calls_before)
             ):
                 nudged = True
-                result = await self._complete(session_id, agent, NUDGE_TEXT, f"{input_id}:nudge")
+                nudge_id = f"{input_id}:nudge"
+                engine_turns.append(
+                    self._register_turn(session_id, input_id, subject, agent, nudge_id, False)
+                )
+                result = None
+                result = await self._complete(session_id, agent, NUDGE_TEXT, nudge_id)
                 tool_not_used = not self._tool_calls(gateway, agent.run_id, calls_before)
         finally:
             unsubscribe()
             tool_calls = self._tool_calls(gateway, agent.run_id, calls_before)
             facts, model_calls, unknown = self._close_books(
-                subject, pool, agent.run_id, seen_before, result, len(tool_calls)
+                subject, pool, engine_turns, result, len(tool_calls)
             )
         output = result.public_output
         row = {
@@ -555,6 +645,8 @@ class ChatService:
 
     async def _complete(self, session_id: str, agent: Any, text: str, input_id: str) -> Any:
         receipt = await agent.submit(text, input_id=input_id)
+        if receipt.turn_id != agent.turn_id_for(input_id):
+            raise ChatRequestError("idempotency_conflict", "提交回执与预登记的引擎回合不符")
         self._open_turns[session_id] = (agent, receipt.turn_id)
         try:
             deadline = time.monotonic() + float(self._host.settings.chat_turn_seconds) + 30.0
@@ -598,60 +690,34 @@ class ChatService:
 
     # ---- 用量与预算 ----------------------------------------------------------------------
 
-    @staticmethod
-    def _invocation_rows(pool: Any, run_id: str) -> list[tuple[int, str, str, int]]:
-        """这个 Agent 全部模型调用的 (rowid, 调用编号, 请求编号, 交付次数)，不解码记录。
-
-        解码一条记录要校验整个 JSON；长期会话的调用记录只增不减，逐条解码会让每句话的开销随
-        历史线性涨。这里只取判定"哪些是本回合新增"要用的几列，解码留给真正要算用量的那几条。"""
-        uow = pool.runtime.uow
-        with uow.database.transaction(read_only=True) as connection:
-            rows = connection.execute(
-                "SELECT rowid, invocation_id, request_id, handoff_attempt FROM provider_invocations"
-                " WHERE run_id=? ORDER BY claimed_at, invocation_id",
-                (run_id,),
-            ).fetchall()
-        return [(int(row[0]), str(row[1]), str(row[2]), int(row[3])) for row in rows]
-
-    @staticmethod
-    def _last_invocation_rowid(pool: Any, run_id: str) -> int:
-        """这个 Agent 目前最后一条调用的 rowid；没有调用过就是 0。"""
-        uow = pool.runtime.uow
-        with uow.database.transaction(read_only=True) as connection:
-            row = connection.execute(
-                "SELECT COALESCE(MAX(rowid), 0) FROM provider_invocations WHERE run_id=?",
-                (run_id,),
-            ).fetchone()
-        return int(row[0])
-
     def _usage(
-        self, pool: Any, run_id: str, seen_before: set[str]
+        self, uow: Any, store_id: str, engine_turn_ids: list[str]
     ) -> tuple[list[UsageFact], int, bool]:
+        # 逻辑调用的 effective 记录包含事后对账；物理尝试是审计明细，不再叠加。
         facts: list[UsageFact] = []
         unknown = False
-        calls = 0
-        uow = pool.runtime.uow
-        for _, invocation_id, _, handoff_attempt in self._invocation_rows(pool, run_id):
-            if invocation_id in seen_before or handoff_attempt == 0:
-                continue
-            record = uow.read_effective_provider_invocation(invocation_id)
-            if record is None:
-                continue
-            calls += 1
+        for record in uow.effective_invocations_for_turns(engine_turn_ids):
+            usage_ref = f"chat-provider:{store_id}:{record.invocation_id}"
             usage = _usage_of(record)
-            if usage is None:
-                unknown = True
-                facts.append(UsageFact(f"provider-invocation:{invocation_id}", 0, 0, unknown=True))
-            else:
-                facts.append(UsageFact(f"provider-invocation:{invocation_id}", *usage))
-        return facts, calls, unknown
+            unknown |= usage is None
+            input_tokens, output_tokens = usage or (0, 0)
+            facts.append(
+                UsageFact(
+                    usage_ref,
+                    input_tokens,
+                    output_tokens,
+                    unknown=usage is None,
+                    store_id=store_id,
+                    invocation_id=record.invocation_id,
+                )
+            )
+        return facts, len(facts), unknown
 
     def _close_books(
         self,
         subject: str,
         pool: Any,
-        run_id: str,
-        seen_before: set[str],
+        engine_turn_ids: list[str],
         result: Any,
         tool_calls: int,
     ) -> tuple[list[UsageFact], int, bool]:
@@ -662,22 +728,34 @@ class ChatService:
         model_calls, unknown = 0, True
         settled = False
         try:
-            facts, model_calls, unknown = self._usage(pool, run_id, seen_before)
+            if result is None and (
+                not engine_turn_ids or pool.runtime.uow.read_agent_turn(engine_turn_ids[-1]) is None
+            ):
+                return facts, model_calls, unknown
+            facts, model_calls, unknown = self._usage(
+                pool.runtime.uow, self._store_id(), engine_turn_ids
+            )
             terminal = result is not None and result.state in (
                 AgentTurnState.COMMITTED,
                 AgentTurnState.FAILED,
             )
             self._settle(subject, facts, unknown or not terminal, tool_calls)
             settled = True
-        except Exception:  # noqa: BLE001
-            logger.exception("chat turn settlement failed; settling at the upper bound")
+        except Exception as error:  # noqa: BLE001
+            logger.error(
+                "chat turn settlement failed; settling at the upper bound: %s",
+                self._host.safe_error(error),
+            )
         if not settled:
             try:
                 store, ledger = self._ledger()
                 with store.transaction():
                     ledger.settle_at_upper_bound(subject_id=subject)
-            except Exception:  # noqa: BLE001 - 账本也打不开：下次启动 _reconcile_reservations 补
-                logger.exception("chat upper-bound settlement failed; reconciled at next open")
+            except Exception as error:  # noqa: BLE001 - 账本也打不开：下次启动 _reconcile_reservations 补
+                logger.error(
+                    "chat upper-bound settlement failed; reconciled at next open: %s",
+                    self._host.safe_error(error),
+                )
         return facts, model_calls, unknown
 
     def _ledger(self) -> tuple[Any, Any]:

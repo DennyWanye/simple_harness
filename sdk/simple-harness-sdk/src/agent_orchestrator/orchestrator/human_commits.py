@@ -17,6 +17,8 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
+from simple_harness.providers.redaction import SecretRedactor
+
 from ..assurance.codec import fingerprint
 from ..contracts import AttemptStatus, MissionStatus, MissionStopReason, TaskStatus
 from ..governance.permissions import Principal, decision_receipt_hash
@@ -43,6 +45,14 @@ if TYPE_CHECKING:
 #: （不算成功，规划器重新评估剩下的目标）；run_now：把就绪的步骤排到最前。
 TAKEOVER_ACTIONS = ("stop", "retry_with_note", "skip", "run_now")
 _ENDED_TASK = frozenset({TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED})
+
+
+def _public_control(payload: dict[str, Any]) -> dict[str, Any]:
+    # override 与 decision 保留业务原文，普通事件记录相同身份及脱敏后的人工输入。
+    clean, rules = SecretRedactor().value_with_rules(payload, audit_text=True)
+    if rules:
+        clean["redaction_rules"] = rules
+    return clean
 
 
 class HumanCommitsMixin:
@@ -289,13 +299,15 @@ class HumanCommitsMixin:
                 str(request["mission_id"]),
                 key=f"{request_id}:{receipt[:16]}",
                 task_id=request.get("task_id"),
-                payload={
-                    "request_id": request_id,
-                    "kind": "review",
-                    "receipt_hash": receipt,
-                    "verdict": verdict,
-                    "note": note,
-                },
+                payload=_public_control(
+                    {
+                        "request_id": request_id,
+                        "kind": "review",
+                        "receipt_hash": receipt,
+                        "verdict": verdict,
+                        "note": note,
+                    }
+                ),
                 actor_type="user",
                 actor_id=principal.principal_id,
             )
@@ -326,8 +338,10 @@ class HumanCommitsMixin:
             return
 
         rows = self._store.connection.execute(
-            "SELECT package_id FROM assurance_review_bindings WHERE mission_id=? AND subject_hash=? "
-            "AND requirements_revision=? AND json_extract(binding_json,'$.subject.purpose')='TASK_CONTENT'",
+            "SELECT package_id FROM assurance_review_bindings "
+            "WHERE mission_id=? AND subject_hash=? "
+            "AND requirements_revision=? "
+            "AND json_extract(binding_json,'$.subject.purpose')='TASK_CONTENT'",
             (
                 mission_id,
                 fingerprint(stored.envelope.to_json()),
@@ -514,7 +528,7 @@ class HumanCommitsMixin:
                 mission.id,
                 key=override_id,
                 task_id=request.get("task_id"),
-                payload=record,
+                payload=_public_control(record),
                 **actor,
             )
             request.update(
@@ -581,7 +595,7 @@ class HumanCommitsMixin:
         with self._store.transaction():
             task = self._require_task(task_id)
             if command_id is not None:
-                # 查重放在"任务还在跑"之前：stop 第一次就结束了整个任务，重复点击也要原样拿回第一次的记录
+                # 首次 stop 已结束任务，重放检查必须先于任务状态检查。
                 for existing in self._store.list_overrides(task.mission_id):
                     if existing.get("command_id") != command_id:
                         continue
@@ -601,7 +615,8 @@ class HumanCommitsMixin:
             if action == "skip":
                 if task.status is TaskStatus.BLOCKED:
                     raise ActionCommitError(
-                        f"task {task_id} is BLOCKED; a blocked step ends with its goal and cannot be skipped"
+                        f"task {task_id} is BLOCKED; "
+                        "a blocked step ends with its goal and cannot be skipped"
                     )
                 if pending_step_action(self._store, task_id) is not None:
                     raise ActionCommitError(
@@ -609,7 +624,8 @@ class HumanCommitsMixin:
                     )
             if action == "run_now" and task.status is not TaskStatus.READY:
                 raise ActionCommitError(
-                    f"task {task_id} is {task.status}; run_now needs a READY step (see why_not_ready)"
+                    f"task {task_id} is {task.status}; "
+                    "run_now needs a READY step (see why_not_ready)"
                 )
             limit = task.budget.max_attempts
             if action == "retry_with_note" and limit is not None and task.attempt_count >= limit:
@@ -642,7 +658,7 @@ class HumanCommitsMixin:
                 mission.id,
                 key=override_id,
                 task_id=task_id,
-                payload=record,
+                payload=_public_control(record),
                 **actor,
             )
             if action == "stop":
@@ -796,12 +812,14 @@ class HumanCommitsMixin:
             mission_id,
             key=f"{target_id}:{ordinal + 1}",
             task_id=target_id if self._store.get_task(target_id) is not None else None,
-            payload={
-                "target_id": target_id,
-                "principal_id": principal.principal_id,
-                "text": text,
-                "via": via or None,
-            },
+            payload=_public_control(
+                {
+                    "target_id": target_id,
+                    "principal_id": principal.principal_id,
+                    "text": text,
+                    "via": via or None,
+                }
+            ),
             actor_type="user",
             actor_id=principal.principal_id,
         )

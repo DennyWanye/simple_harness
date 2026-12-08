@@ -21,22 +21,6 @@ import asyncio
 import logging
 import posixpath
 import re
-
-from simple_harness.tools.reconciliation import ReconciliationObservation, ReconciliationState
-
-from ..contracts.models import SEARCH_TOOL_NAMES
-from .control_commands import ControlCommand
-from .domain_tool_runner import run_domain_tool
-from .domain_tools import DomainTool, ToolCallContext
-
-logger = logging.getLogger(__name__)
-
-
-#: 执行者与审阅员共用的一轮作答余量：
-#: 交给 SDK 的单回合工具上限 = 网关上限 + 这个余量。网关是权威——到上限就拒绝并告知（审阅员"马上作答"、
-#: 执行者"可以申请更多额度"），余量内的调用都被拒、不执行，模型还有机会作答；SDK 循环不先截断。
-TOOL_ANSWER_MARGIN = 8
-
 from bisect import bisect_right
 from collections.abc import Callable, Mapping
 from copy import deepcopy
@@ -51,13 +35,27 @@ from simple_harness.agents.context.tokenizer import (
     count_message,
 )
 from simple_harness.contracts import CallId, Message, MessageRole, canonical_json, thaw_json
+from simple_harness.providers.redaction import SecretRedactor
 from simple_harness.tools import ToolResult
+from simple_harness.tools.observations import current_tool_observer, observe_error
+from simple_harness.tools.reconciliation import ReconciliationObservation, ReconciliationState
 from simple_harness.tools.schema import ArgumentsValidationError, validate_arguments
 
 from ..artifacts.paths import under_prefix
 from ..artifacts.workspace import Workspace, WorkspaceError, WorkspaceManager
 from ..artifacts.workspace_base import HARNESS_ROOT, credential_reason
+from ..contracts.models import SEARCH_TOOL_NAMES
+from .control_commands import ControlCommand
+from .domain_tool_runner import run_domain_tool
+from .domain_tools import DomainTool, ToolCallContext
 from .sandbox import ExecutionReceipt, ProcessOnlyExecutor, SandboxExecutorPort, SandboxSpec
+
+logger = logging.getLogger(__name__)
+
+
+#: 执行者与审阅员共用的一轮作答余量：
+#: SDK 回合上限多留这几次机会，使网关能告知预算已尽，由模型作答或申请额度。
+TOOL_ANSWER_MARGIN = 8
 
 TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
     "workspace_read_file": {
@@ -694,9 +692,6 @@ class WorkspaceToolGateway:
         self._bindings.pop(run_id, None)
         self._read_only_existing_streak.pop(run_id, None)
 
-    def binding_for(self, run_id: str) -> WorkspaceBinding | None:
-        return self._bindings.get(run_id)
-
     def executed_calls(self, run_id: str) -> int:
         """Tool calls that passed every check and were executed for ``run_id`` — the
         fact the tool-call dimension settles on (D6-8)."""
@@ -725,8 +720,10 @@ class WorkspaceToolGateway:
             try:
                 self.on_rejected(str(record["run_id"]), dict(record))
             except Exception as error:  # noqa: BLE001 - auditing must never break the call path
-                record["audit_error"] = str(error)[:200]
-        return ToolResult.rejected(call.call_id, code, message[:500])
+                record["audit_error"] = SecretRedactor().error_body(str(error))[0][:200]
+        return ToolResult.rejected(
+            call.call_id, code, SecretRedactor().error_body(message)[0][:500]
+        )
 
     async def execute(self, call, context: Mapping[str, Any]) -> ToolResult:  # type: ignore[no-untyped-def]
         """§21.1 in order: identity and permission → argument schema → risk and policy →
@@ -738,7 +735,7 @@ class WorkspaceToolGateway:
         record: dict[str, Any] = {
             "run_id": run_id,
             "tool": call.name,
-            "arguments": dict(call.arguments),
+            "arguments": SecretRedactor().value_with_rules(call.arguments, audit_text=True)[0],
             "attempt_id": None if binding is None else binding.attempt_id,
             "call_id": str(getattr(call.call_id, "value", call.call_id)),
             "view": None if binding is None else binding.view,
@@ -766,32 +763,47 @@ class WorkspaceToolGateway:
             )
         arguments = dict(call.arguments)
         if call.name in self._control_commands:
-            arguments = thaw_json(call.arguments)
+            command_args = thaw_json(call.arguments)
+            assert isinstance(command_args, dict)
             command = self._control_commands[call.name]
             if binding.view != "chat" or binding.mission_id is not None:
                 return self._reject(
-                    call, record, code="permission_denied", outcome="not_allowed",
-                    stage="permission", message="session command requires a chat binding",
+                    call,
+                    record,
+                    code="permission_denied",
+                    outcome="not_allowed",
+                    stage="permission",
+                    message="session command requires a chat binding",
                 )
             try:
-                validate_arguments(arguments, command.schema)
+                validate_arguments(command_args, command.schema)
                 from inspect import isawaitable
 
-                value = command.invoke(arguments, run_id, record["call_id"])
-                if isawaitable(value):
-                    value = await value
+                command_value = command.invoke(command_args, run_id, record["call_id"])
+                if isawaitable(command_value):
+                    command_value = await command_value
             except ArgumentsValidationError:
                 return self._reject(
-                    call, record, code="invalid_arguments", outcome="invalid_arguments",
-                    stage="schema", message="invalid session command arguments",
+                    call,
+                    record,
+                    code="invalid_arguments",
+                    outcome="invalid_arguments",
+                    stage="schema",
+                    message="invalid session command arguments",
                 )
             except Exception as error:
                 code = str(getattr(error, "code", "command_failed"))
+                observe_error(current_tool_observer.get(), error, "session_command", code)
                 return self._reject(
-                    call, record, code=code, outcome="rejected", stage="control", message=code,
+                    call,
+                    record,
+                    code=code,
+                    outcome="rejected",
+                    stage="control",
+                    message=code,
                 )
             record["outcome"] = "succeeded"
-            return ToolResult.succeeded(call.call_id, dict(value))
+            return ToolResult.succeeded(call.call_id, dict(command_value))
         # 2. argument schema
         if call.name in self._domain_schemas:
             problem = None
@@ -831,6 +843,7 @@ class WorkspaceToolGateway:
             if path_refusal is not None:
                 return path_refusal
         except WorkspaceError as error:
+            observe_error(current_tool_observer.get(), error, "gateway_policy", "workspace_error")
             return self._reject(
                 call,
                 record,
@@ -1006,6 +1019,7 @@ class WorkspaceToolGateway:
             record["stage"] = "execute"
             raise
         except EvidenceToolRefusal as error:
+            observe_error(current_tool_observer.get(), error, "gateway_execute", error.code)
             return self._reject(
                 call,
                 record,
@@ -1022,6 +1036,7 @@ class WorkspaceToolGateway:
                 record["stage"] = "execute"
                 record["error_code"] = "appworld_callback_error"
                 raise
+            observe_error(current_tool_observer.get(), error, "gateway_execute", "workspace_error")
             return self._reject(
                 call,
                 record,
@@ -1044,7 +1059,7 @@ class WorkspaceToolGateway:
             try:
                 self.on_executed(run_id, dict(record))
             except Exception as error:  # noqa: BLE001 - accounting must never break the call path
-                record["accounting_error"] = str(error)[:200]
+                record["accounting_error"] = SecretRedactor().error_body(str(error))[0][:200]
         return ToolResult.succeeded(call.call_id, value)
 
     async def _run_domain_tool(
@@ -1065,9 +1080,10 @@ class WorkspaceToolGateway:
             call_id=call_key,
             principal_id=self._principal_id,
             tenant_id=self._tenant_id,
+            observe=current_tool_observer.get(),
         )
         record["call_key"] = call_key
-        record["argument_keys"] = sorted(arguments)
+        record["argument_keys"] = sorted(record["arguments"])
         started: list[bool] = []
 
         def on_start() -> None:
@@ -1093,7 +1109,9 @@ class WorkspaceToolGateway:
         record["duration_ms"] = outcome.duration_ms
         if outcome.status == "succeeded":
             record["_value"] = dict(outcome.value or {})
-            record["result"] = record["_value"]
+            record["result"] = SecretRedactor().value_with_rules(record["_value"], audit_text=True)[
+                0
+            ]
             self._external(run_id, "succeeded", record)
             # 结果只进事件与交回模型；网关自己的调用记录不留它（长期运行不涨内存）
             del record["result"]
@@ -1128,7 +1146,9 @@ class WorkspaceToolGateway:
         record: dict[str, Any] = {
             "run_id": run_id,
             "tool": str(getattr(call, "name", "")),
-            "arguments": dict(getattr(call, "arguments", {}) or {}),
+            "arguments": SecretRedactor().value_with_rules(
+                getattr(call, "arguments", {}) or {}, audit_text=True
+            )[0],
             "attempt_id": None if binding is None else binding.attempt_id,
             "call_id": str(
                 getattr(getattr(call, "call_id", ""), "value", getattr(call, "call_id", ""))
@@ -1143,7 +1163,7 @@ class WorkspaceToolGateway:
             try:
                 self.on_rejected(run_id, dict(record))
             except Exception as error:  # noqa: BLE001 - auditing must never break the call path
-                record["audit_error"] = str(error)[:200]
+                record["audit_error"] = SecretRedactor().error_body(str(error))[0][:200]
         del message  # 拒绝文字由授权口自己交给模型
 
     def _external(self, run_id: str, phase: str, record: Mapping[str, Any]) -> None:
@@ -1152,9 +1172,9 @@ class WorkspaceToolGateway:
         try:
             self.on_external_tool(run_id, phase, {k: v for k, v in record.items() if k != "_value"})
         except Exception as error:  # noqa: BLE001 - auditing must never break the call path
-            logger.exception("external tool audit failed")
+            logger.error("external tool audit failed (%s)", type(error).__name__)
             if isinstance(record, dict):
-                record["audit_error"] = str(error)[:200]
+                record["audit_error"] = SecretRedactor().error_body(str(error))[0][:200]
 
     def _refuse_workspace_path(
         self,
@@ -1178,7 +1198,7 @@ class WorkspaceToolGateway:
                     templates_only=True,
                 )
             ):
-                record["arguments"] = {"path": path}
+                record["arguments"] = {"path": SecretRedactor().text(path)}
                 return self._reject(
                     call,
                     record,
@@ -1272,6 +1292,11 @@ class WorkspaceToolGateway:
             else self.executed_calls(run_id)
         )
         if binding.max_tool_calls is not None and used >= binding.max_tool_calls:
+            maximum = (
+                binding.max_tool_calls
+                if binding.max_request_amount is None
+                else binding.max_request_amount
+            )
             return self._reject(
                 call,
                 record,
@@ -1287,9 +1312,10 @@ class WorkspaceToolGateway:
                     # 执行者只在工具次数用完时
                     # 从这句话得知可申请；模板、工具说明、上下文包都不改
                     else f"this Attempt may execute at most {binding.max_tool_calls} tool calls. "
-                    "本次尝试的工具次数已用完。如果确实还需要更多工具次数才能完成：交 blocked 结果，"
+                    "本次尝试的工具次数已用完。如果确实还需要更多工具次数才能完成："
+                    "交 blocked 结果，"
                     '并在结果块里加 "resource_request": {"dimension": "tool_calls", '
-                    f'"amount": 正整数（不超过 {binding.max_tool_calls if binding.max_request_amount is None else binding.max_request_amount}）, "reason": "为什么需要"}}；'
+                    f'"amount": 正整数（不超过 {maximum}）, "reason": "为什么需要"}}；'
                     "给不给由规划器决定。"
                 ),
             )

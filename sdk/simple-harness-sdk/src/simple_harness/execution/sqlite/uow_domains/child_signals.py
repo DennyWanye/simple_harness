@@ -371,7 +371,7 @@ class ChildSignalMixin(ExecutionUnitOfWorkCore):
                     "provider_request_id": None,
                     "tool_batch_id": None,
                     "context_revision": None,
-                    "provider_request_snapshot": None,
+                    "provider_request_ref": None,
                     "provider_request_fingerprint": None,
                     "provider_response_snapshot": None,
                     "provider_response_digest": None,

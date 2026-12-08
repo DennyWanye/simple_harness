@@ -933,7 +933,9 @@ def test_cancel_pending_creation_during_async_authorization_never_builds_mission
     run(case())
 
 
-def test_model_delegate_task_authorizes_on_host_future_without_loop_stall(tmp_path):
+def test_model_delegate_task_authorizes_on_host_future_without_loop_stall(
+    tmp_path, recovery_owner_identity
+):
     from test_chat import _chat_script
     from test_session import SPEC
 

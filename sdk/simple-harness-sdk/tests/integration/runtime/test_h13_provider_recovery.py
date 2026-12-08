@@ -3,16 +3,22 @@
 
 from __future__ import annotations
 
+import asyncio
+import multiprocessing
+import os
+
 import pytest
+
 from simple_harness.contracts import RequestId, RunId
 from simple_harness.contracts.messages import Message, MessageRole
 from simple_harness.execution.budget import BudgetCharge, BudgetChargeKind, BudgetPolicy
+from simple_harness.execution.content_store import RequestIntegrityError
+from simple_harness.execution.dispatch import ProviderInvocationCoordinator
 from simple_harness.execution.provider_invocations import (
     ProviderInvocationRecord,
     ProviderInvocationState,
     provider_invocation_id,
     provider_request_fingerprint,
-    provider_request_json,
     provider_response_json,
 )
 from simple_harness.execution.recovery import (
@@ -22,7 +28,137 @@ from simple_harness.execution.recovery import (
 )
 from simple_harness.execution.sqlite import Database, SqliteExecutionUnitOfWork
 from simple_harness.execution.uow import RunState, UnitOfWorkConflict
-from simple_harness.providers import ProviderRequest, ProviderResponse, ProviderTarget
+from simple_harness.providers import CancelToken, ProviderRequest, ProviderResponse, ProviderTarget
+from simple_harness.runtime.context import SqliteContextPort
+from simple_harness.runtime.drivers.react_loop import (
+    AgentLoopCollaborator,
+    EffectBatchExecutor,
+    ReActLoop,
+    ReActRunInput,
+)
+from simple_harness.runtime.termination import TerminationLimits
+
+from .react_fakes import services
+from .test_react_sqlite_runtime import Provider
+
+
+def _run_checkpoint_turn(path, *, interrupt):
+    class InterruptBeforeClaim(SqliteExecutionUnitOfWork):
+        def claim_provider_invocation(self, *args, **kwargs):
+            # 交易尚未开始时终止整个进程，恢复只能使用之前真正落盘的 checkpoint。
+            os._exit(37)
+
+    now = 1.0 if interrupt else 10.0
+    run = RunId("checkpoint-run")
+    with Database.open(path) as database:
+        uow = InterruptBeforeClaim(database) if interrupt else SqliteExecutionUnitOfWork(database)
+        if interrupt:
+            uow.create_with_start_snapshot(
+                execution_session_id="s",
+                run_id=run.value,
+                request_id="r",
+                profile_key="agent.general",
+                driver_kind="react",
+                snapshot={"schema_version": 1},
+                event_id="created",
+                now=now,
+            )
+        _, lease = uow.claim_runtime_activation(
+            run_id=run.value,
+            owner_id="first" if interrupt else "restart",
+            namespace="runtime.kernel",
+            now=now,
+            lease_ttl_seconds=4,
+        )
+        fence = asyncio.run(uow.acquire(run, lease, now=now))
+        provider = Provider()
+        coordinator = ProviderInvocationCoordinator(
+            uow=uow,
+            provider=provider,
+            budget_policy=BudgetPolicy(),
+            clock=lambda: now,
+        )
+        loop = ReActLoop(
+            collaborator=AgentLoopCollaborator(limits=TerminationLimits()),
+            effects=EffectBatchExecutor(),
+            clock=lambda: now,
+        )
+        result = asyncio.run(
+            loop.run(
+                ReActRunInput(run, RequestId("r")),
+                services=services(
+                    coordinator,
+                    None,
+                    SqliteContextPort(database, clock=lambda: now),
+                    checkpoint=uow,
+                ),
+                execution_lease=lease,
+                run_fence=fence,
+                cancel=CancelToken(),
+                initial_messages=(Message(MessageRole.USER, "prepared before claim"),)
+                if interrupt
+                else (),
+            )
+        )
+        assert result.response.message.content == "done"
+        assert len(provider.requests) == 1
+        return provider.requests[0]
+
+
+@pytest.mark.parametrize("changed_port_result", [False, True])
+def test_process_exit_after_checkpoint_before_claim_resumes_frozen_request(
+    tmp_path, monkeypatch, changed_port_result
+):
+    path = tmp_path / "restart.db"
+    process = multiprocessing.get_context("spawn").Process(
+        target=_run_checkpoint_turn,
+        args=(path,),
+        kwargs={"interrupt": True},
+    )
+    process.start()
+    try:
+        process.join(20)
+        assert process.exitcode == 37
+    finally:
+        if process.is_alive():
+            process.kill()
+            process.join()
+        process.close()
+    with Database.open(path) as database:
+        uow = SqliteExecutionUnitOfWork(database)
+        payload = uow.read_react_checkpoint("checkpoint-run").checkpoint
+        assert payload["phase"] == "provider_reserved"
+        assert "provider_request_snapshot" not in payload
+        assert (
+            database.connection.execute("SELECT count(*) FROM provider_invocations").fetchone()[0]
+            == 0
+        )
+        ref, expected = payload["provider_request_ref"], payload["provider_request_fingerprint"]
+    if changed_port_result:
+        read = SqliteExecutionUnitOfWork.read_provider_request
+
+        def changed(self, ref, fingerprint):
+            return dict(read(self, ref, fingerprint), metadata={"unexpected": True})
+
+        monkeypatch.setattr(SqliteExecutionUnitOfWork, "read_provider_request", changed)
+        with pytest.raises(RuntimeError, match="frozen Provider request fingerprint mismatch"):
+            _run_checkpoint_turn(path, interrupt=False)
+        with Database.open(path) as database:
+            assert (
+                database.connection.execute("SELECT count(*) FROM provider_invocations").fetchone()[
+                    0
+                ]
+                == 0
+            )
+        return
+    sent = _run_checkpoint_turn(path, interrupt=False)
+    assert sent.messages == (Message(MessageRole.USER, "prepared before claim"),)
+    assert provider_request_fingerprint(sent) == expected
+    with Database.open(path) as database:
+        row = database.connection.execute(
+            "SELECT state,request_ref FROM provider_invocations"
+        ).fetchall()
+        assert [tuple(item) for item in row] == [("succeeded", ref)]
 
 
 def _crash(point: str):
@@ -69,7 +205,7 @@ def _unknown(tmp_path):
         estimator_digest=None,
         reservation=BudgetCharge.unknown(),
         claimed_at=2.0,
-        request_json=provider_request_json(request),
+        request_ref=uow.store_provider_request(request),
     )
     record = uow.claim_provider_invocation(
         record, budget_policy=BudgetPolicy(), execution_lease=lease
@@ -93,6 +229,41 @@ def _response(record: ProviderInvocationRecord) -> ProviderResponse:
         record.request_id,
         Message(MessageRole.ASSISTANT, "recovered"),
     )
+
+
+def test_replay_does_not_repair_or_dispatch_a_missing_request_object(tmp_path, monkeypatch):
+    database, uow, _, lease, record = _unknown(tmp_path)
+    with database:
+        provider = Provider()
+        provider.target = record.target
+        coordinator = ProviderInvocationCoordinator(
+            uow=uow, provider=provider, budget_policy=BudgetPolicy(), clock=lambda: 5.0
+        )
+        request = ProviderRequest(
+            record.request_id, (Message(MessageRole.USER, "hello"),), max_output_tokens=10
+        )
+        assert (
+            database.connection.execute("DELETE FROM request_objects WHERE kind='message'").rowcount
+            == 1
+        )
+
+        def unexpected_write(*args):
+            raise AssertionError("replay rewrote a request")
+
+        monkeypatch.setattr(SqliteExecutionUnitOfWork, "store_provider_request", unexpected_write)
+        with pytest.raises(RequestIntegrityError):
+            asyncio.run(
+                coordinator.invoke(
+                    record.run_id, request, cancel=CancelToken(), execution_lease=lease
+                )
+            )
+        assert provider.requests == []
+        assert (
+            database.connection.execute(
+                "SELECT count(*) FROM request_objects WHERE kind='message'"
+            ).fetchone()[0]
+            == 0
+        )
 
 
 def test_completed_provider_resolution_and_budget_are_one_transaction(tmp_path) -> None:

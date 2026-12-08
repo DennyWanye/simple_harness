@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """全业务事件重放 v3（HTN 补齐阶段 G）。
 
-覆盖清单 ``business_replay_inventory.json``（第 4 版；偏差裁决 2 删去 ``writers``、``events`` 两栏）把库里每张表归成五类：
+覆盖清单 ``business_replay_inventory.json``（第 4 版）把库里每张表归成五类。
+偏差裁决 2 删去了 ``writers``、``events`` 两栏。
 
 * ``business`` —— 任务的业务事实，必须能由事件重建。存储层在每个事务提交前按任务各写一条
   ``RowsWritten``（见 :mod:`agent_orchestrator.storage.source_records`），二选一：
@@ -106,7 +107,8 @@ def inventory() -> Mapping[str, Any]:
                 or not str(entry.get("note") or "").strip()
             ):
                 problems.append(
-                    f"{name}: a global table is folded on the deployment timeline and says what it is"
+                    f"{name}: a global table is folded on the deployment timeline "
+                    "and says what it is"
                 )
         elif (
             not set(entry) <= {"class", "fields", "note", "named"}
@@ -185,7 +187,8 @@ def _mission_rows(store: Store, mission_id: str, table: str, named_keys: set[str
     owner = entry.get("owner")
     if owner is not None and "table" in owner:
         return store.connection.execute(
-            f"SELECT t.rowid, t.* FROM {table} t JOIN {owner['table']} o ON t.{owner['column']}=o.{owner['key']}"
+            f"SELECT t.rowid, t.* FROM {table} t JOIN {owner['table']} o "
+            f"ON t.{owner['column']}=o.{owner['key']}"
             " WHERE o.mission_id=?",
             (mission_id,),
         ).fetchall()
@@ -387,8 +390,8 @@ def verify_execution_ledgers(store: Store, execution_paths: list[Path]) -> dict[
 
     还记着"未知"、执行库此刻已有用量的，是等下一轮补导入的迟到用量，单独计数，不算不一致。"""
 
-    calls: dict[str, list[Any]] = {}
-    for path in execution_paths:
+    calls: dict[str, dict[Path, Any]] = {}
+    for path in {path.resolve() for path in execution_paths}:
         with closing(
             sqlite3.connect(
                 Path(path).resolve().as_uri() + "?mode=ro", uri=True, isolation_level=None
@@ -403,18 +406,25 @@ def verify_execution_ledgers(store: Store, execution_paths: list[Path]) -> dict[
             for (invocation_id,) in connection.execute(
                 "SELECT invocation_id FROM provider_invocations"
             ):
-                calls.setdefault(invocation_id, []).append(
-                    uow.read_effective_provider_invocation(invocation_id)
+                calls.setdefault(invocation_id, {})[path] = uow.read_effective_provider_invocation(
+                    invocation_id
                 )
     missing, mismatched, foreign, ambiguous, late = [], [], [], [], []
     for row in store.connection.execute(
-        "SELECT usage_ref,input_tokens,output_tokens,unknown FROM imported_usage ORDER BY usage_ref"
+        "SELECT usage_ref,input_tokens,output_tokens,unknown,store_id,invocation_id "
+        "FROM imported_usage ORDER BY usage_ref"
     ):
         usage_ref = row["usage_ref"]
-        if not usage_ref.startswith(USAGE_PREFIX):
+        if row["store_id"] is not None:
+            # 只比对调用者列出的库，不按账本内的路径自行打开数据库。
+            expected = (store.path.parent / row["store_id"]).resolve()
+            candidates = calls.get(row["invocation_id"], {})
+            records = [candidates[expected]] if expected in candidates else []
+        elif usage_ref.startswith(USAGE_PREFIX):
+            records = list(calls.get(usage_ref[len(USAGE_PREFIX) :], {}).values())
+        else:
             foreign.append(usage_ref)
             continue
-        records = calls.get(usage_ref[len(USAGE_PREFIX) :], [])
         if not records:
             missing.append(usage_ref)
             continue
@@ -437,7 +447,7 @@ def verify_execution_ledgers(store: Store, execution_paths: list[Path]) -> dict[
     bad = missing or mismatched or foreign or ambiguous
     return {
         "status": INCONSISTENT if bad else CONSISTENT,
-        "calls": len(calls),
+        "calls": sum(len(matching) for matching in calls.values()),
         "missing": missing[:50],
         "mismatched": mismatched[:50],
         "foreign": foreign[:50],

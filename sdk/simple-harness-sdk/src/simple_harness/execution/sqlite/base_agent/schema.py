@@ -129,6 +129,8 @@ CREATE TABLE base_agent_context_selections_v1 (
  source_highwater INTEGER NOT NULL,
  selected_seqs_json TEXT NOT NULL,
  dropped_ranges_json TEXT NOT NULL,
+ summary_id TEXT REFERENCES base_agent_session_summaries_v1(summary_id),
+ recall_ref TEXT,
  required_over_budget INTEGER NOT NULL CHECK(required_over_budget IN (0,1)),
  message_tokens INTEGER NOT NULL,
  tool_tokens INTEGER NOT NULL,
@@ -155,9 +157,10 @@ CREATE TABLE base_agent_session_summaries_v1 (
  summary_json TEXT NOT NULL,
  generated_by TEXT NOT NULL,
  validity TEXT NOT NULL CHECK(validity IN ('valid','superseded')),
- created_at REAL NOT NULL,
- UNIQUE(agent_id, from_seq, to_seq, source_hash)
+ created_at REAL NOT NULL
 ) STRICT;
+CREATE INDEX base_agent_session_summaries_v1_range_idx
+ ON base_agent_session_summaries_v1(agent_id, from_seq, to_seq);
 CREATE TABLE base_agent_session_vectors_v1 (
  vector_id TEXT PRIMARY KEY,
  agent_id TEXT NOT NULL REFERENCES base_agent_bindings_v1(agent_id),

@@ -9,16 +9,25 @@ import hashlib
 import json
 import sqlite3
 import time
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, cast
 
 from simple_harness.contracts import JsonValue, RequestId, RunId, canonical_json
-from simple_harness.execution.budget import BudgetCharge, BudgetPolicy, BudgetSnapshot
+from simple_harness.execution.admission_audit import AdmissionAudit
+from simple_harness.execution.budget import (
+    BudgetCharge,
+    BudgetExceededError,
+    BudgetPolicy,
+    BudgetSnapshot,
+    BudgetUnknownError,
+)
 from simple_harness.execution.context_authority import (
     ProviderProjectionReceipt,
     ToolCatalogSnapshot,
     frozen_payload,
 )
+from simple_harness.execution.dispatch import ProviderInvocationConflictError
 from simple_harness.execution.provider_invocations import (
     ProviderInvocationRecord,
     ProviderInvocationState,
@@ -29,6 +38,8 @@ from simple_harness.execution.recovery import (
     ResolutionOutcome,
     recovery_identity,
 )
+from simple_harness.execution.request_envelope import read_request_max_output_tokens
+from simple_harness.execution.response_objects import read_response_objects, store_response_objects
 from simple_harness.execution.uow import (
     ExecutionLease,
     FaultHook,
@@ -45,6 +56,7 @@ from .. import context_use
 from ..context_use import prepare, read_grant, require_handoff, verify_terminal, view
 from ..provider_accounting import ProviderAccountingMixin
 from .core import ExecutionUnitOfWorkCore
+from .provider_attempts import interrupt_open_attempts
 from .support import _fault, _reconciliation_resolution, _required, _thaw_json, _time
 
 
@@ -111,47 +123,6 @@ def _provider_projection_receipt(row: sqlite3.Row) -> ProviderProjectionReceipt:
     )
 
 
-def _provider_invocation_record(row: sqlite3.Row) -> ProviderInvocationRecord:
-    target = json.loads(str(row["target_json"]))
-    usage = json.loads(str(row["usage_json"]))
-    return ProviderInvocationRecord(
-        invocation_id=str(row["invocation_id"]),
-        run_id=RunId(str(row["run_id"])),
-        request_id=RequestId(str(row["request_id"])),
-        state=ProviderInvocationState(str(row["state"])),
-        request_fingerprint=str(row["request_fingerprint"]),
-        target=ProviderTarget(
-            provider_id=str(target["provider_id"]),
-            model=str(target["model"]),
-            pricing_key=str(target["pricing_key"]),
-            endpoint_identity=str(target["endpoint_identity"]),
-            adapter_key=str(target["adapter_key"]),
-        ),
-        target_digest=str(row["target_digest"]),
-        estimator_snapshot=(
-            None if row["estimator_json"] is None else json.loads(str(row["estimator_json"]))
-        ),
-        estimator_digest=(
-            None if row["estimator_digest"] is None else str(row["estimator_digest"])
-        ),
-        budget_charge=BudgetCharge.from_json(usage["budget"]),
-        response_json=(
-            None if row["response_json"] is None else json.loads(str(row["response_json"]))
-        ),
-        usage_json=usage,
-        error_code=(None if row["error_code"] is None else str(row["error_code"])),
-        claimed_at=float(row["claimed_at"]),
-        handed_off_at=(None if row["handed_off_at"] is None else float(row["handed_off_at"])),
-        settled_at=(None if row["settled_at"] is None else float(row["settled_at"])),
-        version=int(row["version"]),
-        request_json=(
-            None if row["request_json"] is None else json.loads(str(row["request_json"]))
-        ),
-        handoff_attempt=int(row["handoff_attempt"]),
-        rehandoff_count=int(row["rehandoff_count"]),
-    )
-
-
 class ProviderInvocationMixin(ExecutionUnitOfWorkCore, ProviderAccountingMixin):
     """Tool catalog snapshots, provider invocations, context-use grants and provider budgets."""
 
@@ -170,6 +141,61 @@ class ProviderInvocationMixin(ExecutionUnitOfWorkCore, ProviderAccountingMixin):
             now: float,
         ) -> None: ...
         def read_react_checkpoint(self, run_id: str) -> WorkflowCheckpoint | None: ...
+
+    def _provider_invocation_record(self, row: sqlite3.Row) -> ProviderInvocationRecord:
+        target = json.loads(str(row["target_json"]))
+        usage = json.loads(str(row["usage_json"]))
+        return ProviderInvocationRecord(
+            invocation_id=str(row["invocation_id"]),
+            run_id=RunId(str(row["run_id"])),
+            request_id=RequestId(str(row["request_id"])),
+            state=ProviderInvocationState(str(row["state"])),
+            request_fingerprint=str(row["request_fingerprint"]),
+            target=ProviderTarget(
+                provider_id=str(target["provider_id"]),
+                model=str(target["model"]),
+                pricing_key=str(target["pricing_key"]),
+                endpoint_identity=str(target["endpoint_identity"]),
+                adapter_key=str(target["adapter_key"]),
+            ),
+            target_digest=str(row["target_digest"]),
+            estimator_snapshot=(
+                None if row["estimator_json"] is None else json.loads(str(row["estimator_json"]))
+            ),
+            estimator_digest=(
+                None if row["estimator_digest"] is None else str(row["estimator_digest"])
+            ),
+            budget_charge=BudgetCharge.from_json(usage["budget"]),
+            response_snapshot=(
+                None if row["response_json"] is None else json.loads(str(row["response_json"]))
+            ),
+            usage_json=usage,
+            error_code=(None if row["error_code"] is None else str(row["error_code"])),
+            claimed_at=float(row["claimed_at"]),
+            handed_off_at=(None if row["handed_off_at"] is None else float(row["handed_off_at"])),
+            settled_at=(None if row["settled_at"] is None else float(row["settled_at"])),
+            version=int(row["version"]),
+            request_ref=str(row["request_ref"]),
+            _request_reader=self,
+            engine_turn_id=row["engine_turn_id"],
+            handoff_attempt=int(row["handoff_attempt"]),
+            rehandoff_count=int(row["rehandoff_count"]),
+        )
+
+    def store_provider_response_snapshot(
+        self, expanded: dict[str, JsonValue]
+    ) -> dict[str, JsonValue]:
+        with self.database.transaction():
+            return store_response_objects(self.database, expanded)
+
+    def read_provider_response_snapshot(self, stored: dict[str, JsonValue]) -> dict[str, JsonValue]:
+        return read_response_objects(self.database, stored, private=True)
+
+    def read_public_provider_response(self, stored: dict[str, JsonValue]) -> dict[str, JsonValue]:
+        return read_response_objects(self.database, stored, private=False)
+
+    def read_request_max_output_tokens(self, ref: str, fingerprint: str) -> int | None:
+        return read_request_max_output_tokens(self.database, ref, fingerprint)
 
     def put_tool_catalog_snapshot(
         self,
@@ -275,6 +301,28 @@ class ProviderInvocationMixin(ExecutionUnitOfWorkCore, ProviderAccountingMixin):
         ).fetchall()
         return tuple(_provider_projection_receipt(row) for row in rows)
 
+    @contextmanager
+    def _claim_budget_boundary(self, record: ProviderInvocationRecord) -> Iterator[None]:
+        # 拒绝须经过原事务回滚后单独落账，保留原准入快照，不能事后重算余额。
+        try:
+            yield
+        except (BudgetExceededError, BudgetUnknownError) as error:
+            AdmissionAudit(
+                self.database,
+                record,
+                "sdk_budget",
+                read_request_max_output_tokens(
+                    self.database, record.request_ref, record.request_fingerprint
+                ),
+            ).write(
+                "denied",
+                str(error.code),
+                dimension="billing_currency_micros",
+                requested=record.budget_charge.amount_micros,
+                remaining=error.remaining_micros,
+            )
+            raise
+
     def claim_provider_invocation(
         self,
         record: ProviderInvocationRecord,
@@ -284,23 +332,34 @@ class ProviderInvocationMixin(ExecutionUnitOfWorkCore, ProviderAccountingMixin):
         context_use_grant=None,
     ) -> ProviderInvocationRecord:
 
-        existing = self._provider_invocation_by_logical_call(record.run_id, record.request_id.value)
-        if existing is not None:
-            self._verify_existing_context_use(existing, context_use_grant)
-            return existing
-        with self.database.transaction() as connection:
-            self._require_runtime_lease(connection, execution_lease, now=record.claimed_at)
-            if execution_lease.run_id != record.run_id.value:
-                raise UnitOfWorkConflict("provider invocation lease belongs to another Run")
+        with (
+            self._claim_budget_boundary(record),
+            self.database.transaction() as connection,
+        ):
             existing_row = connection.execute(
                 "SELECT * FROM provider_invocations WHERE run_id = ? AND request_id = ?",
                 (record.run_id.value, record.request_id.value),
             ).fetchone()
             if existing_row is not None:
-                existing = _provider_invocation_record(existing_row)
+                existing = self._provider_invocation_record(existing_row)
+                if (
+                    existing.invocation_id != record.invocation_id
+                    or existing.engine_turn_id != record.engine_turn_id
+                    or existing.request_ref != record.request_ref
+                    or existing.request_fingerprint != record.request_fingerprint
+                    or existing.target_digest != record.target_digest
+                    or existing.estimator_digest != record.estimator_digest
+                ):
+                    raise ProviderInvocationConflictError("Provider invocation identity conflict.")
+                # 重放前核对原存内容，损坏的请求不能返回旧结果或触发新的出站。
+                self.read_provider_request(existing.request_ref, existing.request_fingerprint)
                 self._verify_existing_context_use(existing, context_use_grant)
                 return existing
 
+            self._require_runtime_lease(connection, execution_lease, now=record.claimed_at)
+            if execution_lease.run_id != record.run_id.value:
+                raise UnitOfWorkConflict("provider invocation lease belongs to another Run")
+            self.read_provider_request(record.request_ref, record.request_fingerprint)
             require(connection, record.run_id.value, self._context_use_scope)
             if context_use_grant is None and self._context_use_scope is not None:
                 raise UnitOfWorkConflict("context_use_grant_missing")
@@ -311,7 +370,12 @@ class ProviderInvocationMixin(ExecutionUnitOfWorkCore, ProviderAccountingMixin):
                 ):
                     raise UnitOfWorkConflict("context_use_initial_claim_identity_differs")
                 context_use.require_live(
-                    self, connection, context_use_grant.attempt, execution_lease, record.claimed_at
+                    self,
+                    connection,
+                    context_use_grant.attempt,
+                    execution_lease,
+                    record.claimed_at,
+                    request_ref=record.request_ref,
                 )
                 context_use_grant.validate_handoff(record.claimed_at)
             else:
@@ -349,22 +413,19 @@ class ProviderInvocationMixin(ExecutionUnitOfWorkCore, ProviderAccountingMixin):
             connection.execute(
                 """
                 INSERT INTO provider_invocations(
-                    invocation_id, run_id, request_id, request_fingerprint,
-                    request_json, target_json, target_digest, estimator_json, estimator_digest,
+                    invocation_id, run_id, request_id, request_fingerprint, engine_turn_id,
+                    request_ref, target_json, target_digest, estimator_json, estimator_digest,
                     state, response_json, usage_json, error_code, claimed_at,
                     handed_off_at, settled_at, version, handoff_attempt, rehandoff_count
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'claimed', NULL, ?, NULL, ?, NULL, NULL, ?, 0, 0)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'claimed', NULL, ?, NULL, ?, NULL, NULL, ?, 0, 0)
                 """,  # noqa: E501
                 (
                     record.invocation_id,
                     record.run_id.value,
                     record.request_id.value,
                     record.request_fingerprint,
-                    (
-                        None
-                        if record.request_json is None
-                        else canonical_json(_thaw_json(record.request_json))
-                    ),
+                    record.engine_turn_id,
+                    record.request_ref,
                     target_json,
                     record.target_digest,
                     estimator_json,
@@ -419,7 +480,7 @@ class ProviderInvocationMixin(ExecutionUnitOfWorkCore, ProviderAccountingMixin):
             "SELECT * FROM provider_invocations WHERE invocation_id = ?",
             (invocation_id,),
         ).fetchone()
-        return None if row is None else _provider_invocation_record(row)
+        return None if row is None else self._provider_invocation_record(row)
 
     def hand_off_provider_invocation(
         self,
@@ -493,11 +554,6 @@ class ProviderInvocationMixin(ExecutionUnitOfWorkCore, ProviderAccountingMixin):
             ProviderInvocationState.UNKNOWN,
         }:
             raise ValueError("provider settlement requires a terminal state")
-        response_json = (
-            None
-            if record.response_json is None
-            else canonical_json(_thaw_json(record.response_json))
-        )
         usage_json = (
             None if record.usage_json is None else canonical_json(_thaw_json(record.usage_json))
         )
@@ -543,7 +599,13 @@ class ProviderInvocationMixin(ExecutionUnitOfWorkCore, ProviderAccountingMixin):
                     ).fetchone()
                     if current is None:
                         raise UnitOfWorkNotFound(record.invocation_id)
-                    return _provider_invocation_record(current)
+                    return self._provider_invocation_record(current)
+            response_json = None
+            if record.response_snapshot is not None:
+                expanded = _thaw_json(record.response_snapshot)
+                if not isinstance(expanded, dict):
+                    raise TypeError("provider response snapshot must be an object")
+                response_json = canonical_json(store_response_objects(self.database, expanded))
             changed = connection.execute(
                 """
                 UPDATE provider_invocations
@@ -568,6 +630,11 @@ class ProviderInvocationMixin(ExecutionUnitOfWorkCore, ProviderAccountingMixin):
             ).rowcount
             if changed != 1:
                 raise UnitOfWorkConflict("provider invocation settlement CAS failed")
+            if require_expired_runtime_lease:
+                assert record.settled_at is not None
+                interrupt_open_attempts(
+                    self.database, record.invocation_id, record.handoff_attempt, record.settled_at
+                )
             _fault(fault, "provider_settlement.ledger.after_write")
             _insert_provider_projection_receipt(connection, record)
             _fault(fault, "provider_settlement.outbox.after_write")
@@ -600,28 +667,18 @@ class ProviderInvocationMixin(ExecutionUnitOfWorkCore, ProviderAccountingMixin):
         if outcome is ResolutionOutcome.COMPLETED:
             if response_json is None or usage_json is None:
                 raise ValueError("completed Provider resolution requires response and usage")
-            response_payload = json.loads(canonical_json(response_json))  # type: ignore[arg-type]
-            usage_payload = json.loads(canonical_json(usage_json))  # type: ignore[arg-type]
-            if not isinstance(response_payload, dict) or not isinstance(usage_payload, dict):
+            if not isinstance(response_json, dict) or not isinstance(usage_json, dict):
                 raise TypeError("Provider resolution payloads must be objects")
-            if response_payload.get("request_id") != record.request_id.value:
+            if response_json.get("request_id") != record.request_id.value:
                 raise UnitOfWorkConflict("Provider resolution request identity mismatch")
-            usage_payload = dict(usage_payload)
+            response_payload = response_json
+            usage_payload = dict(usage_json)
             usage_payload["budget"] = budget_charge.to_json()
         else:
             if response_json is not None or usage_json is not None:
                 raise ValueError("not-started Provider resolution cannot carry response")
             response_payload = None
             usage_payload = None
-        resolution_payload: dict[str, JsonValue] = {
-            "outcome": outcome.value,
-            "evidence_ref": evidence_ref,
-            "request_fingerprint": record.request_fingerprint,
-            "target_digest": record.target_digest,
-            "response": response_payload,
-            "usage": usage_payload,
-        }
-        outcome_hash = hashlib.sha256(canonical_json(resolution_payload).encode()).hexdigest()
         resolution_id = f"resolution:{recovery_identity(RecoveryKind.PROVIDER, record.invocation_id, record.handoff_attempt)}"  # noqa: E501
         with self.database.transaction() as connection:
             current_row = connection.execute(
@@ -630,7 +687,7 @@ class ProviderInvocationMixin(ExecutionUnitOfWorkCore, ProviderAccountingMixin):
             ).fetchone()
             if current_row is None:
                 raise UnitOfWorkNotFound(record.invocation_id)
-            current = _provider_invocation_record(current_row)
+            current = self._provider_invocation_record(current_row)
             if (
                 current.run_id != record.run_id
                 or current.request_id != record.request_id
@@ -639,6 +696,17 @@ class ProviderInvocationMixin(ExecutionUnitOfWorkCore, ProviderAccountingMixin):
                 or current.handoff_attempt != record.handoff_attempt
             ):
                 raise UnitOfWorkConflict("Provider reconciliation identity conflict")
+            if response_payload is not None:
+                response_payload = store_response_objects(self.database, response_payload)
+            resolution_payload: dict[str, JsonValue] = {
+                "outcome": outcome.value,
+                "evidence_ref": evidence_ref,
+                "request_fingerprint": record.request_fingerprint,
+                "target_digest": record.target_digest,
+                "response": response_payload,
+                "usage": usage_payload,
+            }
+            outcome_hash = hashlib.sha256(canonical_json(resolution_payload).encode()).hexdigest()
             existing = connection.execute(
                 """
                 SELECT * FROM reconciliation_resolutions
@@ -647,7 +715,7 @@ class ProviderInvocationMixin(ExecutionUnitOfWorkCore, ProviderAccountingMixin):
                 (record.invocation_id, record.handoff_attempt),
             ).fetchone()
             if existing is not None:
-                stored = _reconciliation_resolution(existing)
+                stored = _reconciliation_resolution(existing, self.database)
                 if stored.outcome_hash != outcome_hash:
                     raise UnitOfWorkConflict("Provider resolution outcome conflict")
                 return current
@@ -705,7 +773,7 @@ class ProviderInvocationMixin(ExecutionUnitOfWorkCore, ProviderAccountingMixin):
                 ).fetchone()
                 assert projected_row is not None
                 _insert_provider_projection_receipt(
-                    connection, _provider_invocation_record(projected_row)
+                    connection, self._provider_invocation_record(projected_row)
                 )
                 _fault(fault, "provider_reconciliation.ledger.after_write")
                 self._audit_operation_head(connection, "provider", record.invocation_id, now)
@@ -754,7 +822,13 @@ class ProviderInvocationMixin(ExecutionUnitOfWorkCore, ProviderAccountingMixin):
                 ):
                     raise UnitOfWorkConflict("context_use_retry_requires_new_grant")
                 context_use.require_live(
-                    self, connection, context_use_grant.attempt, execution_lease, now, retry=True
+                    self,
+                    connection,
+                    context_use_grant.attempt,
+                    execution_lease,
+                    now,
+                    retry=True,
+                    request_ref=record.request_ref,
                 )
                 context_use_grant.validate_handoff(now)
             elif context_use_grant is not None:
@@ -806,7 +880,7 @@ class ProviderInvocationMixin(ExecutionUnitOfWorkCore, ProviderAccountingMixin):
             ORDER BY claimed_at, invocation_id
             """
         ).fetchall()
-        return tuple(_provider_invocation_record(row) for row in rows)
+        return tuple(self._provider_invocation_record(row) for row in rows)
 
     def read_provider_budget(self, run_id: RunId) -> BudgetSnapshot:
         return self._provider_budget(self.database.connection, run_id)
@@ -824,7 +898,7 @@ class ProviderInvocationMixin(ExecutionUnitOfWorkCore, ProviderAccountingMixin):
             " ORDER BY claimed_at, invocation_id",
             (run_id.value,),
         ).fetchall()
-        return tuple(_provider_invocation_record(row) for row in rows)
+        return tuple(self._provider_invocation_record(row) for row in rows)
 
     def list_provider_invocation_liveness(
         self, run_id: RunId
@@ -876,7 +950,11 @@ class ProviderInvocationMixin(ExecutionUnitOfWorkCore, ProviderAccountingMixin):
                 original = self.read_provider_invocation(invocation_id)
                 assert original is not None
                 receipt = self.read_provider_accounting_receipt(invocation_id)
-                record = original if receipt is None else effective_accounting(original, receipt)
+                record = (
+                    original
+                    if receipt is None
+                    else effective_accounting(original, receipt, self._accounting_leaf(original))
+                )
                 amount = record.budget_charge.amount_micros
                 in_flight = record.state in {
                     ProviderInvocationState.CLAIMED,
@@ -891,12 +969,3 @@ class ProviderInvocationMixin(ExecutionUnitOfWorkCore, ProviderAccountingMixin):
             else:
                 committed += amount
         return BudgetSnapshot(committed, reserved, unknown)
-
-    def _provider_invocation_by_logical_call(
-        self, run_id: RunId, request_id: str
-    ) -> ProviderInvocationRecord | None:
-        row = self.database.connection.execute(
-            "SELECT * FROM provider_invocations WHERE run_id = ? AND request_id = ?",
-            (run_id.value, request_id),
-        ).fetchone()
-        return None if row is None else _provider_invocation_record(row)

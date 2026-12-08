@@ -6,10 +6,10 @@
 from __future__ import annotations
 
 import hashlib
-import re
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
-from typing import Any, cast
+from typing import Any, Protocol, cast
 
 from simple_harness.contracts import (
     CallId,
@@ -33,28 +33,12 @@ from simple_harness.providers import (
 from simple_harness.providers.base import (
     ProviderContinuationCapability,
     ProviderContinuationMode,
+    ReasoningBlock,
 )
+from simple_harness.providers.reasoning import project_response, public_content_block, public_text
 
 from .budget import BudgetCharge
-
-_PUBLIC_TEXT_BLOCK_FIELDS = {
-    "text": frozenset({"text"}),
-    "output_text": frozenset({"text"}),
-    "refusal": frozenset({"refusal"}),
-}
-_PUBLIC_MEDIA_BLOCK_FIELDS = {
-    "image": frozenset({"url", "data", "body", "media_type", "detail"}),
-    "audio": frozenset({"data", "format", "transcript"}),
-    "file": frozenset({"file_id", "filename", "mime_type", "url"}),
-}
-_PUBLIC_IMAGE_URL_FIELDS = frozenset({"image_url"})
-_PUBLIC_IMAGE_DETAIL_VALUES = frozenset({"auto", "low", "high"})
-_DURABLE_CREDENTIAL_PATTERNS = (
-    re.compile(r"(?i)\bbearer\s+[a-z0-9._~+/=-]{8,}"),
-    re.compile(r"\bsk-[A-Za-z0-9_-]{8,}"),
-    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
-    re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----"),
-)
+from .response_objects import public_response_projection
 
 
 class ProviderInvocationState(StrEnum):
@@ -172,69 +156,6 @@ def provider_target_digest(target: ProviderTarget) -> str:
     return _digest(provider_target_json(target))
 
 
-def _public_text(value: object, name: str, *, allow_empty: bool = False) -> str:
-    if not isinstance(value, str) or (not allow_empty and not value.strip()) or "\x00" in value:
-        raise ValueError(f"public provider {name} must be non-empty text")
-    if any(pattern.search(value) for pattern in _DURABLE_CREDENTIAL_PATTERNS):
-        raise ValueError(f"public provider {name} contains credential-like material")
-    return value
-
-
-def _strict_public_content_block(block: ContentBlock) -> dict[str, JsonValue]:
-    """Return the exact durable/public projection for one provider content block.
-
-    A public block type is not enough to make arbitrary provider-owned fields
-    public.  Every supported type therefore has an explicit data schema.  The
-    physical response is projected to that schema; the durable decoder later
-    requires the stored block to equal this projection exactly.
-    """
-
-    data = thaw_json(cast(FrozenJsonValue, block.data))
-    if not isinstance(data, dict):
-        raise TypeError("public provider content block data must be an object")
-    if block.type in _PUBLIC_TEXT_BLOCK_FIELDS:
-        expected = _PUBLIC_TEXT_BLOCK_FIELDS[block.type]
-        key = next(iter(expected))
-        if key not in data:
-            raise ValueError("public provider content block fields differ")
-        return {"type": block.type, key: _public_text(data[key], key)}
-    if block.type == "image_url":
-        if not _PUBLIC_IMAGE_URL_FIELDS.issubset(data):
-            raise ValueError("public provider image_url block fields differ")
-        image_url = data["image_url"]
-        if not isinstance(image_url, dict):
-            raise ValueError("public provider image_url value fields differ")
-        if "url" not in image_url:
-            raise ValueError("public provider image_url requires url")
-        projected: dict[str, JsonValue] = {"url": _public_text(image_url["url"], "url")}
-        detail = image_url.get("detail")
-        if detail is not None:
-            if not isinstance(detail, str) or detail not in _PUBLIC_IMAGE_DETAIL_VALUES:
-                raise ValueError("public provider image_url detail is invalid")
-            projected["detail"] = detail
-        return {"type": block.type, "image_url": projected}
-    if block.type in _PUBLIC_MEDIA_BLOCK_FIELDS:
-        allowed = _PUBLIC_MEDIA_BLOCK_FIELDS[block.type]
-        public_data = {key: item for key, item in data.items() if key in allowed}
-        required_any = {
-            "image": {"url", "data", "body"},
-            "audio": {"data", "transcript"},
-            "file": {"file_id", "url"},
-        }[block.type]
-        if not required_any.intersection(public_data):
-            raise ValueError("public provider media block lacks public content")
-        projected_media: dict[str, JsonValue] = {}
-        for key, item in public_data.items():
-            if key == "detail":
-                if not isinstance(item, str) or item not in _PUBLIC_IMAGE_DETAIL_VALUES:
-                    raise ValueError("public provider image detail is invalid")
-                projected_media[key] = item
-            else:
-                projected_media[key] = _public_text(item, key)
-        return {"type": block.type, **projected_media}
-    raise ValueError("provider response contains an unsupported public content block")
-
-
 def _durable_public_message_json(
     message: Message,
     capability: ProviderContinuationCapability,
@@ -242,19 +163,13 @@ def _durable_public_message_json(
     allow_empty_text: bool = False,
 ) -> dict[str, JsonValue]:
     if isinstance(message.content, str):
-        content: JsonValue = _public_text(message.content, "content", allow_empty=allow_empty_text)
+        content: JsonValue = public_text(message.content, "content", allow_empty=allow_empty_text)
     else:
         public: list[JsonValue] = []
-        hidden_present = False
         for block in message.content:
-            if block.type in {"reasoning", "thinking", "chain_of_thought"}:
-                hidden_present = True
-                continue
             if block.type not in capability.public_content_types:
                 raise ValueError("provider response contains a non-public content block")
-            public.append(_strict_public_content_block(block))
-        if hidden_present and capability.mode is not ProviderContinuationMode.OPAQUE_REFERENCE:
-            raise ValueError("provider hidden reasoning cannot enter durable response state")
+            public.append(public_content_block(block))
         content = public
     return {
         "role": getattr(message.role, "value", str(message.role)),
@@ -270,17 +185,15 @@ def provider_response_json(
     *,
     capability: ProviderContinuationCapability | None = None,
 ) -> dict[str, JsonValue]:
+    """内存中的执行投影。执行库在结算事务内把正文与续接材料编码为引用。"""
     capability = capability or ProviderContinuationCapability()
     if capability.mode is ProviderContinuationMode.REJECT:
         raise ValueError("provider continuation capability is rejected")
-    has_hidden = not isinstance(response.message.content, str) and any(
-        block.type in {"reasoning", "thinking", "chain_of_thought"}
-        for block in response.message.content
-    )
+    response = project_response(response, capability=capability)
     if (
-        has_hidden
-        and capability.mode is ProviderContinuationMode.OPAQUE_REFERENCE
+        capability.mode is ProviderContinuationMode.OPAQUE_REFERENCE
         and response.opaque_continuation_ref is None
+        and any(b.completeness in ("complete", "truncated") for b in response.reasoning_blocks)
     ):
         raise ValueError("opaque reasoning continuation requires a public reference")
     return {
@@ -313,20 +226,15 @@ def provider_response_json(
         "finish_reason": response.finish_reason,
         "provider_request_id": response.provider_request_id,
         "continuation": _continuation_json(response, capability),
+        "reasoning_blocks": [block.to_json() for block in response.reasoning_blocks],
+        "body_redaction_rules": list(response.body_redaction_rules),
     }
 
 
 def _continuation_json(
     response: ProviderResponse, capability: ProviderContinuationCapability
 ) -> dict[str, JsonValue]:
-    """The private continuation of a durable response.
-
-    Schema 1 (every mode but REASONING_REPLAY) is unchanged.  Schema 2 adds the private
-    ``reasoning_content`` a thinking-mode provider returned; it is replayed only to the same
-    provider on later requests of the run and never enters public content or Context.
-    Reasoning returned under any other mode is dropped here, as before.
-    """
-
+    """原始协议材料只进入需要原样续接的私有记录。"""
     value: dict[str, JsonValue] = {
         "schema_version": 1,
         "mode": capability.mode.value,
@@ -336,7 +244,9 @@ def _continuation_json(
     }
     if capability.mode is ProviderContinuationMode.REASONING_REPLAY:
         value["schema_version"] = 2
-        value["reasoning_content"] = response.reasoning_content
+        value["reasoning_content"] = response.private_reasoning_content
+        value["replay_fields"] = response.private_replay_fields
+        value["replay_target"] = response.private_replay_target
     return value
 
 
@@ -372,34 +282,10 @@ def _message_from_json(value: object) -> Message:
     )
 
 
-def provider_response_from_json(
-    value: object,
-    *,
-    expected_capability: ProviderContinuationCapability | None = None,
-    allow_legacy_public_response: bool = False,
-) -> ProviderResponse:
-    if not isinstance(value, dict):
-        raise TypeError("stored provider response must be an object")
-    required_fields = {
-        "request_id",
-        "message",
-        "tool_calls",
-        "usage",
-        "model",
-        "finish_reason",
-        "provider_request_id",
-    }
-    expected_fields = required_fields | {"continuation"}
-    if allow_legacy_public_response and "continuation" not in value:
-        if set(value) != required_fields:
-            raise ValueError("stored legacy provider response fields differ")
-    elif set(value) != expected_fields:
-        raise ValueError("stored provider response fields differ")
-    raw_request_id = value.get("request_id")
-    raw_calls = value.get("tool_calls", [])
-    raw_usage = value.get("usage")
-    if not isinstance(raw_request_id, str) or not isinstance(raw_calls, list):
-        raise TypeError("stored provider response is malformed")
+def provider_tool_calls_from_json(raw_calls: object) -> tuple[ProviderToolCall, ...]:
+    """执行回放和元数据审计共用工具提议校验，审计无需展开回复或私有续接。"""
+    if not isinstance(raw_calls, list):
+        raise TypeError("stored provider tool calls must be a list")
     calls: list[ProviderToolCall] = []
     for raw_call in raw_calls:
         if not isinstance(raw_call, dict):
@@ -416,6 +302,40 @@ def provider_response_from_json(
         ):
             raise TypeError("stored provider tool call is malformed")
         calls.append(ProviderToolCall(CallId(call_id), name, arguments))
+    return tuple(calls)
+
+
+def provider_response_from_json(
+    value: object,
+    *,
+    expected_capability: ProviderContinuationCapability | None = None,
+    read_objects: Callable[[dict[str, JsonValue]], dict[str, JsonValue]] | None = None,
+    allow_legacy_public_response: bool = False,
+) -> ProviderResponse:
+    if not isinstance(value, dict):
+        raise TypeError("stored provider response must be an object")
+    public_fields = {
+        "request_id",
+        "message",
+        "tool_calls",
+        "usage",
+        "model",
+        "finish_reason",
+        "provider_request_id",
+    }
+    audited_fields = public_fields | {"reasoning_blocks", "body_redaction_rules"}
+    # v1–v3 检查点允许只有公开字段的内联回复；引用损坏不能回退到内联解码。
+    inline_public = allow_legacy_public_response and set(value) in (public_fields, audited_fields)
+    if read_objects is not None and not inline_public:
+        value = cast(dict[str, Any], read_objects(value))
+    if not inline_public and set(value) != audited_fields | {"continuation"}:
+        raise ValueError("stored provider response fields differ")
+    raw_request_id = value.get("request_id")
+    raw_calls = value.get("tool_calls", [])
+    raw_usage = value.get("usage")
+    if not isinstance(raw_request_id, str):
+        raise TypeError("stored provider response is malformed")
+    calls = provider_tool_calls_from_json(raw_calls)
     usage = None
     if raw_usage is not None:
         if not isinstance(raw_usage, dict):
@@ -442,7 +362,7 @@ def provider_response_from_json(
             raise ValueError(f"stored provider {name} is malformed")
         optional_text.append(item)
     continuation = value.get("continuation")
-    if continuation is None and allow_legacy_public_response:
+    if inline_public:
         continuation = {
             "schema_version": 1,
             "mode": ProviderContinuationMode.REASONING_DISABLED.value,
@@ -467,7 +387,9 @@ def provider_response_from_json(
         "opaque_ref",
     }
     if set(continuation) != (
-        base_fields if continuation_schema == 1 else base_fields | {"reasoning_content"}
+        base_fields
+        if continuation_schema == 1
+        else base_fields | {"reasoning_content", "replay_fields", "replay_target"}
     ):
         raise ValueError("stored provider continuation fields differ")
     if continuation_schema == 2 and (
@@ -477,6 +399,10 @@ def provider_response_from_json(
     reasoning_content = continuation.get("reasoning_content")
     if reasoning_content is not None and not isinstance(reasoning_content, str):
         raise ValueError("stored private reasoning is malformed")
+    replay_fields = continuation.get("replay_fields")
+    replay_target = continuation.get("replay_target")
+    if any(v is not None and not isinstance(v, str) for v in (replay_fields, replay_target)):
+        raise ValueError("stored private replay material is malformed")
     raw_types = continuation.get("public_content_types")
     if not isinstance(raw_types, list) or not all(isinstance(item, str) for item in raw_types):
         raise TypeError("stored provider public content types are malformed")
@@ -512,24 +438,51 @@ def provider_response_from_json(
     if message.role is not MessageRole.ASSISTANT:
         raise ValueError("stored provider response message must be assistant public content")
     if isinstance(message.content, str):
-        _public_text(message.content, "content", allow_empty=bool(calls))
+        public_text(message.content, "content", allow_empty=bool(calls))
     else:
         for block in message.content:
             if block.type not in capability.public_content_types:
                 raise ValueError("stored provider response contains a non-public content block")
-            if _strict_public_content_block(block) != block.to_dict():
+            if public_content_block(block) != block.to_dict():
                 raise ValueError("stored provider public content projection differs")
-    return ProviderResponse(
+    lacks_audit_fields = inline_public and "reasoning_blocks" not in value
+    raw_blocks = value.get("reasoning_blocks", [])
+    rules = value.get("body_redaction_rules", [])
+    if not isinstance(raw_blocks, list) or (not raw_blocks and not lacks_audit_fields):
+        raise ValueError("stored reasoning blocks are malformed")
+    if not isinstance(rules, list) or not all(isinstance(v, str) for v in rules):
+        raise ValueError("stored redaction rules are malformed")
+    blocks = tuple(ReasoningBlock.from_json(block) for block in raw_blocks)
+    texts = [b.content for b in blocks if b.format == "text" and b.content is not None]
+    response = ProviderResponse(
         request_id=RequestId(raw_request_id),
         message=message,
-        tool_calls=tuple(calls),
+        tool_calls=calls,
         usage=usage,
         model=optional_text[0],
         finish_reason=optional_text[1],
         provider_request_id=optional_text[2],
         opaque_continuation_ref=opaque_ref,
-        reasoning_content=reasoning_content,
+        reasoning_content="".join(texts) if texts else None,
+        reasoning_blocks=blocks,
+        body_redaction_rules=tuple(rules),
+        private_reasoning_content=reasoning_content,
+        private_replay_fields=replay_fields,
+        private_replay_target=replay_target,
     )
+    if lacks_audit_fields:
+        return project_response(response, capability=capability)
+    return response._mark_projected()
+
+
+class _RequestReader(Protocol):
+    def read_provider_request(self, ref: str, fingerprint: str, /) -> dict[str, JsonValue]: ...
+
+    def read_request_max_output_tokens(self, ref: str, fingerprint: str, /) -> int | None: ...
+
+    def read_public_provider_response(
+        self, stored: dict[str, JsonValue], /
+    ) -> dict[str, JsonValue]: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -544,20 +497,23 @@ class ProviderInvocationRecord:
     estimator_snapshot: object | None
     estimator_digest: str | None
     budget_charge: BudgetCharge
-    response_json: object | None
+    response_snapshot: object | None
     usage_json: object | None
     error_code: str | None
     claimed_at: float
     handed_off_at: float | None
     settled_at: float | None
     version: int
-    request_json: object | None = None
+    request_ref: str
     handoff_attempt: int = 0
     rehandoff_count: int = 0
+    _request_reader: _RequestReader | None = field(default=None, repr=False, compare=False)
+    engine_turn_id: str | None = None
+    _public_response: FrozenJsonValue = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "state", ProviderInvocationState(self.state))
-        for name in ("invocation_id", "request_fingerprint", "target_digest"):
+        for name in ("invocation_id", "request_ref", "request_fingerprint", "target_digest"):
             value = getattr(self, name)
             if len(value) != 64 or any(char not in "0123456789abcdef" for char in value):
                 raise ValueError(f"{name} must be lowercase SHA-256")
@@ -584,11 +540,11 @@ class ProviderInvocationRecord:
             raise ValueError("invalid Provider re-handoff counters")
         if self.claimed_at < 0:
             raise ValueError("claimed_at must be non-negative")
-        if self.response_json is not None:
+        if self.response_snapshot is not None:
             object.__setattr__(
                 self,
-                "response_json",
-                freeze_json(thaw_json(cast(FrozenJsonValue, self.response_json))),
+                "response_snapshot",
+                freeze_json(thaw_json(cast(FrozenJsonValue, self.response_snapshot))),
             )
         if self.usage_json is not None:
             object.__setattr__(
@@ -596,13 +552,41 @@ class ProviderInvocationRecord:
                 "usage_json",
                 freeze_json(thaw_json(cast(FrozenJsonValue, self.usage_json))),
             )
-        if self.request_json is not None:
-            request_payload = thaw_json(cast(FrozenJsonValue, self.request_json))
-            if not isinstance(request_payload, dict):
-                raise TypeError("request_json must be a JSON object")
-            if _digest(request_payload) != self.request_fingerprint:
-                raise ValueError("request_json does not match request_fingerprint")
-            object.__setattr__(self, "request_json", freeze_json(request_payload))
+
+    @property
+    def response_json(self) -> FrozenJsonValue:
+        """宿主按需取得冻结的公开回复；状态、计费及元数据审计无需装载正文。"""
+        if self.response_snapshot is None or self._public_response is not None:
+            return self._public_response
+        snapshot = thaw_json(cast(FrozenJsonValue, self.response_snapshot))
+        if not isinstance(snapshot, dict):
+            raise TypeError("provider response snapshot must be an object")
+        if "content_ref" in snapshot:
+            if self._request_reader is None:
+                raise ValueError("provider invocation is not bound to a response store")
+            public = self._request_reader.read_public_provider_response(snapshot)
+        else:
+            public = public_response_projection(snapshot)
+        result = freeze_json(public)
+        object.__setattr__(self, "_public_response", result)
+        return result
+
+    @property
+    def request_json(self) -> FrozenJsonValue:
+        """宿主按需读取冻结投影，普通状态查询无需载入消息正文。"""
+        if self._request_reader is None:
+            raise ValueError("provider invocation is not bound to a request store")
+        return freeze_json(
+            self._request_reader.read_provider_request(self.request_ref, self.request_fingerprint)
+        )
+
+    @property
+    def request_max_output_tokens(self) -> int | None:
+        if self._request_reader is None:
+            raise ValueError("provider invocation is not bound to a request store")
+        return self._request_reader.read_request_max_output_tokens(
+            self.request_ref, self.request_fingerprint
+        )
 
     @classmethod
     def claimed(
@@ -617,7 +601,8 @@ class ProviderInvocationRecord:
         estimator_digest: str | None,
         reservation: BudgetCharge,
         claimed_at: float,
-        request_json: JsonValue | None = None,
+        request_ref: str,
+        engine_turn_id: str | None = None,
     ) -> ProviderInvocationRecord:
         return cls(
             invocation_id,
@@ -637,9 +622,8 @@ class ProviderInvocationRecord:
             None,
             None,
             1,
-            request_json,
-            0,
-            0,
+            request_ref,
+            engine_turn_id=engine_turn_id,
         )
 
     def _expect(self, state: ProviderInvocationState, expected_version: int) -> None:
@@ -650,7 +634,7 @@ class ProviderInvocationRecord:
 
     def hand_off(self, *, at: float, expected_version: int) -> ProviderInvocationRecord:
         self._expect(ProviderInvocationState.CLAIMED, expected_version)
-        return dataclass_replace(
+        return replace(
             self,
             state=ProviderInvocationState.HANDED_OFF,
             handed_off_at=at,
@@ -668,10 +652,10 @@ class ProviderInvocationRecord:
         budget_charge: BudgetCharge | None = None,
     ) -> ProviderInvocationRecord:
         self._expect(ProviderInvocationState.HANDED_OFF, expected_version)
-        return dataclass_replace(
+        return replace(
             self,
             state=ProviderInvocationState.SUCCEEDED,
-            response_json=response_json,
+            response_snapshot=response_json,
             usage_json=usage_json,
             budget_charge=self.budget_charge if budget_charge is None else budget_charge,
             settled_at=at,
@@ -682,7 +666,7 @@ class ProviderInvocationRecord:
         self, *, error_code: str, at: float, expected_version: int
     ) -> ProviderInvocationRecord:
         self._expect(ProviderInvocationState.HANDED_OFF, expected_version)
-        return dataclass_replace(
+        return replace(
             self,
             state=ProviderInvocationState.FAILED,
             error_code=error_code,
@@ -696,7 +680,7 @@ class ProviderInvocationRecord:
     ) -> ProviderInvocationRecord:
         self._expect(ProviderInvocationState.HANDED_OFF, expected_version)
         charge = BudgetCharge.unknown()
-        return dataclass_replace(
+        return replace(
             self,
             state=ProviderInvocationState.UNKNOWN,
             error_code=error_code,
@@ -705,12 +689,6 @@ class ProviderInvocationRecord:
             settled_at=at,
             version=self.version + 1,
         )
-
-
-def dataclass_replace(record: ProviderInvocationRecord, **changes: Any) -> ProviderInvocationRecord:
-    values = {name: getattr(record, name) for name in ProviderInvocationRecord.__dataclass_fields__}
-    values.update(changes)
-    return ProviderInvocationRecord(**values)
 
 
 __all__ = (

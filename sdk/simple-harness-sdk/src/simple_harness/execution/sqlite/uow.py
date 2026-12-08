@@ -23,6 +23,7 @@ from .uow_domains.core import _SqliteWorkflowTransaction
 from .uow_domains.delivery import RootTerminalDeliveryMixin
 from .uow_domains.effects import EffectMixin
 from .uow_domains.fork import WorkflowForkMixin
+from .uow_domains.provider_attempts import ProviderAttemptMixin
 from .uow_domains.provider_invocations import ProviderInvocationMixin
 from .uow_domains.recovery import WorkflowRecoveryMixin
 from .uow_domains.runtime_start import RuntimeStartMixin
@@ -51,6 +52,7 @@ class SqliteExecutionUnitOfWork(
     ChildSignalMixin,
     EffectMixin,
     ProviderInvocationMixin,
+    ProviderAttemptMixin,
     WorkflowStartMixin,
     WorkflowResumeMixin,
     WorkflowCancelMixin,

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 DennyWanye
 # SPDX-License-Identifier: Apache-2.0
 
-"""Module-level definitions of the runtime kernel: driver contracts, ports, the run client and the runtime builder."""
+"""运行内核共用的驱动契约、端口、Run 客户端和构建入口。"""
 
 from __future__ import annotations
 
@@ -64,7 +64,7 @@ from simple_harness.execution.uow import (
     WorkflowCheckpoint,
 )
 from simple_harness.observability import ObservabilityRuntime
-from simple_harness.providers import CancelToken, ProviderReconciliationPort
+from simple_harness.providers import CancelToken, ProviderReconciliationPort, ProviderRequest
 from simple_harness.tools.authorization import AuthorizationDecision, AuthorizationPort
 from simple_harness.tools.executor import EffectExecutor, ToolAuthorizationPending
 from simple_harness.tools.reconciliation import ToolReconciliationPort
@@ -334,6 +334,18 @@ class WorkflowSpawnRuntimeCoordinator(Protocol):
 
 @runtime_checkable
 class ReactCheckpointPort(Protocol):
+    def store_provider_request(self, request: ProviderRequest) -> str: ...
+
+    def read_provider_request(self, ref: str, fingerprint: str) -> dict[str, JsonValue]: ...
+
+    def store_provider_response_snapshot(
+        self, expanded: dict[str, JsonValue]
+    ) -> dict[str, JsonValue]: ...
+
+    def read_provider_response_snapshot(
+        self, stored: dict[str, JsonValue]
+    ) -> dict[str, JsonValue]: ...
+
     def read_react_checkpoint(self, run_id: str) -> WorkflowCheckpoint | None: ...
 
     def read_initial_react_checkpoint(self, run_id: str) -> WorkflowCheckpoint | None: ...

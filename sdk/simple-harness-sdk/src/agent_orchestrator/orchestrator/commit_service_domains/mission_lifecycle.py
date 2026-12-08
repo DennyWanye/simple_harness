@@ -347,6 +347,11 @@ class MissionLifecycleCommitsMixin(CommitServiceCore):
             intent = DispatchIntent(
                 intent_id=ids.intent_id(kind, subject_id),
                 kind=kind,
+                role=str(
+                    config.get("native_planning_decision_origin")
+                    or config.get("role")
+                    or ("planner" if kind == "plan" else kind)
+                ),
                 subject_id=subject_id,
                 mission_id=mission_id,
                 state="PENDING",

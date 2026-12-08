@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: 2026 DennyWanye
 # SPDX-License-Identifier: Apache-2.0
-"""非 DeepSeek 的 OpenAI 协议模型（Luna / Sol）：上界计数器建池、回退提供方、台账读取。"""
+"""非 DeepSeek 的 OpenAI 协议模型（Luna / Sol）：上界计数器建池、回退提供方。"""
 
 from __future__ import annotations
 
@@ -37,7 +37,7 @@ def test_fallback_model_wraps_the_provider(tmp_path):
     import httpx
 
     config = _config(fallback_model="gpt-5.6-luna")
-    plain, thinking = build_providers(config, httpx.AsyncClient(), state_dir=tmp_path)
+    plain, thinking = build_providers(config, httpx.AsyncClient())
     assert isinstance(plain, FallbackProvider) and thinking is None
     assert plain.primary_model == "gpt-6.1-sol" and plain.fallback_model == "gpt-5.6-luna"
 
@@ -65,7 +65,8 @@ def test_the_host_opens_pools_for_a_generic_model_without_calling_it(tmp_path):
             assert status["model"]["fallback_model"] == "gpt-5.6-luna"
             profiles = host.context_profiles()
             assert profiles and all(not p["profile_id"].endswith("thinking") for p in profiles)
-            assert host.model_calls() == []
+            assert not hasattr(host, "model_calls")
+            assert not (host.root / "model-calls.jsonl").exists()
             # 聊天池也要起来：它必须用任务池同一个上界计数器实例
             assert status["chat"]["available"] is True, status["chat"]
         finally:

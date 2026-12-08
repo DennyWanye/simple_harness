@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: 2026 DennyWanye
 # SPDX-License-Identifier: Apache-2.0
-"""Accumulate one chat-completions SSE response; never expose partial tool calls."""
+"""按 SSE 事件识别回复通道，在协议封口前交出已解码的公开片段。"""
 
 from __future__ import annotations
 
@@ -9,7 +9,13 @@ import json
 from collections.abc import Callable
 from typing import Any
 
+from simple_harness.contracts import RequestId
+
+from .base import ProviderContinuationCapability, ProviderResponse, ProviderTarget
 from .errors import ProviderProtocolError
+from .reasoning import REASONING_FIELDS
+from .redaction import SecretRedactor, StreamRedactor
+from .stream_projection import Part, StreamProjection, protocol_limit
 
 #: Memory bound on what one response may make this process hold: the data lines of one
 #: event while it is being assembled, and the text kept from the whole stream (content,
@@ -52,7 +58,7 @@ def _placeholder(value: dict[str, Any]) -> bool:
     return (
         not delta.get("content")
         and not delta.get("tool_calls")
-        and not delta.get("reasoning_content")
+        and not any(delta.get(name) for name in REASONING_FIELDS)
     )
 
 
@@ -63,54 +69,90 @@ class ChatStream:
     SSE keepalives are consumed without being presented as assistant content.
     """
 
-    def __init__(self, *, on_content: Callable[[str], None] | None = None) -> None:
-        # 每段用户可见正文到达时叫一次（逐字输出）；思考与工具参数不叫
-        self._on_content = on_content
-        # Buffers, not per-piece lists: a relay sends one token per event, and a list slot
-        # per piece is memory the bound would not see.
-        self.content = io.StringIO()
+    def __init__(
+        self,
+        *,
+        on_content: Callable[[str], None] | None = None,
+        redactor: SecretRedactor | None = None,
+        capture_parts: bool = False,
+    ) -> None:
+        self._projection = StreamProjection(redactor or SecretRedactor(), on_content, capture_parts)
+        self.content = self._projection.body
         self.reasoning = io.StringIO()
+        self._projection.raw_strings["reasoning_content"] = self.reasoning
         self.tools: dict[int, dict[str, Any]] = {}
         self.identity: dict[str, str] = {}
         self.usage: Any = None
         self.finish: str | None = None
         self.done = False
         self._data: list[str] = []
+        self._event_error = False
         self._pending = 0  # bytes buffered for the event being assembled
         self._retained = 0  # bytes of text kept from the whole stream
 
     def line(self, line: str) -> None:
         if not line:
-            if self._data:
+            if self._data or self._event_error:
                 data, self._data, self._pending = "\n".join(self._data), [], 0
-                self._event(data)
+                frame_error, self._event_error = self._event_error, False
+                try:
+                    self._event(data, frame_error)
+                except ProviderProtocolError as error:
+                    if getattr(error, "stream_reason", None) != "local_protocol_limit":
+                        self._error(data, interrupted=True)
+                    raise
+        elif line.startswith("event:"):
+            self._event_error = line[6:].strip() == "error"
         elif line.startswith("data:"):
             self._pending += len(line.encode("utf-8"))
             if self._pending > RETAINED_LIMIT:
-                raise _reject("one event larger than the memory bound")
+                raise protocol_limit("one event larger than the memory bound")
             self._data.append(line[5:].removeprefix(" "))
 
     def _keep(self, text: str) -> None:
-        self._retained += len(text.encode("utf-8"))
+        try:
+            self._retained += len(text.encode("utf-8"))
+        except UnicodeEncodeError:
+            raise _reject("delta contains invalid Unicode") from None
         if self._retained > RETAINED_LIMIT:
-            raise _reject("retained text larger than the memory bound")
+            raise protocol_limit("retained text larger than the memory bound")
 
-    def _event(self, data: str) -> None:
+    def _usage(self, usage: Any) -> None:
+        if usage is not None and not _billed(usage):
+            usage = None  # an all-zero usage is a placeholder, never a billing statement
+        if usage is not None:
+            if self.usage is not None and self.usage != usage:
+                self.usage = None  # contradictory billing must remain unknown
+                raise _reject("contradictory usage statements")
+            self.usage = usage
+            if not self._projection.capture:
+                return
+            safe, hits = self._projection.redactor.value_with_rules(usage)
+            rules = tuple(sorted({name for names in hits.values() for name in names}))
+            self._projection.emit(
+                "usage", "usage", 0, json.dumps(safe, separators=(",", ":")), rules
+            )
+
+    def _event(self, data: str, frame_error: bool) -> None:
         if self.done:
             raise _reject("event after [DONE]")
-        if data == "[DONE]":
+        if data == "[DONE]" and not frame_error:
             if self.finish is None:
                 raise _reject("[DONE] without a finish_reason")
+            self._projection.flush()
+            self._projection.emit("done", "data", 0, data)
             self.done = True
             return
         try:
             value = json.loads(data)
-        except (ValueError, UnicodeError):
+        except (ValueError, RecursionError):
             raise _reject("event is not JSON") from None
         if not isinstance(value, dict):
             raise _reject("event is not an object")
-        if "error" in value:
+        if frame_error or "error" in value:
+            self._usage(value.get("usage"))
             raise _reject("event carries an error object")
+        self._usage(value.get("usage"))
         if _placeholder(value):
             # Some compatible relays open the stream with an empty delta under a
             # provisional id and repeat a 0/0/0 usage on every delta.  Such a chunk
@@ -127,14 +169,6 @@ class ChatStream:
             if name == "model" and self.identity.get(name, part) != part:
                 raise _reject("model changed")
             self.identity.setdefault(name, part)
-        usage = value.get("usage")
-        if usage is not None and not _billed(usage):
-            usage = None  # an all-zero usage is a placeholder, never a billing statement
-        if usage is not None:
-            if self.usage is not None and self.usage != usage:
-                self.usage = None  # contradictory billing must remain unknown
-                raise _reject("contradictory usage statements")
-            self.usage = usage
         choices = value.get("choices")
         if not isinstance(choices, list) or len(choices) > 1:
             raise _reject("choices is not a list of at most one")
@@ -151,21 +185,31 @@ class ChatStream:
         if not isinstance(delta, dict) or delta.get("role") not in (None, "assistant"):
             raise _reject("delta is not an assistant delta")
         content, calls = delta.get("content"), delta.get("tool_calls")
-        reasoning = delta.get("reasoning_content")
-        if self.finish is not None and (content or calls or reasoning):
+        if self.finish is not None and (
+            content or calls or any(delta.get(k) for k in REASONING_FIELDS)
+        ):
             raise _reject("content after finish_reason")
-        if reasoning is not None:
-            if not isinstance(reasoning, str):
-                raise _reject("reasoning_content is not a string")
-            self._keep(reasoning)
-            self.reasoning.write(reasoning)
-        if content is not None:
-            if not isinstance(content, str):
-                raise _reject("content is not a string")
-            self._keep(content)
-            self.content.write(content)
-            if content and self._on_content is not None:
-                self._on_content(content)
+        for name, value_part in delta.items():
+            if name not in (*REASONING_FIELDS, "content") or value_part is None:
+                continue
+            if name == "content" and isinstance(value_part, str):
+                self._keep(value_part)
+                self._projection.text("body", "delta.content", 0, value_part)
+                continue
+            if name == "content" and not isinstance(value_part, list):
+                raise _reject("content is not a string or block list")
+            self._keep(
+                value_part
+                if isinstance(value_part, str)
+                else json.dumps(value_part, ensure_ascii=False)
+            )
+            duplicated = delta.get("reasoning") == delta.get("reasoning_content")
+            if name == "reasoning" and duplicated:
+                # 别名原值仍供同一提供方回放，公开思考只经过一个出口。
+                self._projection.reasoning(name, value_part, private_only=True)
+                continue
+            alias = "delta.reasoning" if name == "reasoning_content" and duplicated else None
+            self._projection.reasoning(name, value_part, alias=alias)
         if calls is not None:
             if not isinstance(calls, list):
                 raise _reject("tool_calls is not a list")
@@ -179,7 +223,10 @@ class ChatStream:
         if finish is not None:
             if not isinstance(finish, str) or not finish or self.finish is not None:
                 raise _reject("finish_reason repeated or not a string")
+            self._projection.flush()
             self.finish = finish
+            clean, rules = self._projection.redactor.text_with_rules(finish)
+            self._projection.emit("finish", "choices[0].finish_reason", 0, clean, rules)
 
     def _tool(self, delta: Any) -> None:
         if not isinstance(delta, dict):
@@ -207,6 +254,42 @@ class ChatStream:
                         raise _reject(f"tool call function {name} is not a string")
                     self._keep(value)
                     call["function"][name] += value
+                    if name == "arguments":
+                        self._projection.text(
+                            "tool_arguments",
+                            f"delta.tool_calls[{index}].function.arguments",
+                            index,
+                            value,
+                        )
+
+    def _error(self, data: str, *, interrupted: bool = False) -> None:
+        text, hits = self._projection.redactor.error_body(data)
+        rules = {name for names in hits.values() for name in names}
+        if interrupted:
+            scanner = StreamRedactor(self._projection.redactor)
+            prefix, names = scanner.feed(text)
+            tail, tail_rules = scanner.finish(interrupted=True)
+            text = prefix + tail
+            rules.update((*names, *tail_rules))
+        self._projection.emit("error", "data", 0, text, tuple(sorted(rules)))
+
+    def take_parts(self) -> list[Part]:
+        parts, self._projection.parts = self._projection.parts, []
+        return parts
+
+    def end_parts(self, tail: str = "") -> None:
+        self._projection.flush(interrupted=not self.done)
+        if tail or self._data:
+            self._error("\n".join([*self._data, tail]).rstrip("\n"), interrupted=True)
+            self._data.clear()
+
+    def projected_response(
+        self,
+        request_id: RequestId,
+        capability: ProviderContinuationCapability,
+        target: ProviderTarget,
+    ) -> ProviderResponse:
+        return self._projection.response(request_id, self.finish, capability, target)
 
     def payload(self) -> dict[str, Any]:
         if not self.done:

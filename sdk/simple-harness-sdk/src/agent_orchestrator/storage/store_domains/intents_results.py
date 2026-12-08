@@ -33,8 +33,8 @@ class StoreIntentResultMixin(StoreCore):
             connection.execute(
                 "INSERT INTO dispatch_intents(intent_id,kind,subject_id,mission_id,state,version,"
                 "creation_key,input_id,input_hash,config_json,expected_turn_id,agent_id,receipt_json,"
-                "lease_owner,lease_expires_at,replays,created_at,updated_at)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "lease_owner,lease_expires_at,replays,created_at,updated_at,role,store_id,profile_id)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     intent.intent_id,
                     intent.kind,
@@ -54,6 +54,9 @@ class StoreIntentResultMixin(StoreCore):
                     intent.replays,
                     intent.created_at,
                     self.now,
+                    intent.role,
+                    intent.store_id,
+                    intent.profile_id,
                 ),
             )
 
@@ -72,6 +75,8 @@ class StoreIntentResultMixin(StoreCore):
                 "creation_key": intent.creation_key,
                 "expected_turn_id": intent.expected_turn_id,
                 "agent_id": intent.agent_id,
+                "store_id": intent.store_id,
+                "profile_id": intent.profile_id,
                 "receipt_json": None
                 if intent.receipt is None
                 else canonical_json(dict(intent.receipt)),

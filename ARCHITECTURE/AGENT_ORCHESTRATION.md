@@ -1,3 +1,17 @@
+最后更新：2026-12-09（`sdk/audit-export`，审计导出单元 5）。
+
+Session 和 Host 的运行审计共用只读入口。同一会话复用 reader，连续分块读取已脱敏的工具结果时复用可达成员与正文投影。首读固定成员和各库高水位，后续页面用业务主键读当前状态。历史 Session 验证覆盖数据库与 WAL 的读前读后字节、游标持有期间的 checkpoint，以及跨主体和跨数据根拒绝。流式思考中断时只导出已确认的片段，导出方将物理尝试的缺口写入最终覆盖结果。[实现边界与证据](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)
+
+SDK 的用户回合现在通过只增绑定定位实际执行库与引擎回合。任务派发意图保留角色、profile、Agent 和预计回合，结果消费及获批续办按两端的会话号与记录号关联。正常聊天和恢复结算共用按引擎回合读取 effective usage 的查询。[字段关系与验证记录](../plans/2026-12-09-agent-audit-export/step4-delivery.md)
+
+ReAct 在效果建立前记录模型工具提议，在上下文写入时记录实际模型投影。registry 和 domain runner 在 1 MiB 返回校验前记录全文。超时后的迟到值、连接器 execute/lookup 和对账分别追加观察，效果结算仍由既有确定性规则决定。Session 账本使用相同的观察格式保存直达工具以及人工命令的输入和决定。[SDK 编排边界与验收证据](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)
+
+OpenAI-compatible 流式提供方在 SSE 解码时发布安全正文预览，Host 沿用现有聊天与 Mission 输出路由。执行库按物理尝试追加分段。成功封口同时保存公开对象并清除本次尝试除 `error` 以外的分段。进程终止后，恢复流程在原运行租约过期时封口开放尝试，保留已确认的分段和偏移。[SDK 编排边界与验收证据](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)
+
+ReAct 的引擎回合号随逻辑调用落库，模型回退在目标模型名规范化前分别记录主备出站。BaseAgent 两个不同引擎回合的成功和 HTTP 400 均核对到唯一物理尝试。非流式正文和可读思考由适配器处理，逻辑账、物理尝试和 ReAct 检查点引用同一份正文和同一组思考块。执行器取得原始工具参数，同目标续接从一个独立私有对象取回原始字符串。子工作流完成后，父 ReAct 可恢复含内联公开回复的 v1 检查点，并将子完成消息追加一次。[SDK 编排边界与验收证据](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)
+
+新数据根使用 `.simple-harness-root.json` 的格式版本 2 和持久代次 UUID。Host 在获取实例锁前拒绝无标记的非空目录及错误标记；独立执行库也先只读验证版本描述符。任务池和 Session 聊天池共用根下 `content/`，各执行库的根内相对路径划分物理对象域。ReAct 在 claim 前保存可独立解析的请求信封，重开后按 checkpoint 引用和语义指纹恢复。实际 Host 打开任务池和 Session 池的大对象隔离测试、claim 前子进程中断及恢复都通过。[SDK 表结构与验证记录](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)
+
 最后更新：2026-12-01（SDK opt.233 候选第五轮，交付文件的大小写与 Unicode 别名）。
 
 HTN 规划器在 `steps[].arguments.output_purpose` 声明 `deliver` 或 `verify` 常量。新叶子省略按交付处理。后继步骤可在 `bindings.output_purpose` 重订用途，省略沿用原用途。编译器核对槽位与实际步骤的用途，复用在跑步骤和已验收结果均须相同。
@@ -1149,7 +1163,7 @@ P3.3 G进行中：Host已接入原子文档创建、来源版本审批、绑定�
   - **用到的是已废弃且无公开文档的接口**：seatbelt 与 `sandbox_check`（Chromium、WebKit 也在用）。每次启动由探针重新验证；探针不过就退回 `off`。
   - **Linux（bubblewrap，2026-10-20）**：要装 `bwrap` 且内核允许普通用户开用户命名空间；Ubuntu 23.10+ 要装只放行 bwrap 的 AppArmor 规则（SDK 不改系统设置，检查命令打印规则）。进程归属按进程命名空间，不靠 `ps`/`lsof`；内存与进程数同样是软限制，没用 cgroup。只在 Linux ARM64 虚拟机实测，手机真机未测。2026-10-21（opt.201）：隔离区改两步建——外层 bwrap 只建用户命名空间并禁止再建，内层 bwrap 建进程、网络、IPC、UTS 命名空间（AIPhone 报 Droidian 4.14 同时建用户与进程命名空间后挂 /proc 报 EBUSY）；宿主给 bwrap 设 no_new_privs；bwrap 需 0.8 以上；Linux 启动检查加"特权"一项（开不了新用户命名空间、自身与 exec 出的子进程无能力位），共 9 项；内核没有 pidfd 时收尾先核对命名空间再发信号（测试模拟 ENOSYS）。虚拟机用假 bwrap 模拟手机内核规则实测通过，手机待 AIPhone 实测。
 - **步骤中途提议动作（2026-10-21，opt.202）**：执行步骤的模型在结果块里写 `action_request`（outcome=blocked）提议外部动作；连接器可选 `prepare` 整理参数；与结果同一事务进动作账本（origin=step），批准绑定冻结的参数；建任务 `allowed_actions` 名单外的一律要人批；交接前再 `prepare` 一次，不一致不执行；动作结案后同一步续做、不问规划器；`delivery="at_most_once"` 连接器只交接一次、结果不明直接等人裁定；宿主 `step_actions()`、`max_step_actions_per_mission`、`connector_timeout_seconds`；执行者提示词 worker-hierarchical-v8。接入说明 §4c。
-- **通用 OpenAI 协议模型（2026-10-21，opt.203）**：放开"只支持 DeepSeek"。非 DeepSeek 模型用按字节的上界计数器（线路 JSON 的 UTF-8 字节数 ≥ token 数，加线路前言边际只升不降、落盘 `relay-margin/<主机>.json`）建池，不开思考池；`ModelConfig.fallback_model`：首选传输层失败换备用一次、同一运行黏住、新运行回首选，回执模型规范成首选名，实际模型/原因/用量记 `model-calls.jsonl`（`host.model_calls()`）。MEETRAN 实测 Sol 通、Luna 账号 404。接入说明 §2a。
+- **通用 OpenAI 协议模型（2026-10-21，opt.203）**：放开"只支持 DeepSeek"。非 DeepSeek 模型用按字节的上界计数器（线路 JSON 的 UTF-8 字节数 ≥ token 数，加线路前言边际只升不降、落盘 `relay-margin/<主机>.json`）建池，不开思考池；`ModelConfig.fallback_model`：首选传输层失败换备用一次、同一运行黏住、新运行回首选，回执模型规范成首选名，opt.203 曾使用独立回退台账，当前源码的出站事实见本文顶部。MEETRAN 实测 Sol 通、Luna 账号 404。接入说明 §2a。
 - **快速聊天（2026-10-21，opt.204）**：`host.chat()` 一句话一个回合，不进任务编排（没有规划器、审阅员）。同一引擎：跑在一个单独的聊天执行池上（`STANDALONE_CHAT`，数据目录 `chat/`，池编号 `…-chat-v1`，任务选不到它）；一个会话一个 Agent，历史在执行库里；只有应用注册的只读工具，名单第一句定下；每回合先在全局月账预留（调用上限 ×（窗口 + 输出上限）），结束按真实用量结清，报告缺失按上限；`require_tool` 提醒一次、仍不调如实返回；取消在下一次模型调用前生效；台账 `chat-turns.jsonl`（`chat_history()`）；`HostSettings.chat_*` 三个上限。接入说明 §2b。
 - **逐字输出（2026-10-21，opt.204）**：提供方流里每段用户可见正文经 `delta_sink` 交给 `OutputStream`（`runtime/delta_router.py`），按运行号分发；最外层 `StreamSignals` 发 `end` / `error`。事件 v1：`kind` / `scope`（chat 带会话与回合、mission 带 mission_id / subject_id / view）/ `generation`（请求号）/ `seq`；片段不落盘、终稿以回执与产物为准。`host.chat(on_delta=)` 只看本回合并给 `first_output_ms`；`host.output_stream.subscribe()` 全局。接入说明 §2c。
 - **规划器看得到执行者能用什么（2026-10-21，opt.204）**：规划请求包新增 `executor_capabilities`（应用注册的只读工具带说明、能提议的外部动作目录，与执行者看到的同一张）；真实模型实测只给工具名时规划器以为没有相应步骤类型而反复问人。提示词 planner-hierarchical-v31。

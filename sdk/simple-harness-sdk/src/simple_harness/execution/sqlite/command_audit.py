@@ -1,5 +1,7 @@
 """Command mutation witnesses, including intents whose Run does not yet exist."""
 
+import json
+
 from simple_harness.execution.audit import (
     RunAuditUnavailable,
     RunOperationAuditV1,
@@ -7,6 +9,7 @@ from simple_harness.execution.audit import (
     audit_hash,
     audit_reference,
 )
+from simple_harness.execution.tool_observations import append_observation
 
 OPERATIONS = frozenset(
     {
@@ -38,7 +41,7 @@ def command_identity(row):
 
 
 def record_command_event(
-    connection, command_id, operation, *, now, claim=None, cause_command_id=None
+    connection, command_id, operation, *, now, claim=None, cause_command_id=None, database=None
 ):
     if operation not in OPERATIONS:
         raise ValueError("unknown command audit operation")
@@ -47,6 +50,52 @@ def record_command_event(
     ).fetchone()
     if row is None:
         raise RunAuditUnavailable("command_audit_source_missing")
+    if database is not None and operation == "accepted":
+        body = json.loads(row["raw_payload_json"])
+        actor = (body.get("conversation") or {}).get("identity")
+        append_observation(
+            database,
+            call_id=command_id,
+            run_id=row["run_id"],
+            observation_type="human_input",
+            content={
+                "actor": actor,
+                "source": {
+                    "namespace": row["namespace"],
+                    "projection_key_id": row["projection_key_id"],
+                },
+                "target": row["run_id"],
+                "input": body,
+            },
+        )
+    if database is not None and row["state"] in {"applied", "rejected", "cancelled"}:
+        receipt = {
+            key: row[key]
+            for key in (
+                "command_id",
+                "run_id",
+                "kind",
+                "state",
+                "version",
+                "namespace",
+                "projection_key_id",
+                "intent_hash",
+                "accept_seq",
+                "last_error_code",
+            )
+        }
+        append_observation(
+            database,
+            call_id=command_id,
+            run_id=row["run_id"],
+            observation_type="human_decision",
+            content={
+                "target": row["run_id"],
+                "decision": row["state"],
+                "cause_command_id": cause_command_id,
+                "receipt": receipt,
+            },
+        )
     owner = row["owner_id"] if claim is None else claim.owner_id
     if claim is not None and claim.claim_epoch != row["claim_epoch"]:
         raise RunAuditUnavailable("command_audit_claim_mismatch")

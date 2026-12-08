@@ -4,13 +4,17 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+from dataclasses import asdict, replace
 
-from simple_harness.contracts import RunId
+from simple_harness.contracts import JsonValue, RunId
 from simple_harness.contracts.messages import Message, MessageRole
-from simple_harness.execution.budget import BudgetSnapshot
+from simple_harness.execution.budget import BudgetCharge, BudgetSnapshot, physical_cost
 from simple_harness.execution.provider_invocations import (
     ProviderInvocationRecord,
     ProviderInvocationState,
+    provider_request_fingerprint,
+    provider_request_json,
 )
 from simple_harness.providers import (
     ProviderRequest,
@@ -20,10 +24,71 @@ from simple_harness.providers import (
 )
 
 
-class FakeProviderInvocationUnitOfWork:
+class InMemoryProviderRequests:
     def __init__(self) -> None:
+        self.requests: dict[str, ProviderRequest] = {}
+
+    def store_provider_response_snapshot(self, expanded):
+        return expanded
+
+    def read_provider_response_snapshot(self, stored):
+        return stored
+
+    def store_provider_request(self, request: ProviderRequest) -> str:
+        ref = hashlib.sha256(
+            f"fixture:{provider_request_fingerprint(request)}".encode()
+        ).hexdigest()
+        self.requests[ref] = request
+        return ref
+
+    def read_provider_request(self, ref: str, fingerprint: str) -> dict[str, JsonValue]:
+        request = self.requests[ref]
+        assert provider_request_fingerprint(request) == fingerprint
+        return provider_request_json(request)
+
+    def read_request_max_output_tokens(self, ref: str, fingerprint: str) -> int | None:
+        request = self.requests[ref]
+        assert provider_request_fingerprint(request) == fingerprint
+        return request.max_output_tokens
+
+
+class FakeProviderInvocationUnitOfWork(InMemoryProviderRequests):
+    def __init__(self) -> None:
+        super().__init__()
         self.records: dict[str, ProviderInvocationRecord] = {}
         self.operations: list[str] = []
+        self.attempts: list[dict] = []
+
+    def start_provider_attempt(self, invocation_id, handoff_attempt, **fields):
+        self.attempts.append(
+            dict(fields, invocation_id=invocation_id, handoff_attempt=handoff_attempt)
+        )
+        return len(self.attempts)
+
+    def latest_attempt_charge(self, invocation_id, handoff_attempt):
+        record = self.records[invocation_id]
+        for row in reversed(self.attempts):
+            if row["invocation_id"] == invocation_id and row["handoff_attempt"] == handoff_attempt:
+                cost = physical_cost(
+                    record.estimator_snapshot,
+                    record.estimator_digest,
+                    asdict(record.target),
+                    row["target"],
+                    row["requested_model"],
+                    row.get("reported_model"),
+                    row.get("usage"),
+                )
+                return BudgetCharge.from_physical_cost(cost)
+        return BudgetCharge.unknown()
+
+    def latest_attempt_target(self, invocation_id, handoff_attempt):
+        for row in reversed(self.attempts):
+            if row["invocation_id"] == invocation_id and row["handoff_attempt"] == handoff_attempt:
+                return ProviderTarget(**row["target"])
+        return None
+
+    def finish_provider_attempt(self, attempt_id, **fields):
+        self.attempts[attempt_id - 1].update(fields)
 
     def claim_provider_invocation(
         self, record, *, budget_policy, execution_lease
@@ -37,6 +102,7 @@ class FakeProviderInvocationUnitOfWork:
             self.read_provider_budget(record.run_id),
             reservation_micros=record.budget_charge.amount_micros,
         )
+        record = replace(record, _request_reader=self)
         self.records[record.invocation_id] = record
         return record
 

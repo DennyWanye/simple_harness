@@ -118,11 +118,19 @@ class TailBudgetLedger:
                 raise BudgetError("tail reserve replay changed its frozen contract")
             return dict(prior)
         self._account(task_account, mission_id)
+        subject = "tail:" + hold_id
         for snapshot in self.ledger._chain(task_account):
             remaining = snapshot.remaining_attempts()
             if remaining is not None and reserve.attempts > remaining:
+                self.store.retain_budget_denial(
+                    mission_id,
+                    subject,
+                    snapshot.account_id,
+                    "attempts",
+                    reserve.attempts,
+                    remaining,
+                )
                 raise BudgetExhausted(snapshot.account_id, "attempts", reserve.attempts, remaining)
-        subject = "tail:" + hold_id
         if self.ledger.reservation(subject) is not None:
             raise BudgetError("tail subject already belongs to another reservation")
         self.ledger.reserve(

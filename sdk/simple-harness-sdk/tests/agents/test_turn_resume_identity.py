@@ -12,6 +12,8 @@ import json
 import pytest
 from kernel_fixture import create_agent, submit
 from provider_fixture import MODEL, ScriptedProvider
+from tool_fixture import ECHO_SCHEMA, EchoToolExecutor
+
 from simple_harness.agents import (
     AgentConfig,
     AgentLimits,
@@ -39,7 +41,6 @@ from simple_harness.tools.authorization import (
     AuthorizationRequest,
     AuthorizationResult,
 )
-from tool_fixture import ECHO_SCHEMA, EchoToolExecutor
 
 TOOL = ("echo", {})
 
@@ -274,7 +275,7 @@ def test_resuming_a_different_turn_on_an_inflight_checkpoint_is_refused(tmp_path
             payload.update(
                 phase="provider_reserved",
                 provider_request_id="agent-ident:provider-turn:1",
-                provider_request_snapshot={"forged": True},
+                provider_request_ref="f" * 64,
                 provider_request_fingerprint="0" * 64,
             )
             forged = canonical_json(payload)

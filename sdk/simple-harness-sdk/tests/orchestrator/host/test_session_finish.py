@@ -5,8 +5,8 @@ from __future__ import annotations
 
 import asyncio
 import json
-import re
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -31,7 +31,9 @@ def options(script):
 
 
 @pytest.mark.parametrize("paths", [("a.md", "a.md/child.md"), ("A/a.md", "a/b.md")])
-def test_rejected_source_batch_does_not_poison_session_or_hold_budget(tmp_path, paths):
+def test_rejected_source_batch_does_not_poison_session_or_hold_budget(
+    tmp_path, recovery_owner_identity, paths
+):
     async def case():
         spec = {**SPEC, "sources": [{"path": p, "content": "sample"} for p in paths]}
         script = _chat_script([("delegate_task", spec), "Rejected.", "Still available."])
@@ -55,7 +57,9 @@ def test_rejected_source_batch_does_not_poison_session_or_hold_budget(tmp_path, 
     asyncio.run(case())
 
 
-def test_model_sees_a_rejected_file_criterion_and_can_resubmit_it_as_a_bare_path(tmp_path):
+def test_model_sees_a_rejected_file_criterion_and_can_resubmit_it_as_a_bare_path(
+    tmp_path, recovery_owner_identity
+):
     bad = {**SPEC, "success_criteria": ["file:report.md 按月列出合计"]}
     good = {**SPEC, "success_criteria": ["file:report.md", "report.md 按月列出合计"]}
     seen = []
@@ -92,11 +96,6 @@ def test_result_retry_process_exit_reconciles_only_claimed_attempts(tmp_path, kn
 
 
 async def result_retry_process(root, known, resume):
-    import agent_orchestrator.orchestrator.recovery_coordinator as recovery
-
-    recovery.process_identity = lambda pid: (
-        {"process_started_at": "session-test-process"} if pid == os.getpid() else None
-    )
     marker = root / "attempt.json"
     if not resume:
         session, settings, _, first = await session_with_result(root)
@@ -224,7 +223,9 @@ def test_permanent_create_refusal_releases_hold_and_is_not_retried(tmp_path, mon
     asyncio.run(case())
 
 
-def test_temporary_create_refusal_remains_recoverable(tmp_path, monkeypatch):
+def test_temporary_create_refusal_remains_recoverable(
+    tmp_path, recovery_owner_identity, monkeypatch
+):
     async def case():
         session = await Session.open(
             tmp_path, **options(_chat_script([("delegate_task", SPEC), "Pending."]))
@@ -264,7 +265,7 @@ async def session_with_result(root):
 
 @pytest.mark.parametrize("first_unknown", [False, True])
 def test_recovery_keeps_later_result_turn_usage_on_its_own_subject(
-    tmp_path, monkeypatch, first_unknown
+    tmp_path, recovery_owner_identity, monkeypatch, first_unknown
 ):
     async def case():
         script = _chat_script(
@@ -308,9 +309,10 @@ def test_recovery_keeps_later_result_turn_usage_on_its_own_subject(
                 assert reply["usage"]["unknown"] == (first_unknown and index == 0)
                 agents.append(reply["agent_id"])
                 subjects.append(
-                    session._store.get(
-                        "budget_attempts", f"{reply['agent_id']}:{reply['input_id']}"
-                    )
+                    session._store.connection.execute(
+                        "SELECT subject_id FROM chat_turn_bindings WHERE session_turn_id=?",
+                        (reply["turn_id"],),
+                    ).fetchone()[0]
                 )
             assert agents[0] == agents[1]
         finally:
@@ -337,7 +339,9 @@ def test_recovery_keeps_later_result_turn_usage_on_its_own_subject(
     asyncio.run(asyncio.wait_for(case(), 60))
 
 
-def test_cancel_before_history_keeps_result_pending_across_restart(tmp_path, monkeypatch):
+def test_cancel_before_history_keeps_result_pending_across_restart(
+    tmp_path, recovery_owner_identity, monkeypatch
+):
     async def case():
         session, settings, script, _ = await session_with_result(tmp_path)
         original = session._chat._complete
@@ -377,7 +381,7 @@ def test_cancel_before_history_keeps_result_pending_across_restart(tmp_path, mon
 
 @pytest.mark.parametrize("exhausted", [False, True])
 def test_unknown_result_timeout_retries_with_new_generation_and_budget(
-    tmp_path, monkeypatch, exhausted
+    tmp_path, recovery_owner_identity, monkeypatch, exhausted
 ):
     async def case():
         session, settings, _, first = await session_with_result(tmp_path)
@@ -431,7 +435,9 @@ def test_unknown_result_timeout_retries_with_new_generation_and_budget(
     asyncio.run(asyncio.wait_for(case(), 60))
 
 
-def test_creation_receipt_loss_keeps_the_original_intent_recoverable(tmp_path, monkeypatch):
+def test_creation_receipt_loss_keeps_the_original_intent_recoverable(
+    tmp_path, recovery_owner_identity, monkeypatch
+):
     async def case():
         session = await Session.open(
             tmp_path, **options(_chat_script([("delegate_task", SPEC), "Pending."]))
@@ -503,6 +509,10 @@ def test_legacy_rejected_intent_is_finalized_during_the_first_reopen(tmp_path):
 
 
 if __name__ == "__main__":
-    asyncio.new_event_loop().run_until_complete(
-        result_retry_process(Path(sys.argv[1]), bool(int(sys.argv[2])), len(sys.argv) > 3)
-    )
+    from recovery_fixture import install_recovery_identity
+
+    with pytest.MonkeyPatch.context() as patch:
+        install_recovery_identity(patch)
+        asyncio.new_event_loop().run_until_complete(
+            result_retry_process(Path(sys.argv[1]), bool(int(sys.argv[2])), len(sys.argv) > 3)
+        )

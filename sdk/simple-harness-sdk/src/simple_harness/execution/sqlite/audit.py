@@ -21,7 +21,7 @@ from simple_harness.execution.audit import (
     audit_reference,
 )
 from simple_harness.execution.effects import effect_request_hash, internal_effect_identity
-from simple_harness.execution.provider_invocations import provider_response_from_json
+from simple_harness.execution.provider_invocations import provider_tool_calls_from_json
 
 from .audit_core import core_operation, core_rows
 from .audit_coverage import recording_coverage
@@ -435,6 +435,14 @@ def _details(row, kind, connection=None):
     invocation_id, request_id = row.get("invocation_id"), row.get("request_id")
     if kind == "effect" and connection is not None:
         invocation_id, request_id = _effect_provider_link(connection, row)
+    if kind == "provider":
+        result_hash = row["public_response_hash"]
+    elif kind == "effect" and "value_ref" in result:
+        result_hash = result["result_hash"]
+    elif row.get("response_json"):
+        result_hash = audit_hash(json.loads(row["response_json"]))
+    else:
+        result_hash = audit_hash(result) if row.get("result_json") else None
     return dict(
         operation_name=(
             _registered_name(connection, row["run_id"], row["effect_id"])
@@ -457,9 +465,7 @@ def _details(row, kind, connection=None):
         request_hash=row.get(
             "request_fingerprint", row.get("request_hash", row.get("intent_hash"))
         ),
-        result_hash=audit_hash(json.loads(row["response_json"]))
-        if row.get("response_json")
-        else (audit_hash(result) if row.get("result_json") else None),
+        result_hash=result_hash,
         evidence_ref_hash=audit_hash(row["evidence_ref"]) if row.get("evidence_ref") else None,
         authorization_ref_hash=audit_hash(row["authorization_receipt_ref"])
         if row.get("authorization_receipt_ref")
@@ -471,11 +477,11 @@ def _proposals(row):
     """Actual public response calls, including rejected batches with no effect."""
 
     raw = json.loads(row["response_json"])
-    response = provider_response_from_json(raw)
+    calls = provider_tool_calls_from_json(raw["tool_calls"])
     prefix = row["run_id"] + ":provider-turn:"
     suffix = row["request_id"][len(prefix) :] if row["request_id"].startswith(prefix) else ""
     turn = int(suffix) if suffix.isdigit() else None
-    for ordinal, call in enumerate(response.tool_calls):
+    for ordinal, call in enumerate(calls):
         identity = "proposal:" + row["invocation_id"] + ":" + str(ordinal)
         yield RunOperationAuditV1(
             identity,
@@ -519,11 +525,11 @@ def _effect_provider_link(connection, effect):
     ).fetchone()
     if provider is None or provider["response_json"] is None:
         return None, None
-    response = provider_response_from_json(json.loads(provider["response_json"]))
+    calls = provider_tool_calls_from_json(json.loads(provider["response_json"])["tool_calls"])
     ordinal = effect["call_ordinal"]
-    if ordinal >= len(response.tool_calls):
+    if ordinal >= len(calls):
         raise RunAuditUnavailable("effect_provider_call_missing")
-    call = response.tool_calls[ordinal]
+    call = calls[ordinal]
     internal, identity = internal_effect_identity(
         RunId(effect["run_id"]), effect["turn_ordinal"], call.call_id.value, ordinal
     )

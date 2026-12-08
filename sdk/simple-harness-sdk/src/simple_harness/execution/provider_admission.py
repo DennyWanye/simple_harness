@@ -18,6 +18,7 @@ from typing import Any, Protocol
 from simple_harness.providers import CancelToken, ProviderRequest
 from simple_harness.providers.errors import ProviderRequestRejectedError
 
+from .admission_audit import AdmissionAudit
 from .provider_invocations import ProviderInvocationRecord, provider_request_fingerprint
 
 ProviderHandoffFence = Callable[[str, str], AbstractContextManager[None]]
@@ -134,6 +135,7 @@ class LocalProviderAdmission:
     fingerprint = "base-agent-local-admission-v1"
 
     def __init__(self, max_concurrent: int | None, fence: ProviderHandoffFence) -> None:
+        self._slot_limit = max_concurrent
         self._semaphore = None if max_concurrent is None else asyncio.Semaphore(max_concurrent)
         self._fence = fence
         self._waiting: dict[object, tuple[str, str]] = {}
@@ -156,10 +158,15 @@ class LocalProviderAdmission:
         execution_lease: object,
     ) -> ProviderAdmissionTicket:
 
+        audit = AdmissionAudit(
+            uow.database, record, "local", request.max_output_tokens, slot_limit=self._slot_limit
+        )
         binding = uow.read_agent_binding_for_run(record.run_id.value)
         turn = uow.read_open_agent_turn(record.run_id.value)
         if binding is None or turn is None or binding.agent_id != turn.agent_id:
+            audit.write("denied", "agent_turn_missing")
             raise ProviderAdmissionDenied(public_message="Provider requires a live Agent turn.")
+        audit.engine_turn_id = turn.turn_id
         identity = (binding.agent_id, turn.turn_id)
         # 不同执行库可以生成相同调用号；进程内名额按本次申请的对象区分。
         waiting = object()
@@ -167,6 +174,8 @@ class LocalProviderAdmission:
         acquired = False
         try:
             if self._semaphore is not None:
+                if self._semaphore.locked():
+                    audit.wait()
                 await self._semaphore.acquire()
                 acquired = True
             if cancel.is_cancelled or uow.read_agent_turn_cancel(turn.turn_id) is not None:
@@ -179,11 +188,16 @@ class LocalProviderAdmission:
                 provider_request_fingerprint(request),
                 self.fingerprint,
             )
+            audit.write("granted", "slot_available")
             self._acquired[id(ticket)] = (ticket, identity)
             return ticket
-        except BaseException:
+        except BaseException as error:
             if acquired and self._semaphore is not None:
                 self._semaphore.release()
+            if isinstance(error, ProviderAdmissionDenied):
+                audit.write("denied", error.admission_detail.reason_code)
+            elif isinstance(error, asyncio.CancelledError):
+                audit.write("denied", "cancelled")
             raise
         finally:
             self._waiting.pop(waiting, None)

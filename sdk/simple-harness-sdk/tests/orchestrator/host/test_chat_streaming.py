@@ -253,8 +253,22 @@ def test_chat_turn_streams_pieces_in_order(tmp_path):
     asyncio.run(asyncio.wait_for(case(), timeout=120))
 
 
-def test_mission_worker_pieces_carry_the_mission_scope(tmp_path):
+def test_mission_worker_pieces_carry_the_mission_scope(tmp_path, monkeypatch):
     from agent_orchestrator.host.offline import worker_reply
+
+    # 这个用例驱动单进程 Mission；受限 macOS 运行器不能启动 ps 时仍使用真实进程启动时间。
+    from agent_orchestrator.orchestrator import recovery_coordinator
+    from agent_orchestrator.runtime.sandbox import SandboxUnavailable, process_identity
+
+    def identity(pid):
+        try:
+            return process_identity(pid)
+        except SandboxUnavailable:
+            import psutil  # type: ignore[import-untyped]
+
+            return {"process_started_at": str(psutil.Process(pid).create_time())}
+
+    monkeypatch.setattr(recovery_coordinator, "process_identity", identity)
 
     class _Worker(_StreamingScripted):
         pass

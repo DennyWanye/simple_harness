@@ -80,6 +80,7 @@ class SessionInbox:
                                 notice = {
                                     "event_id": final_id,
                                     "mission_id": mid,
+                                    "source_event_seq": seq,
                                     "delegation_id": row["delegation_id"],
                                     "status": mission["status"],
                                     "goal_ref": row.get("goal_ref"),

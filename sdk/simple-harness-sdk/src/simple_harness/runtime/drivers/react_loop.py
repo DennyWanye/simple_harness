@@ -7,11 +7,13 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, cast
 
 from simple_harness.contracts import (
+    CallId,
     FrozenJsonValue,
     JsonValue,
     RequestId,
@@ -33,12 +35,12 @@ from simple_harness.execution.context_authority import (
     TaskExecutionEnvelopeRequest,
 )
 from simple_harness.execution.context_use import ProviderContextUseAttemptV1, use_hash
+from simple_harness.execution.dispatch import ProviderInvocationCoordinator
 from simple_harness.execution.effects import EffectRecord, internal_effect_identity
 from simple_harness.execution.fences import RunFenceLease
 from simple_harness.execution.provider_invocations import (
     provider_request_fingerprint,
     provider_request_from_json,
-    provider_request_json,
     provider_response_from_json,
     provider_response_json,
 )
@@ -338,13 +340,24 @@ class ReActLoop:
                 "tool_batch_reserved",
             }:
                 raise RuntimeError(f"unsupported ReAct checkpoint phase: {state.phase}")
-            assert state.provider_request_id is not None
-            (
-                state,
-                checkpoint_version,
-                continuation_capability,
-            ) = await self._settle_provider_response(
+            if (
+                state.provider_request_id is None
+                or state.provider_request_ref is None
+                or state.provider_request_fingerprint is None
+            ):
+                raise RuntimeError("checkpoint lacks frozen provider request reference")
+            frozen_request = provider_request_from_json(
+                RequestId(state.provider_request_id),
+                services.react_checkpoint.read_provider_request(
+                    state.provider_request_ref, state.provider_request_fingerprint
+                ),
+            )
+            # 宿主可以提供 checkpoint 端口，恢复后以实际解码的请求复核执行身份。
+            if provider_request_fingerprint(frozen_request) != state.provider_request_fingerprint:
+                raise RuntimeError("frozen Provider request fingerprint mismatch")
+            state, checkpoint_version, response = await self._settle_provider_response(
                 value,
+                request=frozen_request,
                 services=services,
                 execution_lease=execution_lease,
                 checkpoint=checkpoint,
@@ -352,15 +365,6 @@ class ReActLoop:
                 checkpoint_version=checkpoint_version,
                 cancel=cancel,
                 protected=protected,
-            )
-            # Only the strict durable/public projection may enter Context.  The
-            # physical Provider response may contain hidden reasoning or private
-            # metadata that is valid for an opaque continuation but never public
-            # durable state.
-            assert state.provider_response_snapshot is not None
-            response = provider_response_from_json(
-                state.provider_response_snapshot,
-                expected_capability=continuation_capability,
             )
             with runtime_operation(
                 services.operation_audit,
@@ -380,10 +384,6 @@ class ReActLoop:
                     authority_required=services.run_context_authority is not None,
                 )
             if not response.tool_calls:
-                frozen_request = provider_request_from_json(
-                    RequestId(cast(str, state.provider_request_id)),
-                    state.provider_request_snapshot,
-                )
                 try:
                     with runtime_operation(
                         services.operation_audit,
@@ -500,7 +500,7 @@ class ReActLoop:
                     provider_request_id=None,
                     tool_batch_id=None,
                     context_revision=None,
-                    provider_request_snapshot=None,
+                    provider_request_ref=None,
                     provider_request_fingerprint=None,
                     provider_response_snapshot=None,
                     provider_response_digest=None,
@@ -553,7 +553,7 @@ class ReActLoop:
                 provider_request_id=None,
                 tool_batch_id=None,
                 context_revision=None,
-                provider_request_snapshot=None,
+                provider_request_ref=None,
                 provider_request_fingerprint=None,
                 provider_response_snapshot=None,
                 provider_response_digest=None,
@@ -700,12 +700,17 @@ class ReActLoop:
                         "Observe a Context route before executing this Tool.",
                     ),
                 )
+                bind = getattr(services.react_checkpoint, "tool_observer", None)
+                if bind is not None:
+                    observe = bind(value.run_id.value, internal_call_id.value, call.call_id.value)
+                    observe("rejected", {"error_code": rejection}, "complete")
             result = execution.result
             if result.outcome is ToolOutcome.UNKNOWN:
                 if execution.effect is None:
                     raise RuntimeError("tool_outcome_unknown_without_ledger")
                 raise ToolEffectUnknownError(execution.effect)
-            result_value = thaw_json(result.value)
+            payload = result.model_projection()
+            result_value = payload["value"]
             policy = batch_policies.get(call_ordinal)
             if (
                 policy is not None
@@ -732,12 +737,6 @@ class ReActLoop:
                         route_receipt=receipt.to_json(),
                         route_receipt_hash=receipt.receipt_hash,
                     )
-            payload: dict[str, JsonValue] = {
-                "outcome": result.outcome.value,
-                "value": result_value,
-                "error_code": result.error_code,
-                "public_message": result.public_message,
-            }
             if value.tool_exposure is not None and isinstance(result_value, dict):
                 value.tool_exposure.observe_tool_result(
                     value.run_id,
@@ -764,8 +763,25 @@ class ReActLoop:
                 ),
             )
             state = replace(state, tool_result_progress=call_ordinal + 1)
+            bind = getattr(services.react_checkpoint, "tool_observer", None)
+            companion = None
+            if bind is not None:
+                effect = execution.effect
+                observer = bind(
+                    value.run_id.value,
+                    internal_call_id.value,
+                    call.call_id.value,
+                    effect.effect_id.value if effect is not None else None,
+                    effect.handoff_attempt if effect is not None else 0,
+                    arguments=call.arguments,
+                )
+                companion = _context_projection(context, call.call_id, observer)
             state, checkpoint_version = checkpoint.cas(
-                value.run_id, execution_lease, checkpoint_version, state
+                value.run_id,
+                execution_lease,
+                checkpoint_version,
+                state,
+                companion=companion,
             )
         return state, checkpoint_version
 
@@ -773,6 +789,7 @@ class ReActLoop:
         self,
         value: ReActRunInput,
         *,
+        request: ProviderRequest,
         services: RuntimeServices,
         execution_lease: ExecutionLease,
         checkpoint: DurableReactCheckpoint,
@@ -780,16 +797,9 @@ class ReActLoop:
         checkpoint_version: int,
         cancel: CancelToken,
         protected: bool,
-    ) -> tuple[TerminationState, int, ProviderContinuationCapability]:
+    ) -> tuple[TerminationState, int, ProviderResponse]:
+        continuation_capability = _provider_continuation_capability(services, value.run_id)
         if state.phase == "provider_reserved":
-            if state.provider_request_snapshot is None:
-                raise RuntimeError("provider_reserved checkpoint lacks frozen request")
-            request = provider_request_from_json(
-                RequestId(cast(str, state.provider_request_id)),
-                state.provider_request_snapshot,
-            )
-            if provider_request_fingerprint(request) != state.provider_request_fingerprint:
-                raise RuntimeError("frozen Provider request fingerprint mismatch")
             with runtime_operation(
                 services.operation_audit,
                 "context.verify",
@@ -798,9 +808,13 @@ class ReActLoop:
                 identity={"request": provider_request_fingerprint(request)},
             ):
                 _verify_context_authority_receipt(state, value.run_id, request)
-            context_use_kwargs = {}
+            invoke_kwargs: dict[str, Any] = {}
+            if value.turn_id is not None and isinstance(
+                services.provider, ProviderInvocationCoordinator
+            ):
+                invoke_kwargs["engine_turn_id"] = value.turn_id
             if protected:
-                context_use_kwargs["context_use"] = ProviderContextUseAttemptV1.from_json(
+                invoke_kwargs["context_use"] = ProviderContextUseAttemptV1.from_json(
                     state.context_use_attempt
                 )
             response = await services.provider.invoke(
@@ -808,7 +822,7 @@ class ReActLoop:
                 request,
                 cancel=cancel,
                 execution_lease=execution_lease,
-                **context_use_kwargs,
+                **invoke_kwargs,
             )
             if response.request_id != request.request_id:
                 raise RuntimeError("Provider response request identity mismatch")
@@ -829,6 +843,23 @@ class ReActLoop:
                     ],
                 },
             ):
+                propose = getattr(services.react_checkpoint, "record_tool_proposal", None)
+                if propose is not None:
+                    for ordinal, call in enumerate(response.tool_calls):
+                        call_id, _ = internal_effect_identity(
+                            value.run_id,
+                            state.provider_turns_reserved_total,
+                            call.call_id.value,
+                            ordinal,
+                        )
+                        propose(
+                            run_id=value.run_id.value,
+                            call_id=call_id.value,
+                            raw_call_id=call.call_id.value,
+                            name=call.name,
+                            arguments=thaw_json(cast(FrozenJsonValue, call.arguments)),
+                            provider_request_id=request.request_id.value,
+                        )
                 raw_ids = tuple(call.call_id.value for call in response.tool_calls)
                 if len(set(raw_ids)) != len(raw_ids):
                     raise RuntimeError("duplicate raw Provider call ID in one turn")
@@ -844,8 +875,9 @@ class ReActLoop:
                     )
                 else:
                     state = replace(state, phase="response_reserved")
-            continuation_capability = _provider_continuation_capability(services, value.run_id)
-            response_snapshot = provider_response_json(response, capability=continuation_capability)
+            response_snapshot = services.react_checkpoint.store_provider_response_snapshot(
+                provider_response_json(response, capability=continuation_capability)
+            )
             state = replace(
                 state,
                 provider_response_snapshot=response_snapshot,
@@ -857,35 +889,35 @@ class ReActLoop:
             state, checkpoint_version = checkpoint.cas(
                 value.run_id, execution_lease, checkpoint_version, state
             )
-        else:
-            if state.provider_response_snapshot is None:
-                raise RuntimeError("response checkpoint lacks frozen response")
-            response_payload = state.provider_response_snapshot
-            if (
-                hashlib.sha256(canonical_json(response_payload).encode()).hexdigest()
-                != state.provider_response_digest
-            ):
-                raise RuntimeError("frozen Provider response digest mismatch")
-            continuation_capability = _provider_continuation_capability(services, value.run_id)
-            legacy_public_response = state.source_schema_version <= 3
-            response = provider_response_from_json(
-                response_payload,
-                expected_capability=continuation_capability,
-                allow_legacy_public_response=legacy_public_response,
+
+        if state.provider_response_snapshot is None:
+            raise RuntimeError("response checkpoint lacks frozen response")
+        response_payload = state.provider_response_snapshot
+        if (
+            hashlib.sha256(canonical_json(response_payload).encode()).hexdigest()
+            != state.provider_response_digest
+        ):
+            raise RuntimeError("frozen Provider response digest mismatch")
+        legacy_public_response = state.source_schema_version <= 3
+        response = provider_response_from_json(
+            response_payload,
+            read_objects=services.react_checkpoint.read_provider_response_snapshot,
+            expected_capability=continuation_capability,
+            allow_legacy_public_response=legacy_public_response,
+        )
+        if legacy_public_response:
+            normalized_response = services.react_checkpoint.store_provider_response_snapshot(
+                provider_response_json(response, capability=continuation_capability)
             )
-            if legacy_public_response:
-                normalized_response = provider_response_json(
-                    response, capability=continuation_capability
-                )
-                state = replace(
-                    state,
-                    provider_response_snapshot=normalized_response,
-                    provider_response_digest=hashlib.sha256(
-                        canonical_json(normalized_response).encode()
-                    ).hexdigest(),
-                    source_schema_version=5,
-                )
-        return state, checkpoint_version, continuation_capability
+            state = replace(
+                state,
+                provider_response_snapshot=normalized_response,
+                provider_response_digest=hashlib.sha256(
+                    canonical_json(normalized_response).encode()
+                ).hexdigest(),
+                source_schema_version=5,
+            )
+        return state, checkpoint_version, response
 
     async def _reserve_provider_request(
         self,
@@ -1017,13 +1049,13 @@ class ReActLoop:
                     )
                     attempt.validate_provider_request(value.run_id, request)
                     context_use_attempt = attempt.to_json()
-                request_snapshot = provider_request_json(request)
+                request_ref = services.react_checkpoint.store_provider_request(request)
                 state = replace(
                     state,
                     provider_request_id=provider_request_id,
                     context_revision=context.revision,
                     context_use_attempt=context_use_attempt,
-                    provider_request_snapshot=request_snapshot,
+                    provider_request_ref=request_ref,
                     provider_request_fingerprint=provider_request_fingerprint(request),
                     context_authority_receipt=context_authority_receipt,
                     context_authority_receipt_hash=context_authority_receipt_hash,
@@ -1098,6 +1130,37 @@ def _preflight_tool_batch(
         elif policy.route_requirement is ToolRouteRequirement.REQUIRED and same_batch_control:
             rejected[ordinal] = "ROUTE_BARRIER_NOT_OBSERVED"
     return policies, rejected
+
+
+def _context_projection(
+    context: ContextSnapshot,
+    raw_call_id: CallId,
+    observe: Callable[[str, object, str], None],
+) -> Callable[[Any], None]:
+    # 日志上下文会把大结果转成短预览；普通上下文直接回传已追加的消息。
+    message = context.appended_tool_message
+    if message is None and context.messages:
+        message = context.messages[-1]
+    visible = (
+        message is not None
+        and message.role == MessageRole.TOOL
+        and message.call_id == raw_call_id
+        and isinstance(message.content, str)
+    )
+    payload: object = None
+    if visible and message is not None:
+        text = cast(str, message.content)
+        try:
+            envelope = json.loads(text)
+        except ValueError:
+            envelope = None
+        # 自定义上下文可把模型消息转成纯文本；完整保留端口实际返回的内容。
+        payload = envelope if isinstance(envelope, dict) else text
+
+    def commit(_connection: Any) -> None:
+        observe("model_projection", payload, "complete" if visible else "unavailable")
+
+    return commit
 
 
 def _checkpoint_route_receipt(state: TerminationState, run_id: RunId) -> ContextRouteReceipt | None:

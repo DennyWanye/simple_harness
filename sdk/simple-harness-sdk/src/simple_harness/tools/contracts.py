@@ -25,6 +25,7 @@ from simple_harness.contracts import (
     thaw_json,
 )
 
+from .observations import ToolObserver, ToolOutputReporter
 from .schema import validate_tool_schema
 
 if TYPE_CHECKING:
@@ -105,7 +106,7 @@ class ToolCall:
 
 
 @dataclass(frozen=True, slots=True)
-class ToolContext:
+class ToolContext(ToolOutputReporter):
     run_id: RunId
     request_id: RequestId
     cancellation: CancellationToken
@@ -114,6 +115,7 @@ class ToolContext:
     call_id: CallId | None = None
     effect_id: EffectId | None = None
     task_execution_envelope: TaskExecutionEnvelope | None = None
+    observe: ToolObserver | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.run_id, RunId):
@@ -174,6 +176,14 @@ class ToolResult:
             raise ValueError("rejected/failed result requires error_code")
         if self.outcome is ToolOutcome.UNKNOWN and self.retryable:
             raise ValueError("unknown effect outcome cannot be marked retryable")
+
+    def model_projection(self) -> dict[str, JsonValue]:
+        return {
+            "outcome": self.outcome.value,
+            "value": thaw_json(self.value),
+            "error_code": self.error_code,
+            "public_message": self.public_message,
+        }
 
     @classmethod
     def succeeded(cls, call_id: CallId, value: JsonValue = None) -> ToolResult:

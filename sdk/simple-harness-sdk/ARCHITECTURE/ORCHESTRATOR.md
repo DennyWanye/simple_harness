@@ -1,3 +1,138 @@
+最后更新：2026-12-09（`sdk/audit-export` 工作区源码，审计导出单元 5）。
+
+### 公开运行审计
+
+`session.audit` 和 `host.audit(session_id=...)` 返回同一会话的同一 reader 实例。打开历史账只按业务编号读取 SQLite 与已校验的内容对象。进程内页游标固定成员身份、跨库关系和每库高水位，翻页期间释放事务。没有可证明归属的独立 Run 拒绝访问。公开内容引用复核 scope 内的可达关系、确认长度和摘要；成功封口时，可证明来源的正文与思考片段按原偏移取回。来源损坏或缺失反馈在 `gaps` 中。
+
+1,114,142 字节的真实工具返回按 64 KiB 分 18 次读完，含首页共建图一次、投影和渲染目标各一次。来源或授权关系变化会使复用失效。工具、公开正文和思考中的源码经脱敏后仍保留后续函数，无法确定结束边界的敏感尾部在引用上注明截断原因。[分块与权限回归](../tests/orchestrator/host/test_audit_reader.py) · [源码保尾验证](../tests/orchestrator/host/test_audit_session_end_to_end.py)
+
+本地 HTTP 测试以真实 Session 进行工具调用、委派和模型主备回退。首轮 4 个实际 HTTP 请求逐个与物理尝试的模型及请求摘要一致，工具端实际收到的参数与审计提案一致。中断用例保留 33 字节已确认思考，导出覆盖为 `incomplete`。JSONL 的对象、分段、字节及逐行摘要由离线 verifier 核验。[接口、各类 facts 和 AIPhone 示例](../docs/orchestration-host.md#运行审计) · [验收测试](../tests/orchestrator/host/test_audit_session_end_to_end.py)
+
+任务库和产物从 Host 已知装配路径读取，独立子目录内的任务库也通过同一组校验。模型发起的委派沿用户回合、Run 号及调用号连接实际工具效果。完整 Mission 验证读取了 2 个任务、1 个 Attempt、6 个派发意图与 3 份已按哈希核对的产物。任务接管和取消分别沿原 override 及任务事件展示。
+
+本地原始证据位于仓库根目录 `.local-test-evidence/2026-12-09/unit5/`。52 文件累计命令的清单和 JUnit 记录分别为 `files` 与 `verified-unit5.xml`。当前是工作树源码验证，部署验收清单保持 `NOT_RUN`。
+
+单元 4 的累计回归在 47 个文件中取得 902 通过、0 失败、14 项可选记忆 SDK 跳过。
+
+### 回合关联、用量与准入决定
+
+Session 在自己的账本登记 `chat_turn_bindings`，独立聊天在任务库登记同结构的绑定。根内相对执行库路径、profile、Agent、引擎输入号、引擎回合号和预留主体在原输入下按次追加。提交回执须与预登记一致。预留之前的拒绝也能从输入经 subject 定位到额度边界。任务派发在 `dispatch_intents` 同事务冻结角色、实际执行库、profile、Agent 和预计回合。父子会话和结果沿原有来源编号定位；消费与获批续办另有只增关系。
+
+正常及恢复结算按 `provider_invocations.engine_turn_id` 取已交接调用并读取 effective usage。聊天用量导入行保存 `store_id/invocation_id`，同一 Run 的多轮及不同库的同号调用分别结算。Journal 选择与所用摘要同事务写入，原生 ARP 的候选排名和实际入选块按请求持久化。物理出站仍以各尝试的 wire 可见性为准。准入状态逐次写到所属库；实际费用按物理尝试的可核验模型、冻结单价和可信 token 数计算。
+
+新数据根标记版本为 2，任务库迁移到第 50 版。发布门状态为 `NOT_RUN`。[单元 4 交付、字段与验证记录](../../../plans/2026-12-09-agent-audit-export/step4-delivery.md)
+
+### 工具执行、效果与人工控制
+
+执行库和 Session 账本共用只增表 `tool_observations`。主键 `observation_id` 给出插入顺序。`run_id`、`invocation_id`、`physical_attempt_id` 和 `effect_id` 可空，每行有 `call_id`，并在可得时保留 `raw_call_id`。其余字段为 `handoff_attempt`、`observed_at`、`observation_type`、`content_ref`、可空的 `projection_meta_ref`、`completeness` 和 `redaction_rules_json`。两个引用均指向 `request_objects`。触发器拒绝更新和删除。物理尝试按运行与实际请求识别，证据不足时留空。Session 直达调用可独立于模型 invocation。
+
+当前观察类型包括 `proposal`、`arguments`、`rejected`、`handoff`、`waiting`、`output_part`、`full_result`、`model_projection`、`error`、`unknown`、`late_result`、`connector_execute`、`connector_lookup`、`lookup_result`、`reconciliation`、`human_input` 和 `human_decision`。registry 与 domain runner 在 1 MiB 校验前采集返回全文。模型端引用实际写入上下文的投影。两个工具上下文都支持显式分段，后台 waiter 完成后追加迟到值或错误。UNKNOWN 保留原观察，效果状态继续按对账证据结算。
+
+内容使用第 1 步的内容存储，规范 JSON 不超过 64 KiB 时内联，超过时放入数据根的 `content/`。对普通工具效果，`execution_effects.result_json` 保存值引用。全文、相同的模型投影及相同的原值共用一份内容，截短或错误投影有自己的引用。脱敏改变原值时，效果回放与公开观察分别使用一份私有原值和一份脱敏值。模型信封的元数据另存小对象。
+
+工具执行取得原始参数。审计用 SDK 共用脱敏器处理结构、错误文本、请求体及工具回显，并在观察行保存命中规则。handler、registry、domain runner、Session 和 connector 在异常映射前记录原文、类型、cause、阶段及稳定码。人工命令在清空原载荷之前记录操作者、目标和脱敏输入，终态决定与回执随业务写入提交。语音与 Session connector 的直接调用进入各自 Session 账本。
+
+#### 单元 3 本地验证
+
+工作树 `sdk/audit-export` 在 2026-12-09 执行了任务书指定的 29 个文件。新集成文件覆盖 20 例，含迟到、拒绝、对账、密钥回显和实际调用次数。单元 3、2b、2a、第 1 步分别有 172、52、88、315 项通过，0 失败。第 1 步另有 14 项因可选 Memory SDK 缺失跳过。43 个改动 Python 文件通过 Ruff、格式与 mypy 检查。两个 Host 用例在系统拒绝查询当前进程启动标识时以测试夹具提供该标识。发布门为 `NOT_RUN`。
+
+原始日志留在仓库根目录的 `.local-test-evidence/2026-12-09/audit-step3/`。下表给出该目录的相对文件名和 SHA-256。
+
+| 日志 | SHA-256 |
+|---|---|
+| `3-frozen.txt` | `0a7dd7f11bda361757600893aa05e230ec710963d270544a1c7a284be7014fa9` |
+| `2b-frozen.txt` | `a07785676136122ed34ff91ec7fe7f2ebaac4d37c3c001983f2a3e0067060c3b` |
+| `2a-frozen.txt` | `cf6afa2a8aa0c8a19fcfb60ad7f795e2ca61a9cff047d7ee7a76eebe9e29e710` |
+| `1-frozen.txt` | `6baf8ce56952d6eb3287330daf72d616e54d9e0575eadb5c0f65436cb607b648` |
+| `lint-frozen.txt` | `4a8c41525eba1eba845e698fcd299f6586299042d5532803d2ebfda708c4ce9b` |
+| `type-frozen.txt` | `355a435c33a29b8f3f0db0815b88731b7ae35c080fe47fdbc27e9330572711aa` |
+
+### 流式模型调用与中断
+
+内置 OpenAI-compatible 适配器按 SSE 行解码 UTF-8，在每个 delta 可识别时生成公开投影。正文安全前缀先通过现有回调发布。工具执行参数保持原值，审计投影单独处理 JSON 认证字段；签名及密文按 opaque 记录。文本通道保留至多 4 KiB 未决前缀，溢出记录 `sensitive_prefix_overflow`。异常长且无法验证结束标签的 PEM 保守遮盖到本次流结束。
+
+所属执行库的 `audit_stream_parts` 使用 `(attempt_id, seq)` 排序。另一个唯一键是 `(attempt_id, channel, source_field, block_index, segment_index, part_index)`。子片保存块内字节偏移、公开字节 BLOB、SHA-256 与规则。行尾确认偏移由起始偏移加 BLOB 长度计算。每个来源块按 64 KiB 切逻辑段，同一次尝试累计 32 KiB 或经过 250 ms 即提交；空闲计时器独立于下一次网络读取。首次 finish 帧、流尾及正常异常清理触发刷新。独立 SQLite 连接在一个事务中追加行并增加尝试总确认字节数。每个写盘器最多一个在途事务，确认后再消费后续输入。
+
+缺少 DONE、半行、UTF-8 半字符、坏 JSON、SSE 错误帧、断连、超时及取消均可留下 `partial` 尝试。可确认的错误尾与独立到达的 usage 分别留存。思考元数据记录已提交的块偏移：未见思考时为 `unavailable`，本地协议超限为 `truncated / local_protocol_limit`，写盘失败注明 `disk_failure`。恢复流程在原逻辑交接的租约检查与结算事务中封口开放尝试，保留原确认位置。成功封口在同一个 SQLite 事务内登记成功对象、更新物理尝试，并用一次 DELETE 删除该尝试除 `error` 之外的所有分段。逻辑回复与物理尝试共享一份公开正文和一份公开思考，超过对象阈值时沿用 CAS。完整工具调用可从成功回复读取。中断或失败时，已收到并确认的公开正文和思考只保存在分段中，尝试记录保留确认偏移。成功对象因磁盘错误无法写入时，尝试标为 `partial`，原分段保留。协议要求的原始续接材料使用既有独立私有对象。
+
+#### 单元 2b 本地验证
+
+2026-12-09 三组指定测试覆盖 23 个文件，单元 2b 为 52 通过，单元 2a 为 88 通过，第 1 步为 315 通过、14 项缺少可选 Memory SDK 而跳过，共 455 通过、0 失败。大回复用例从成功对象读回正文和思考，核对正文与 UI 预览一致，并检查成功尝试的分段已清空。独立用例核对错误分段和其他尝试仍在、成功对象写入失败时保留分段，以及封口事务回滚后重开库仍可读取原分段。SIGKILL 用例在第二批受阻时终止子进程，核对恢复后第一批的字节与确认偏移。此次封口修订的 3 个 Python 文件通过 Ruff、格式与 mypy 检查。部署清单用原上游证据重新生成，发布门状态为 `NOT_RUN`。
+
+运行索引为仓库根目录 `.local-test-evidence/2026-12-09/audit-stream-single-copy/`。分组命令见[单元 2b 任务书](../../../plans/2026-12-09-agent-audit-export/task-step2b.md)。
+
+| 文件 | SHA-256 |
+|---|---|
+| `green-0.log` | `df72f809d82781e007c973e65682dc15c87a60352694d159278dfd1253e209cf` |
+| `green-1.log` | `1e58bc518dff06b87fb80fa6b2250b7dcc648f2feb1dfa52cd5bde9dee55dedf` |
+| `green-2.log` | `ac982aeec36fd73ca60c11a1627f1044ed73d55f600a20fc0110ac3b927739c3` |
+| `ruff.log` | `82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18` |
+| `format.log` | `eee76f865de5a9f2456950f710ae5d5f9b5bd0ea02aa54f614c5eed6642a0bfd` |
+| `mypy.log` | `8228fcc5ce46d42d01caf3cd941f4e9c5f2bcc372bb5b147a2f0572d2dd675a8` |
+
+### 非流式模型调用与回退
+
+- ReAct 将引擎回合号传入逻辑调用。执行库按 `provider_invocations.engine_turn_id` 建索引，同一逻辑调用的重放检查回合身份。每次实际出站之前独立提交 `provider_attempts`，唯一键为 `(invocation_id, handoff_attempt, physical_ordinal)`。主备两次出站各占一行，黏性命中沿用原失败行的 `fallback_from`，准入拒绝和已完成调用重放都不会新增行。
+- 内置适配器将发给 HTTP 客户端的最终应用层 body 脱敏后写入 wire/audit 信封。自定义 provider 的默认可见范围为 SDK 请求和返回，保存 sdk/audit 信封。记录实际请求模型、规范化前的报告模型、请求号、起止时间、finish 与可空用量。认证头不进入信封。
+- 正文和可读思考在模型出口进行一次脱敏，工具参数按原值交给执行器。逻辑成功回复与物理尝试共用 `content_ref`、`reasoning_ref`。两个引用分别寻址含正文和规则的 `attempt_content` 对象、有序块数组 `attempt_reasoning`。ReAct 检查点及成功核对回执也保存这些引用。故障尝试另有 `error_ref`。思考块保序，含来源、别名、格式、完整性、规则和已确认的 UTF-8 字节数。正常结束且未返回思考标为 `not_returned`，无法判定标为 `unavailable`，截断注明 provider 长度或本地协议上限。
+- `REASONING_REPLAY` 将整个私有续接字典按规范 JSON 存为一个 `private_continuation` 对象。原始思考、`replay_fields` 字符串和物理目标身份均原样保存。相同的续接对象可由执行账和检查点复用。审计只读取 `attempt_content` 和 `attempt_reasoning`；执行器仅向同目标回传私有材料。即使原始思考与公开思考相同，也有意在私有对象中保留一份，以直接还原回放字符串的字节。工具参数在逻辑提议中按原值内联。
+- HTTP 分类和 JSON 错误映射前保留审计诊断。工具参数解析失败仍可读取独立取得的正文、思考与用量。返回的用量不全时，已报告的非负计数逐字段保留，缺失字段为 null。内容卷写入失败而执行库仍可提交时，物理尝试保留 provider 结果状态、可得用量及 `disk_failure`。若逻辑结算也无法持久化所需内容，执行库将该调用标为 `unknown`。已有大对象写命中只检查类型、编码版本和字节数，读取仍验证完整摘要。
+- 物理记账默认启用。工具观察在单元 3 落库，单元 4 补齐写入侧的调用树关系。公开 reader 属于单元 5。
+
+宿主按需从 `record.response_json` 取得冻结的公开回复。`read_run_operation_audit` 的 provider 结果摘要与这份回复的规范 JSON 一致。元数据查询直接使用落库的 `public_response_hash`。展开回复时验证内容对象的类型、摘要和公开回复摘要。缺失、损坏或错指对象会使恢复报完整性错误。
+
+#### 本地验证
+
+私有续接简化后，单元 2a 的 9 个文件 88 通过，第 1 步的 9 个文件 315 通过、14 项因缺少可选 Memory SDK 跳过，合计 0 失败。测试核对公开对象和私有对象的数量、原始字符串字节、跨目标回放隔离，以及公开读路径访问的对象类型。4 个改动的 Python 文件均通过 Ruff、格式和 mypy 检查。联跑记录为 `.local-test-evidence/2026-12-09/private-continuation/tests.xml`，SHA-256 为 `eeb27a49125256a6c7c4775eed535d17525bd6be145d87b6aac192628058013c`。
+
+子工作流完成后，父 ReAct Run 可从 v1 公开回复快照续接工具批次。恢复器按检查点版本和完整字段集选择解码路径，缺少观测的思考记为 `unavailable`，引用型快照仍校验内容对象和摘要。`engine_turn_id` 随 SDK 调用协调器进入逻辑账。H16 原用例验证父 Run 完成、最终 provider 调用一次、子完成消息只追加一次。
+
+联合回归覆盖 18 个文件，2a 组 91 通过，第 1 步组 315 通过、14 跳过，合计 0 失败。14 项跳过均来自 `test_context_use_durable.py` 对可选包 `simple_harness_memory` 的依赖。3 个本次改动的 Python 文件通过 Ruff、格式和 mypy 检查。原始结果位于 `.local-test-evidence/2026-12-09/react-child-resume/tests.xml`，SHA-256 为 `0deb1e15bebc271267c3bb52f65baaaba680d7d72ef2cc764dafcb94d076ee70`。[联合回归清单](../../../plans/2026-12-09-agent-audit-export/00-PLAN.md#五分步实施)
+
+回复去重复核运行单元 2a 首轮验收的 9 个文件，共 90 项通过，0 失败、0 跳过。单次成功后的 SQL 查询核对逻辑与物理记录的两枚引用以及正文、思考原始字节出现次数。结构化回放覆盖别名、签名、密文及扩展字段；BaseAgent 第二轮通过 OpenAI 适配器发给 HTTP 测试传输层的思考值与首轮原值逐字节一致。ReAct 检查点与逻辑回复的引用快照一致。强制缺失 blob、替换同类引用或中断结算事务均有覆盖。宿主读回复和核对操作摘要的两种调用方式均通过。24 个改动 Python 文件通过 Ruff、格式检查及限定文件的 mypy，17 个生产文件另通过默认导入模式的 mypy。预算缓存测试夹具已改用标准成功回复，本轮 pytest 仍限定在原 9 个文件。
+
+去重复核证据位于仓库根目录 `.local-test-evidence/2026-12-09/provider-response-dedup/`。
+
+| 文件 | SHA-256 |
+|---|---|
+| `format.txt` | `19c2e88957b1c3c58a4a7ed24fc196278e5a0541d48dc9f317a488583e59f74e` |
+| `mypy-source.txt` | `59cc4d21606d1f60735af82101c6094ef4d27a1054cb5061988711c9db04c37e` |
+| `mypy.txt` | `fa935e779fe5886f2480e415c7e46616bdedad407f9da1cca28e7d341d95f4d7` |
+| `pytest.txt` | `be38c3af3f33e8acf0750d705b8a6ea16674833ae2411fce25cee601e3bf60e0` |
+| `ruff.txt` | `82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18` |
+
+首轮验收的建表测试在单元 1 基点按预期失败。该轮定向 9 个 pytest 文件、77 项通过，0 失败、0 跳过。HTTP/1.1 客户端与服务端通过已连接的本地套接字交互，服务端收到请求时由独立 SQLite 连接验证起始行。BaseAgent 与原生 ARP 测试另核对真实回合归属和装饰器去重。额外运行 `tests/providers/test_thinking_mode.py` 验证关思考模式下返回的可读思考仍持久化；新增 `test_audit_redaction.py` 验证共享规则。35 个改动 Python 文件通过 Ruff 检查、格式检查和限定文件的 mypy，25 个改动生产文件另通过默认导入模式 mypy。[实施计划与单元 2a 测试清单](../../../plans/2026-12-09-agent-audit-export/00-PLAN.md)
+
+证据位于仓库根目录 `.local-test-evidence/2026-12-09/provider-attempts/`。
+
+| 文件 | SHA-256 |
+|---|---|
+| `format.txt` | `3e8c2dbca935b383c59c039636d312f0fa02f46e79ad8aca0b66c972c27bad86` |
+| `mypy-source.txt` | `521e53066a363ec69a3862127d20de642114463485e6923ba593c38250537f8d` |
+| `mypy.txt` | `32c1f154f636757bc9df6843701b18b495673a7cf2e0f68b592d2055d6ae6c07` |
+| `pytest.txt` | `668a575474fb29afd183e49a633b431ee8dc774a9f8292ed8595b85398cfcffd` |
+| `ruff.txt` | `82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18` |
+
+最后更新：2026-12-09（`sdk/audit-export` 工作区源码，审计导出单元 1）。
+
+- Host 数据根格式 v1，代次为首次初始化后持久化的 UUID。基础执行 schema 为 v12，原生 ARP 在事务中启用专用表后为 v13。未标记的非空目录、错误代次格式及旧执行库均明确要求新根。
+- `provider_invocations.request_ref` 外键指向 `request_envelopes`。信封含格式版本、协议、投影、执行库域、语义指纹、标量、参数和元数据引用、工具 schema 引用，以及有序的角色、原位置和完整消息引用。逻辑请求的模型由原有调用目标提供，wire body 自带的模型保存在对应信封标量中。
+- `request_objects` 按类型、编码版本和规范 JSON 字节寻址。对象不超过 65,536 字节内联，较大对象在同卷写临时文件、验证、同步并原子发布到 `content/<域>/<前两位>/<摘要>`，随后提交数据库引用。重复消息保留每个位置，原样和已处理投影可在同域内复用相同内容。此项为单元 1 的验证边界。
+- checkpoint 在 invocation claim 前保存 `provider_request_ref` 和 `provider_request_fingerprint`。恢复与授权检查校验引用；同一 `(run_id, request_id)` 只认相同的调用身份与原请求。重建后按既有规范字节重算 SHA-256。预算只取标量，Assurance 与 Host 的 frozen JSON 属性共用请求重建器。
+- 验证场景 `request-envelope`：新文件红测 3 失败；最终计划内九文件 319 通过、0 失败、14 跳过（可选 Memory SDK）。覆盖实际 Host 的任务池与 Session 聊天池、大对象落盘失败后重试、重复消息和私有 replay 原值往返、子进程在 claim 前退出后仅派发一次、同键漂移、内容损坏、宿主 checkpoint 端口返回错误请求时拒绝出站。额外定向 `tests/agents/arp/test_arp_schema_v11.py` 7 通过，验证新 schema 启用、重开和部分建表回滚。40 个改动 Python 文件的 Ruff 静态及格式检查通过，29 个改动包源码文件通过 mypy。
+
+本地证据目录为 `.local-test-evidence/2026-12-09/request-envelope/`（仓库根相对路径）。
+
+| 原始结果 | SHA-256 |
+|---|---|
+| unit-1-pytest.txt | `9585fb9ebb768fb41fe21be339982cbe6f2166283c2ebe0dd1a3fd10dda23286` |
+| arp-schema-pytest.txt | `35c11cc3672b8bda3b90af5b09f81b95192b96e163255ff89c7c355117ee769d` |
+| ruff-check.txt | `82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18` |
+| ruff-format.txt | `c2c291c2784d259db2e2f9b9eddbbfd8440a7c0f94580f9dccf2d07df82d791c` |
+| mypy.txt | `4c4a1f687213d361065f9094b27b15c087d3754121b66f0e8580a9c699ab6426` |
+
+[定稿计划与定向命令](../../../plans/2026-12-09-agent-audit-export/00-PLAN.md)
+
 最后更新：2026-10-30 14:12:46 +08:00（SDK opt.222 本地发版及 Host 钉版完成）。
 AIPhone P1 同键重放修复经 Opus 独立只读审阅 PASS（2bdc91e4b）后发布；SDK `dd09537dc`，
 Host `003ba129e`，正式安装 `0.13.0.dev20260925+opt.222`，部署清单 VALIDATED，848 项来源与包含清单的 849 项源码／wheel／安装一致。

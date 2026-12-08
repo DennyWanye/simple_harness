@@ -57,6 +57,8 @@ class UsageFact:
     input_tokens: int
     output_tokens: int
     unknown: bool = False  # the call's token usage could not be read
+    store_id: str | None = None
+    invocation_id: str | None = None
 
     @property
     def tokens(self) -> int:
@@ -245,28 +247,48 @@ class BudgetLedger:
         if existing is not None:
             return str(existing[0])
         chain = self._chain(account_id)
-        for snapshot in chain:
-            remaining_tokens = snapshot.remaining_tokens()
-            if remaining_tokens is not None and tokens > remaining_tokens:
-                raise BudgetExhausted(snapshot.account_id, "tokens", tokens, remaining_tokens)
-            if counts_attempt:
-                remaining_attempts = snapshot.remaining_attempts()
-                if remaining_attempts is not None and remaining_attempts < 1:
-                    raise BudgetExhausted(snapshot.account_id, "attempts", 1, remaining_attempts)
-            remaining_calls = snapshot.remaining_tool_calls()
-            if remaining_calls is not None and tool_calls > remaining_calls:
-                raise BudgetExhausted(
-                    snapshot.account_id, "tool_calls", tool_calls, remaining_calls
-                )
-            if counts_attempt:
-                remaining_agents = snapshot.remaining_agents()
-                if remaining_agents is not None and remaining_agents < 1:
-                    raise BudgetExhausted(snapshot.account_id, "agents", 1, remaining_agents)
-            remaining_search = snapshot.remaining_search_calls()
-            if remaining_search is not None and search_calls > remaining_search:
-                raise BudgetExhausted(
-                    snapshot.account_id, "search_calls", search_calls, remaining_search
-                )
+        if (
+            mission_id is None
+        ):  # review P0-1: the caller names the Mission; the chain may end at Global
+            mission_id = next(
+                (s.account_id.removeprefix("budget:") for s in chain if s.scope == "mission"),
+                chain[-1].account_id.removeprefix("budget:"),
+            )
+        try:
+            for snapshot in chain:
+                remaining_tokens = snapshot.remaining_tokens()
+                if remaining_tokens is not None and tokens > remaining_tokens:
+                    raise BudgetExhausted(snapshot.account_id, "tokens", tokens, remaining_tokens)
+                if counts_attempt:
+                    remaining_attempts = snapshot.remaining_attempts()
+                    if remaining_attempts is not None and remaining_attempts < 1:
+                        raise BudgetExhausted(
+                            snapshot.account_id, "attempts", 1, remaining_attempts
+                        )
+                remaining_calls = snapshot.remaining_tool_calls()
+                if remaining_calls is not None and tool_calls > remaining_calls:
+                    raise BudgetExhausted(
+                        snapshot.account_id, "tool_calls", tool_calls, remaining_calls
+                    )
+                if counts_attempt:
+                    remaining_agents = snapshot.remaining_agents()
+                    if remaining_agents is not None and remaining_agents < 1:
+                        raise BudgetExhausted(snapshot.account_id, "agents", 1, remaining_agents)
+                remaining_search = snapshot.remaining_search_calls()
+                if remaining_search is not None and search_calls > remaining_search:
+                    raise BudgetExhausted(
+                        snapshot.account_id, "search_calls", search_calls, remaining_search
+                    )
+        except BudgetExhausted as error:
+            self._store.retain_budget_denial(
+                mission_id,
+                subject_id,
+                error.account_id,
+                error.dimension,
+                error.requested,
+                error.remaining,
+            )
+            raise
         for snapshot in chain:
             self._apply(
                 snapshot.account_id,
@@ -277,13 +299,6 @@ class BudgetLedger:
                 reserved_search_calls=search_calls,
             )
         reservation_id = f"reservation-{subject_id}"
-        if (
-            mission_id is None
-        ):  # review P0-1: the caller names the Mission; the chain may end at Global
-            mission_id = next(
-                (s.account_id.removeprefix("budget:") for s in chain if s.scope == "mission"),
-                chain[-1].account_id.removeprefix("budget:"),
-            )
         self._store.connection.execute(
             "INSERT INTO budget_reservations(reservation_id,account_id,mission_id,subject_id,state,"
             "reserved_tokens,reserved_tool_calls,reserved_search_calls,created_at,updated_at)"
@@ -358,7 +373,7 @@ class BudgetLedger:
         for fact in facts:
             cursor = self._store.connection.execute(
                 "INSERT INTO imported_usage(usage_ref,subject_id,mission_id,input_tokens,output_tokens,"
-                "unknown,imported_at) VALUES (?,?,?,?,?,?,?)"
+                "unknown,imported_at,store_id,invocation_id) VALUES (?,?,?,?,?,?,?,?,?)"
                 " ON CONFLICT(usage_ref) DO UPDATE SET"
                 " input_tokens=excluded.input_tokens, output_tokens=excluded.output_tokens,"
                 " unknown=excluded.unknown, imported_at=excluded.imported_at"
@@ -371,6 +386,8 @@ class BudgetLedger:
                     fact.output_tokens,
                     1 if fact.unknown else 0,
                     self._store.now,
+                    fact.store_id,
+                    fact.invocation_id,
                 ),
             )
             imported += cursor.rowcount

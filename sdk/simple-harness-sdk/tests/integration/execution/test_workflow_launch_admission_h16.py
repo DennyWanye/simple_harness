@@ -12,6 +12,7 @@ from dataclasses import FrozenInstanceError, replace
 from pathlib import Path
 
 import pytest
+
 from simple_harness.contracts import (
     CallId,
     EffectId,
@@ -29,10 +30,11 @@ from simple_harness.execution.contracts.children import (
     AttachmentPolicy,
     ChildCommandState,
 )
+from simple_harness.execution.provider_invocations import provider_request_fingerprint
 from simple_harness.execution.recovery import RecoveryKind, WaitBlockerSpec
 from simple_harness.execution.sqlite import Database, SqliteExecutionUnitOfWork
 from simple_harness.execution.uow import DecisionState, RunState, UnitOfWorkConflict
-from simple_harness.providers import CancelToken, ProviderResponse
+from simple_harness.providers import CancelToken, ProviderRequest, ProviderResponse
 from simple_harness.runtime.child_signal_runtime import ChildSignalRuntime
 from simple_harness.runtime.context import SqliteContextPort
 from simple_harness.runtime.drivers.react import ReActDriver
@@ -366,6 +368,9 @@ async def _spawn_issue_authority(
             (Message(MessageRole.ASSISTANT, ""),),
         )
     if uow.read_react_checkpoint("parent-run") is None:
+        request = ProviderRequest(
+            RequestId("provider-request-1"), (Message(MessageRole.USER, "parent"),)
+        )
         response_snapshot: dict[str, JsonValue] = {
             "request_id": "provider-request-1",
             "message": {
@@ -399,8 +404,8 @@ async def _spawn_issue_authority(
             "provider_request_id": "provider-request-1",
             "tool_batch_id": "tool-batch:1",
             "context_revision": context_snapshot.revision,
-            "provider_request_snapshot": {},
-            "provider_request_fingerprint": "provider-fingerprint",
+            "provider_request_ref": uow.store_provider_request(request),
+            "provider_request_fingerprint": provider_request_fingerprint(request),
             "provider_response_snapshot": response_snapshot,
             "provider_response_digest": hashlib.sha256(
                 canonical_json(response_snapshot).encode()
@@ -5098,7 +5103,9 @@ def test_runtime_admission_retry_wait_returns_same_durable_wake(tmp_path: Path, 
         )
         database.connection.execute(
             "INSERT INTO run_events(event_id,run_id,durable_seq,kind,payload_json,created_at) "
-            "VALUES(?,'run-1',(SELECT COALESCE(MAX(durable_seq),0)+1 FROM run_events WHERE run_id='run-1'),'workflow.retry_waiting',?,7)",
+            "VALUES(?,'run-1',"
+            "(SELECT COALESCE(MAX(durable_seq),0)+1 FROM run_events "
+            "WHERE run_id='run-1'),'workflow.retry_waiting',?,7)",
             (wait_event_id, canonical_json(wake_core)),
         )
         database.connection.commit()
@@ -5178,7 +5185,9 @@ def test_runtime_admission_terminal_requires_full_durable_outcome(
         )
         database.connection.execute(
             "INSERT INTO run_events(event_id,run_id,durable_seq,kind,payload_json,created_at) "
-            "VALUES('terminal-event','run-1',(SELECT COALESCE(MAX(durable_seq),0)+1 FROM run_events WHERE run_id='run-1'),'run.completed',?,8)",
+            "VALUES('terminal-event','run-1',"
+            "(SELECT COALESCE(MAX(durable_seq),0)+1 FROM run_events "
+            "WHERE run_id='run-1'),'run.completed',?,8)",
             (event_json,),
         )
         database.connection.execute(
@@ -7941,7 +7950,9 @@ def _seed_runtime_retry_wait(uow: SqliteExecutionUnitOfWork):  # type: ignore[no
     connection.execute("UPDATE run_fences SET state='released',released_at=7 WHERE run_id='run-1'")
     connection.execute(
         "INSERT INTO run_events(event_id,run_id,durable_seq,kind,payload_json,created_at) "
-        "VALUES('retry-wait-event','run-1',(SELECT COALESCE(MAX(durable_seq),0)+1 FROM run_events WHERE run_id='run-1'),'workflow.retry_waiting',?,7)",
+        "VALUES('retry-wait-event','run-1',"
+        "(SELECT COALESCE(MAX(durable_seq),0)+1 FROM run_events "
+        "WHERE run_id='run-1'),'workflow.retry_waiting',?,7)",
         (canonical_json(wake_core),),
     )
     connection.commit()

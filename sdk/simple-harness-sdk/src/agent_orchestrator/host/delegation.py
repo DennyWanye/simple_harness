@@ -141,7 +141,13 @@ class Delegations:
         spec = normalize_spec({k: v for k, v in arguments.items() if k != "child_key"})
         if self.session.parent is None:
             # 槽位属于父回合，不能换一个子账本就把原调用变成新的业务效果。
-            _slot = self._route(turn_id, attempt_id, call_id, child_key)
+            _slot = self._route(
+                turn_id,
+                attempt_id,
+                call_id,
+                child_key,
+                destination_session_id=(child or self.session).session_id,
+            )
         if child is not None:
             return await child._delegations.delegate(
                 turn_id,
@@ -265,6 +271,7 @@ class Delegations:
                     "attempt_id": attempt_id,
                     "call_id": call_id,
                     "slot": slot,
+                    "delegation_id": row["delegation_id"],
                     "intent_binding": "replayed" if replayed else "created",
                     "spec_drift": bool(drifted),
                 },
@@ -277,7 +284,15 @@ class Delegations:
             "spec_drift": bool(drifted),
         }
 
-    def _route(self, turn_id: str, attempt_id: str, call_id: str, child_key: str | None) -> int:
+    def _route(
+        self,
+        turn_id: str,
+        attempt_id: str,
+        call_id: str,
+        child_key: str | None,
+        *,
+        destination_session_id: str,
+    ) -> int:
         binding_key = digest([turn_id, attempt_id, call_id])
         with self.store.transaction():
             binding = self.store.get("delegation_routes", binding_key)
@@ -298,6 +313,7 @@ class Delegations:
                 "delegation_routes",
                 binding_key,
                 {
+                    "destination_session_id": destination_session_id,
                     "turn_id": turn_id,
                     "attempt_id": attempt_id,
                     "call_id": call_id,

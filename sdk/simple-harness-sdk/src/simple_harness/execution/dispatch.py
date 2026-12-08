@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Protocol, cast
 from simple_harness.contracts import (
     FrozenJsonValue,
     HarnessError,
+    JsonValue,
     RequestId,
     RunId,
     canonical_json,
@@ -41,13 +42,21 @@ from simple_harness.providers import (
     ProviderRequestRejectedError,
     ProviderResponse,
     ProviderServerError,
+    ProviderTarget,
     ProviderUsage,
+)
+from simple_harness.providers.attempts import (
+    ResponseProjectionError,
+    bind_attempt_writer,
+    invoke_provider,
 )
 from simple_harness.providers.base import (
     ProviderContinuationCapability,
     ProviderContinuationMode,
 )
+from simple_harness.providers.reasoning import project_response
 
+from .admission_audit import AdmissionAudit
 from .budget import (
     BudgetCharge,
     BudgetPolicy,
@@ -56,13 +65,12 @@ from .budget import (
     budget_policy_fingerprint,
 )
 from .context_use import ProviderContextUseAttemptV1, ProviderContextUseGrantV1, _text
-from .provider_admission import ProviderAdmissionPort
+from .provider_admission import ProviderAdmissionDenied, ProviderAdmissionPort
 from .provider_invocations import (
     ProviderInvocationRecord,
     ProviderInvocationState,
     provider_invocation_id,
     provider_request_fingerprint,
-    provider_request_json,
     provider_response_from_json,
     provider_response_json,
 )
@@ -81,6 +89,13 @@ if TYPE_CHECKING:
 class ProviderInvocationUnitOfWork(Protocol):
     """SQLite implementation owns every method and its transaction boundary."""
 
+    def store_provider_request(self, request: ProviderRequest) -> str: ...
+    def read_provider_request(self, ref: str, fingerprint: str) -> dict[str, JsonValue]: ...
+
+    def read_provider_response_snapshot(
+        self, stored: dict[str, JsonValue]
+    ) -> dict[str, JsonValue]: ...
+
     def claim_provider_invocation(
         self,
         record: ProviderInvocationRecord,
@@ -91,6 +106,12 @@ class ProviderInvocationUnitOfWork(Protocol):
     ) -> ProviderInvocationRecord: ...
 
     def read_provider_invocation(self, invocation_id: str) -> ProviderInvocationRecord | None: ...
+
+    def latest_attempt_charge(self, invocation_id: str, handoff_attempt: int) -> BudgetCharge: ...
+
+    def latest_attempt_target(
+        self, invocation_id: str, handoff_attempt: int
+    ) -> ProviderTarget | None: ...
 
     def prepare_provider_context_use(self, attempt, *, execution_lease, now, retry=False): ...
     def read_provider_context_use_grant(self, invocation_id, handoff_ordinal): ...
@@ -381,6 +402,7 @@ class ProviderInvocationCoordinator:
         *,
         execution_lease: ExecutionLease,
         context_use=None,
+        engine_turn_id: str | None = None,
     ) -> ProviderInvocationRecord:
 
         with runtime_operation(
@@ -396,6 +418,7 @@ class ProviderInvocationCoordinator:
                 execution_lease=execution_lease,
                 binding=self.resolve(run_id),
                 context_use=context_use,
+                engine_turn_id=engine_turn_id,
             )
 
     async def _prepare_claim_with_binding(
@@ -406,6 +429,7 @@ class ProviderInvocationCoordinator:
         execution_lease: ExecutionLease,
         binding: ProviderBinding,
         context_use=None,
+        engine_turn_id: str | None = None,
     ) -> ProviderInvocationRecord:
         if execution_lease.run_id != run_id.value or execution_lease.namespace != "runtime.kernel":
             raise ProviderInvocationConflictError(
@@ -413,6 +437,7 @@ class ProviderInvocationCoordinator:
             )
         fingerprint = provider_request_fingerprint(request)
         invocation_id = provider_invocation_id(run_id, request.request_id)
+        existing = self._uow.read_provider_invocation(invocation_id)
         reservation = (
             BudgetCharge.unknown()
             if binding.estimator is None
@@ -423,6 +448,7 @@ class ProviderInvocationCoordinator:
             run_id=run_id,
             request_id=request.request_id,
             request_fingerprint=fingerprint,
+            engine_turn_id=engine_turn_id,
             target=binding.provider.target,
             estimator_snapshot=(
                 None if binding.estimator is None else binding.estimator.snapshot_json()
@@ -432,7 +458,12 @@ class ProviderInvocationCoordinator:
             ),
             reservation=reservation,
             claimed_at=self._clock(),
-            request_json=provider_request_json(request),
+            # 重放必须先验证原有对象，不能用这次的来参重写遗失的内容。
+            request_ref=(
+                self._uow.store_provider_request(request)
+                if existing is None
+                else existing.request_ref
+            ),
         )
         extra = {}
         if self._context_use_authority is not None or context_use is not None:
@@ -442,7 +473,6 @@ class ProviderInvocationCoordinator:
             ):
                 raise ProviderInvocationConflictError("context_use_required")
             context_use.validate_provider_request(run_id, request)
-            existing = self._uow.read_provider_invocation(invocation_id)
             grant = self._uow.read_provider_context_use_grant(invocation_id, 1)
             if existing is not None and grant is None:
                 raise ProviderInvocationConflictError("context_use_legacy_claim_missing_carrier")
@@ -459,6 +489,8 @@ class ProviderInvocationCoordinator:
         if (
             claimed.run_id != run_id
             or claimed.request_id != request.request_id
+            or claimed.engine_turn_id != engine_turn_id
+            or claimed.request_ref != record.request_ref
             or claimed.request_fingerprint != fingerprint
             or claimed.target != binding.provider.target
             or claimed.target_digest != record.target_digest
@@ -544,6 +576,7 @@ class ProviderInvocationCoordinator:
         execution_lease: ExecutionLease,
         workflow_lease: WorkflowLease | None = None,
         context_use=None,
+        engine_turn_id: str | None = None,
     ) -> ProviderResponse:
         if execution_lease.run_id != run_id.value or execution_lease.namespace != "runtime.kernel":
             raise ProviderInvocationConflictError(
@@ -564,14 +597,16 @@ class ProviderInvocationCoordinator:
                 execution_lease=execution_lease,
                 binding=binding,
                 context_use=context_use,
+                engine_turn_id=engine_turn_id,
             )
             receipt["invocation"] = record.invocation_id
             receipt["version"] = record.version
         if record.state is ProviderInvocationState.SUCCEEDED:
-            if record.response_json is None:
+            if record.response_snapshot is None:
                 raise ProviderInvocationUnknownError(record)
             return provider_response_from_json(
-                thaw_json(cast(FrozenJsonValue, record.response_json)),
+                thaw_json(cast(FrozenJsonValue, record.response_snapshot)),
+                read_objects=self._uow.read_provider_response_snapshot,
                 expected_capability=binding.continuation_capability,
             )
         if record.state is ProviderInvocationState.FAILED:
@@ -608,10 +643,25 @@ class ProviderInvocationCoordinator:
             request if self._request_preparer is None else self._request_preparer(request)
         )
         capacity = getattr(binding.provider, "deployment_capacity", None)
+        capacity_audit = None
         if capacity is not None:
             capacity.recover(self._uow)
+            database = getattr(self._uow, "database", None)
+            if database is not None:
+                capacity_audit = AdmissionAudit(
+                    database,
+                    record,
+                    "deployment_capacity",
+                    wire_request.max_output_tokens,
+                    slot_limit=capacity.ledger.max_slots,
+                )
         async with (
-            capacity.guard(wire_request, cancel=cancel, key=capacity.record_key(self._uow, record))
+            capacity.guard(
+                wire_request,
+                cancel=cancel,
+                key=capacity.record_key(self._uow, record),
+                audit=capacity_audit,
+            )
             if capacity is not None
             else nullcontext(None)
         ) as capacity_handle:
@@ -666,6 +716,14 @@ class ProviderInvocationCoordinator:
                         execution_lease=execution_lease,
                         workflow_lease=workflow_lease,
                     )
+            except ProviderAdmissionDenied as error:
+                # 已拿到名额，但交接前的取消或权限栅栏拒绝，仍是一次未出站的状态变化。
+                database = getattr(self._uow, "database", None)
+                if database is not None:
+                    AdmissionAudit(
+                        database, record, "handoff", wire_request.max_output_tokens
+                    ).write("denied", error.admission_detail.reason_code)
+                raise
             except ValueError as exc:
                 current = self._uow.read_provider_invocation(record.invocation_id)
                 if current is not None and current.state is ProviderInvocationState.HANDED_OFF:
@@ -673,8 +731,22 @@ class ProviderInvocationCoordinator:
                 raise
             self._emit_attempt(handed_off, outcome=Outcome.STARTED)
 
+            projection_error = None
             try:
-                response = await binding.provider.invoke(wire_request, cancel=cancel)
+                with bind_attempt_writer(
+                    self._uow,
+                    binding.provider.target,
+                    handed_off.run_id.value,
+                    handed_off.invocation_id,
+                    handed_off.handoff_attempt,
+                    self._clock,
+                    getattr(binding.provider, "audit_redactor", None),
+                    request=wire_request,
+                ):
+                    response = await invoke_provider(binding.provider, wire_request, cancel=cancel)
+            except ResponseProjectionError as exc:
+                response = exc.response
+                projection_error = exc
             except _DEFINITE_PROVIDER_FAILURES as exc:
                 failed = handed_off.settle_failed(
                     error_code=str(exc.code),
@@ -685,21 +757,28 @@ class ProviderInvocationCoordinator:
                 # its observed usage for the next admission and eventual import.
                 detail = getattr(exc, "detail", None)
                 observed = detail.get("usage") if isinstance(detail, Mapping) else None
+                failed_charge = self._uow.latest_attempt_charge(
+                    handed_off.invocation_id, handed_off.handoff_attempt
+                )
                 if isinstance(observed, Mapping):
-                    usage = ProviderUsage(
-                        input_tokens=observed["input_tokens"],
-                        output_tokens=observed["output_tokens"],
-                        total_tokens=observed["total_tokens"],
-                        reasoning_tokens=observed.get("reasoning_tokens"),
-                    )
-                    failed_charge = (
-                        binding.estimator.charge_usage(usage)
-                        if binding.estimator is not None
-                        else BudgetCharge.unknown()
-                    )
+                    if binding.estimator is not None and binding.estimator.admission_placeholder:
+                        failed_charge = binding.estimator.charge_usage(
+                            ProviderUsage(
+                                input_tokens=observed["input_tokens"],
+                                output_tokens=observed["output_tokens"],
+                                total_tokens=observed["total_tokens"],
+                                reasoning_tokens=observed.get("reasoning_tokens"),
+                            )
+                        )
                     failed = replace(
                         failed,
                         usage_json={"usage": dict(observed), "budget": failed_charge.to_json()},
+                        budget_charge=failed_charge,
+                    )
+                elif not failed_charge.is_unknown:
+                    failed = replace(
+                        failed,
+                        usage_json={"budget": failed_charge.to_json()},
                         budget_charge=failed_charge,
                     )
                 self._uow.settle_provider_invocation(failed, expected_version=handed_off.version)
@@ -720,7 +799,7 @@ class ProviderInvocationCoordinator:
                 )
                 raise ProviderInvocationUnknownError(unknown) from exc
 
-            charge = self._response_charge(response, handed_off.budget_charge, binding=binding)
+            charge = self._response_charge(response, handed_off, binding=binding)
             usage_json = {
                 "usage": (
                     None
@@ -736,6 +815,8 @@ class ProviderInvocationCoordinator:
                 "budget": charge.to_json(),
             }
             try:
+                if projection_error is not None:
+                    raise ValueError("provider response cannot be projected") from projection_error
                 durable_response = provider_response_json(
                     response, capability=binding.continuation_capability
                 )
@@ -764,7 +845,8 @@ class ProviderInvocationCoordinator:
                 current = self._uow.read_provider_invocation(record.invocation_id)
                 if current is not None and current.state is ProviderInvocationState.SUCCEEDED:
                     return provider_response_from_json(
-                        thaw_json(cast(FrozenJsonValue, current.response_json)),
+                        thaw_json(cast(FrozenJsonValue, current.response_snapshot)),
+                        read_objects=self._uow.read_provider_response_snapshot,
                         expected_capability=binding.continuation_capability,
                     )
                 if current is not None and current.state is ProviderInvocationState.HANDED_OFF:
@@ -809,18 +891,19 @@ class ProviderInvocationCoordinator:
     def _response_charge(
         self,
         response: ProviderResponse,
-        reservation: BudgetCharge,
+        record: ProviderInvocationRecord,
         *,
         binding: ProviderBinding,
     ) -> BudgetCharge:
-        if (
-            response.usage is not None
-            and binding.estimator is not None
-            and response.model == binding.provider.target.model
-        ):
-            return binding.estimator.charge_usage(response.usage)
-        if response.usage is None and not reservation.is_unknown:
-            return reservation
+        # 叶子费用使用原始回报模型；逻辑回复可能已被主备路由或适配器归一。
+        if response.usage is not None and binding.estimator is not None:
+            if binding.estimator.admission_placeholder and response.model == record.target.model:
+                return binding.estimator.charge_usage(response.usage)
+            physical = self._uow.latest_attempt_charge(record.invocation_id, record.handoff_attempt)
+            if not physical.is_unknown:
+                return physical
+        if response.usage is None and not record.budget_charge.is_unknown:
+            return record.budget_charge
         if response.usage is not None:
             logger.warning(
                 "provider.usage_untrusted",
@@ -925,7 +1008,18 @@ class ProviderInvocationCoordinator:
                     raise ProviderInvocationConflictError(
                         "Reconciled Provider response belongs to another request."
                     )
-                charge = self._response_charge_for_record(response, record)
+                binding = self.resolve(record.run_id)
+                # 核对返回可能来自备用，回放材料仍绑定到原交接最后一次实际出站。
+                target = self._uow.latest_attempt_target(
+                    record.invocation_id, record.handoff_attempt
+                )
+                response = project_response(
+                    response,
+                    capability=binding.continuation_capability,
+                    target=target or record.target,
+                    redactor=getattr(binding.provider, "audit_redactor", None),
+                )
+                charge = self._response_charge_for_record(response, record, target=target)
                 usage_json = {
                     "usage": (
                         None
@@ -943,7 +1037,7 @@ class ProviderInvocationCoordinator:
                     outcome=ResolutionOutcome.COMPLETED,
                     response_json=provider_response_json(
                         response,
-                        capability=self.resolve(record.run_id).continuation_capability,
+                        capability=binding.continuation_capability,
                     ),
                     usage_json=usage_json,
                     budget_charge=charge,
@@ -997,7 +1091,11 @@ class ProviderInvocationCoordinator:
         return settled
 
     def _response_charge_for_record(
-        self, response: ProviderResponse, record: ProviderInvocationRecord
+        self,
+        response: ProviderResponse,
+        record: ProviderInvocationRecord,
+        *,
+        target: ProviderTarget | None,
     ) -> BudgetCharge:
         if response.usage is None:
             return (
@@ -1008,7 +1106,12 @@ class ProviderInvocationCoordinator:
         snapshot = record.estimator_snapshot
         if not isinstance(snapshot, Mapping):
             return BudgetCharge.unknown()
+        if not snapshot.get("admission_placeholder") and (
+            target != record.target or response.model != record.target.model
+        ):
+            return BudgetCharge.unknown()
         estimator = FrozenPriceEstimator(
+            admission_placeholder=bool(snapshot.get("admission_placeholder")),
             snapshot_id=str(snapshot["snapshot_id"]),
             pricing_key=str(snapshot["pricing_key"]),
             input_micros_per_million_tokens=int(snapshot["input_micros_per_million_tokens"]),

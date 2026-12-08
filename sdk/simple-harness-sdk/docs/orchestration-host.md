@@ -97,8 +97,8 @@ model = ModelConfig(
 不计费；每个请求最多换一次，换过之后同一次运行（同一个工具循环）的后续请求直接走备用，新运行回到首选。
 超时、断连可能已经计费、已经输出了一部分：不换，内核记"结果不明"并按上界占住预算。请求被拒（4xx）、
 认证、预算、取消也不换。回执里的
-`model` 规范成首选名（内核按它核对回显、信任用量），实际模型、原因、请求号、用量记在数据目录
-`model-calls.jsonl`，`host.model_calls(limit=)` 读取。重试只在这里做一次：网关别再重试，否则次数相乘。
+`model` 规范成首选名（内核按它核对回显、信任用量），非流式调用的实际模型、回退来源、请求号与用量保存在所属执行库的
+`provider_attempts` 表中。重试只在这里做一次：网关别再重试，否则次数相乘。
 
 图片：不接多模态提供方；应用把"看图"做成只读工具（`DomainTool`）交给 SDK 调。
 
@@ -371,6 +371,114 @@ capabilities = parent.capabilities()
 旧版本状态库返回 `incompatible_store_version`，同版本策略或工具目录冲突仍返回
 `session_config_frozen`；公开错误 `SessionError.public()` 含 `code/retryable/safe_message`。
 本阶段不迁移旧数据，请使用新数据根。
+
+## 运行审计
+
+手机收到一条用户请求后，可以用 SDK 的用户回合号查看这条请求引起的工作。一个 Agent 或 Run 可以连续处理多个回合。用 `AuditScope("turn", turn_id)` 打开某次请求，用 `AuditScope("mission", mission_id)` 查看某个获准访问的委派任务，用 `AuditScope("run", run_id)` 查看可达的具体运行。一个逻辑调用可以有多次物理尝试，例如主模型返回 503 后改走备用模型。统计实际出站次数时，数 `physical_attempt` 中 `visibility == "wire"` 的节点。第三方 provider 若只暴露 SDK 交接，则可见性为 `sdk_boundary`。
+
+正在交互时使用 `session.audit`。查看历史时，在已认证的 Host 上调用同步方法 `host.audit(session_id=...)` 即可。它以只读方式打开已有账本，查看历史不会触发 Session 恢复、调用模型、派发工具或启动事件泵。reader 绑定数据根代次、宿主所有者、租户、主体和会话。引用的权限来自当前 scope 的可达关系。其他会话、其他数据根或凭空构造的引用不能用于取正文。独立聊天使用创建回执核对原租户与主体。无 Agent 的独立 Run 还须位于 Host 装配的 profile 执行库中，以部署激活回执及其 SHA-256 核验租户和 profile，再核对执行会话与用户。
+
+### 分页、正文与缺口
+
+受理输入后即可查询。首次 `page(scope)` 在各可达库的只读事务中遍历已提交的关联，记录各来源高水位，并在进程内固定成员键。不同库可观察到不同的提交进度。成员依次按不可变观察时间、库、来源类型、来源序号和节点号排序，状态按读取该页时的业务记录返回。即使成员状态变化，也只会出现一次。翻页后事务已释放，新增成员在新一轮首页可见。
+
+`AuditPage` 包含 `manifest`、`nodes` 和 `next_cursor`。最后一页的游标为 `None`。若返回 `audit_cursor_expired`，丢弃这轮累计的局部结果，从首页重新读。游标只在当前进程的一轮读取内有效，宿主所有者换代或进程重启也要从头读取。界面可先把各页放在临时视图里，最后一页成功后再替换上次完整列表。进程最多保留 128 份快照，合计 100,000 个成员。达到预算时会淘汰最久未使用的分页快照。单个 scope 超出成员预算且需要续页时返回 `audit_snapshot_too_large`，可用更小的 scope 查询，或用 `jsonl(scope)` 导出。
+
+| `coverage` | 接入方如何解读 |
+|---|---|
+| `complete` | 在本轮成员与每库高水位范围内，可达的审计链闭合。实际执行仍可能失败。 |
+| `in_progress` | 有工作仍在进行。稍后从首页重读，获取期间新增的尝试、工具观察或产物。 |
+| `incomplete` | `gaps` 标出缺口来源与原因，例如绑定尚未闭合、源库打不开或内容摘要不符。可展示已经确认的部分，同时标明缺口。 |
+
+节点的 `ids` 保存会话、回合、Run、调用、尝试与效果等业务编号。`parent_node_id` 和 `links` 描述树关系与跨节点引用。`facts` 是结构化事实，正文引用在 `content`。执行情况、链路覆盖程度和单份正文完整性应分别展示。provider 未返回的字段保留未知，未报告的 token 数为 `None`，明确报告的 0 为零。每次物理尝试保留输入、输出、总量、缓存、思考 token 及其来源，`cost` 保留价格快照或未知原因。汇总账单使用逻辑调用的权威结算身份去重；保留每个物理尝试供下钻。不能把预留上限计入实际费用。
+
+`reader.content(scope, ref.id, offset=0, size=65536)` 返回字节。按 `ref.confirmed_bytes` 限定读取范围，分段拼接完成后按 `media_type` 解码，并以 `sha256` 核对对象。流仍在增长时，旧引用只能读取当时确认的前缀。`format` 说明内容为文本、JSON、不透明数据、不透明引用或未识别格式，`completeness` 区分完整、部分、截断、未返回与不可用，`reason` 给出已知原因。
+
+### 各类节点的 facts（schema_version 1）
+
+`facts.schema_version` 标记投影版本。下表的列是各类来源允许公开的字段；来源没有记录的可选项可缺省或为空。独立正文通过节点的 `content` 读取。
+
+| `kind` | `facts` 字段 |
+|---|---|
+| `turn` | `source, input_id, settled_usage`。其中 `settled_usage` 包含 `source, settlements, input_tokens, output_tokens, cost_micros`，按导入的结算身份计一次。 |
+| `turn_binding` | `profile_id, store_id, subject_id, engine_input_id, may_nudge` |
+| `engine_turn` / `agent` / `run` | 引擎回合为 `seq, input_id, input_hash, continuation_id`。Agent 为 `role, config_hash, config`。Run 为 `profile_key, driver_kind, root_run_id, parent_run_id`。 |
+| `invocation` | `request_id, request_fingerprint, target, target_digest, estimator_digest, handoff_attempt, rehandoff_count, error_code, settlement`。`settlement` 包含 `store_id, invocation_id, handoff_attempt, usage, budget, source`。 |
+| `physical_attempt` | `visibility, target, requested_model, reported_model, provider_request_id, physical_ordinal, handoff_attempt, retry_of, fallback_from, finish_reason, confirmed_offset, cost, usage, reported_usage, usage_source, reasoning_blocks`。 |
+| `stream_part` | `seq, channel, source_field, block_index, segment_index, part_index, byte_offset, confirmed_offset, sha256` |
+| `tool_observation` / `effect` | 工具观察为 `observation_type, handoff_attempt, completeness`；提案、完整结果、交给模型的结果及错误等按通道取正文。效果为 `tool_name, request_hash, handoff_attempt, authorization_receipt_ref, handoff_receipt_ref, evidence_ref`。 |
+| `agent_delegation` | `ordinal, ticket_id, child_agent_id, child_run_id` |
+| `context_selection` / `summary` | 上下文选择为 `revision, source_highwater, selected_seqs, dropped_ranges, summary_id, recall_ref, required_over_budget, message_tokens, tool_tokens, budget_tokens, policy_hash, tokenizer_fingerprint, query_hash, index_generation, provider_request_id, request_hash, request_tokens`。摘要为 `scope, from_seq, to_seq, source_hash, generated_by`。 |
+| `arp_context` | `manifest_hash, planned_request_hash, catalog_epoch, input_charge, input_budget, output_reserve, recent_group_ids, selected_turn_ids, recalled_chunk_ids, retrieval_receipt_ref, tool_snapshot_ref, skill_refs, registry_epoch, journal_highwater, token_receipt, effective_context_policy_ref, index_generation_ref` |
+| `recall` | `query_id, original_request_key, request_hash, result_hash, outcome, status, skip_code, coverage, page_refs, page_chain_hash, candidate_items, query_result_count, index_snapshot_ref`。检索候选与实际采用的上下文可按请求关联核对。 |
+| `admission` | `gate, reason, input_upper, prior_output_upper, output_ceiling, slot_limit, profile_slot_limit, dimension, requested, remaining, handoff_ordinal` |
+| `reconciliation` / `accounting` | 对账为 `kind, ledger_identity, handoff_attempt, outcome_hash, evidence_ref`。权威结算为 `durable_seq, identity, evidence_ref, usage, budget, physical_attempt_id, cost, receipt_hash`。 |
+| `delegation_call`、`delegation`、`voice_call`、`action_intent`、`session_effect`、`command_route`、`command`、`child_session`、`inbox`、`authorization_requests` | 按来源取 `source, kind, reason, slot, spec_hash, spec_drift, intent_binding, command_id, origin_session_id, origin_turn_id, child_key, child_session_id, event_id, source_event_seq, status, version, cancel_requested, name, connector, operation, params_hash, binding_hash, receipt_ref, mission_id`。 |
+| `consumes` / `authorized_by` / `mission_event` | 消费、授权边为 `relation, source_session_id, source_id, target_session_id, target_id`。被消费的任务事件为 `seq, type`。 |
+| `mission`、`task`、`attempt`、`dispatch_intent` | 按来源取 `version, ordinal, role, profile_id, kind, input_hash, spec_hash, goal, success_criteria, stop_reason, model, prompt_version, context_version, retry_of, budget, context, task_version, parent_task_ids, dependency_ids, accepted_artifacts, retrieval_status, retrieval_version, knowledge, context_builder_version, allowed_tools, policy_version_id, knowledge_retrieval, binding_state`。 |
+| `human_override` / `human_control` | 接管记录为 `action, subject, scope, expected_version, task_version, disposition, blocker, next_step, ruling, receipt_hash`。公开事件为 `seq, type, actor_type, actor_id, target_id, subject, action, verdict, ruling, decision, stop_reason, receipt_hash`。用已记录的 `override_id` 关联改向、停止或跳过；人工说明经 `human_input` 取回。缺配对事件或接管源记入 gaps。Mission 取消事件若只记录了系统经办者，保留该 actor。 |
+| `artifact` | `content_hash, version, path, size_bytes, type, verification_status, produced_by`。公开投影可能经过脱敏，传输校验使用 `ContentRef.sha256`。 |
+| `reservation`、`budget_denial`、`settlement`、`token_grant`、`admission_decision` | 按来源取 `account_id, subject_id, reason, dimension, requested, remaining, reserved_tokens, reserved_cost_micros, settled_tokens, settled_cost_micros, unpriced, unknown, input_tokens, output_tokens, cost_micros, store_id, invocation_id, handoff_ordinal, public_input_upper, input_upper, prior_output_upper, output_ceiling, total_upper, actual_tokens, actual_output_tokens, gate, slot_limit, profile_slot_limit, usage_ref`。 |
+
+每个物理尝试的 `usage` 含 `input_tokens, output_tokens, total_tokens, cache_tokens, reasoning_tokens`。当 SDK 冻结的单价与实际模型匹配且用量可信时，`cost` 用 `amount_micros, unit, currency, pricing_key, snapshot_id, snapshot_digest, input_micros_per_million_tokens, output_micros_per_million_tokens, rule, source` 记录价格依据。输入、输出各自以每百万 token 的单价计费、向上取整后相加。金额未知时 `amount_micros` 为空，`reason` 说明原因；币种未知时 `currency` 为空。
+
+### JSONL 与离线校验
+
+`reader.jsonl(scope)` 与分页共用同一遍历规则。迭代器每次返回一行带换行符的 UTF-8 字节，可直接写入以二进制模式打开的目标。
+
+| `type` | 内容 |
+|---|---|
+| `manifest` | 首行。含 schema 及 SDK 版本、根和 owner 代次、scope、Session 号、打开时间、逐库高水位、脱敏规则版本、覆盖状态与缺口。 |
+| `node` | 一个审计节点及其公开引用。读取该节点时发现的缺口保存在这一行的 `gaps`，随该行一同计入摘要。 |
+| `content`、`chunk` | 同一权限域内，确认字节与公开元数据都相同的内容可跨节点共享引用。每个引用在一次导出中只输出一次对象。对象给出已确认长度和 SHA-256。分段带对象号、字节偏移与 base64 数据，文本同样可以按多段发送。 |
+| `trailer` | 末行。给出节点数、内容对象数、分段数、有效字节数、最终 `coverage/gaps` 及前面所有行原始 UTF-8 字节（**含换行**）的 SHA-256。 |
+
+接收端以二进制方式逐行传给 `verify_audit_jsonl(lines)`。校验成功返回 trailer，可据此展示最终覆盖状态。截断、缺 trailer、丢失或重复的分段、摘要不符均使校验失败。完整性校验回答的是收到的导出是否完整；判断业务采集缺了什么，读取 trailer 里的 `coverage/gaps`。
+
+### 存储份数与脱敏边界
+
+SDK 在原业务库中保存关联。请求信封记录有序消息引用；同一权限域、类型和编码下，相同内容共享一个对象，消息重复出现时保留各个引用位置。执行原值和公开投影字节相同可复用，脱敏改变字节时各自保存。成功封口后，逻辑记录与对应物理尝试共用公开回复和公开思考；中断时读已确认的流分段。分页快照只保留成员定位和来源元数据。同一宿主的同一会话复用 reader。读取大对象时，reader 短期保留已脱敏字节，按引用和偏移切片。每个 reader 最多保留 128 个对象、合计 16 MiB，单个超出 16 MiB 的对象独占缓存。来源发生变化时重新验证可达性和相关内容。调用方写 JSONL 时才会额外产生一份导出文件。
+
+公开对象是请求、回复、思考、工具参数或结果、错误、人工输入等的审计投影。工具执行可以使用原参数。重放使用的 `private_continuation` 和效果私有原值留在执行边界。导出时还对既有业务字段和扩展值应用脱敏，引用标记 `redaction_rules` 说明已应用的规则。源码等自由文本中的认证值只遮盖到可识别的结束边界，后续代码仍可读取。敏感表达式缺少可识别的终点时，引用的 `completeness` 为 `truncated`，`reason` 为 `ambiguous_sensitive_tail`。认证头不参与采集。有意保留的公开思考、工具输出及人工输入仍可能涉及用户资料，接入端按已认证用户的访问权限提供下载。
+
+### AIPhone 接入示例
+
+`orchestration_runtime` 只保留手机请求号、SDK 会话号及用户回合号，以及确有跨界关联需要的 Run、invocation、call、Mission 编号。首字到达手机的延迟、设备操作、语音输入输出是手机独有的观测，可以继续保存在手机侧。下面的函数返回手机需要保存的关联，调用方可以将它写入现有请求记录。
+
+```python
+from agent_orchestrator.host import AuditScope, verify_audit_jsonl
+
+
+async def send_from_phone(session, phone_request_id, text):
+    receipt = await session.send(text, idempotency_key=phone_request_id)
+    return {
+        "phone_request_id": phone_request_id,
+        "session_id": receipt["session_id"],
+        "turn_id": receipt["turn_id"],
+    }
+
+
+def request_history(host, request_record):
+    reader = host.audit(session_id=request_record["session_id"])
+    scope = AuditScope("turn", request_record["turn_id"])
+    page = reader.page(scope, limit=100)
+    nodes = list(page.nodes)
+    while page.next_cursor is not None:
+        page = reader.page(scope, limit=100, cursor=page.next_cursor)
+        nodes.extend(page.nodes)
+    return nodes, page.manifest
+
+
+def export_request(host, request_record, path):
+    reader = host.audit(session_id=request_record["session_id"])
+    scope = AuditScope("turn", request_record["turn_id"])
+    with open(path, "wb") as destination:
+        destination.writelines(reader.jsonl(scope))
+    with open(path, "rb") as received:
+        return verify_audit_jsonl(received)
+```
+
+聊天界面继续用输出流绘制实时预览。统计、历史详情和按需导出统一走 reader。迁移时删除手机侧旧摘要 writer、从流分段推断轮次、把 `send()` 回执汇总用量当作逐次调用明细、直接读取 `sessions/<epoch>/chat/*.db` 这四条路径。AIPhone 发布时需要核对实际安装的 SDK wheel 版本与摘要。
 
 ## 2e. 语音绑定（`[realtime]` 可选扩展，opt.218）
 

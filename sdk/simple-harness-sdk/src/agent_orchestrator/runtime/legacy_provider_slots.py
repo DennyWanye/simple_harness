@@ -20,6 +20,7 @@ from simple_harness.agents.base import input_hash_for
 from simple_harness.agents.config import config_hash
 from simple_harness.agents.contracts import _message_from_json
 from simple_harness.contracts import canonical_json
+from simple_harness.execution.admission_audit import AdmissionAudit
 from simple_harness.execution.provider_admission import (
     LocalProviderAdmission,
     ProviderAdmissionDenied,
@@ -35,9 +36,12 @@ TABLE = "legacy_provider_slots_v1"
 HELD_SQL = "state IN ('RESERVED','HANDED_OFF','UNKNOWN')"
 
 
-def _require(condition, message):
+def _require(condition, message, reason="authority_rejected"):
     if not condition:
-        raise ProviderAdmissionDenied(public_message="legacy provider slot: " + message)
+        raise ProviderAdmissionDenied(
+            public_message="legacy provider slot: " + message,
+            admission_detail=ProviderAdmissionFailure(reason_code=reason),
+        )
 
 
 def profile_has_frozen_admission(config, profile_id: str) -> bool | None:
@@ -149,7 +153,6 @@ class LegacyProviderSlots(LocalProviderAdmission):
             == canonical_json({"message": actual.to_dict()}),
             "SDK input differs",
         )
-        _require(record.request_json is not None, "missing frozen provider request")
         return binding, turn, intent
 
     def _row(self, invocation_id, ordinal):
@@ -272,23 +275,41 @@ class LegacyProviderSlots(LocalProviderAdmission):
                 self._state(original.invocation_id, ordinal, state)
 
     async def acquire(self, *, request, record, cancel, uow, execution_lease):
-        self.recover(uow)
-        binding, turn, intent = self._intent(uow, record)
-        deadline = turn.created_at + binding.config_json["limits"]["turn_deadline_seconds"]
-        ticket = ProviderAdmissionTicket(
-            record.invocation_id,
-            record.handoff_attempt + 1,
-            provider_request_fingerprint(request),
-            self.fingerprint,
+        audit = AdmissionAudit(
+            self.store,
+            record,
+            "legacy_slots",
+            request.max_output_tokens,
+            slot_limit=self.max_slots,
+            profile_slot_limit=self.profile_slots,
         )
         try:
+            self.recover(uow)
+            binding, turn, intent = self._intent(uow, record)
+            deadline = turn.created_at + binding.config_json["limits"]["turn_deadline_seconds"]
+            ticket = ProviderAdmissionTicket(
+                record.invocation_id,
+                record.handoff_attempt + 1,
+                provider_request_fingerprint(request),
+                self.fingerprint,
+            )
+            audit.engine_turn_id = turn.turn_id
+            audit.mission_id, audit.intent_id, audit.subject_id = (
+                intent.mission_id,
+                intent.intent_id,
+                intent.subject_id,
+            )
             while True:
-                _require(time.time() < deadline, "slot wait exceeded turn deadline")
+                if time.time() >= deadline:
+                    raise ProviderAdmissionDenied(
+                        admission_detail=ProviderAdmissionFailure(reason_code="deadline")
+                    )
                 with self._fence(binding.agent_id, turn.turn_id):
                     _require(
                         not cancel.is_cancelled
                         and uow.read_agent_turn_cancel(turn.turn_id) is None,
                         "cancelled before handoff",
+                        "cancelled",
                     )
                     lease = uow.read_provider_runtime_lease(binding.run_id)
                     _require(
@@ -347,12 +368,21 @@ class LegacyProviderSlots(LocalProviderAdmission):
                                     ticket.handoff_ordinal,
                                 ),
                             )
+                        audit.write("granted", "slot_available")
                         # 父类按票据对象记在途名额；交接与回收都靠这把键，子类必须同键。
                         self._acquired[id(ticket)] = (ticket, (binding.agent_id, turn.turn_id))
                         self._leases[record.invocation_id] = (lease.owner_id, lease.epoch)
                         return ticket
+                audit.wait()
                 self._waiting[record.invocation_id] = (binding.agent_id, turn.turn_id)
                 await asyncio.sleep(0.01)
+        except ProviderAdmissionDenied as error:
+            reason = error.admission_detail.reason_code
+            audit.write("expired" if reason == "deadline" else "denied", reason)
+            raise
+        except asyncio.CancelledError:
+            audit.write("denied", "cancelled")
+            raise
         finally:
             self._waiting.pop(record.invocation_id, None)
 

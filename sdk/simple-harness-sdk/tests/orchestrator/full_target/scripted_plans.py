@@ -229,7 +229,13 @@ def seed_verified_result(
     )
     turn = f"turn-{result_id}"
     service.claim_intent(intent.intent_id, owner="fixture-orchestrator", lease_seconds=60)
-    service.record_agent_created(intent.intent_id, agent_id="agent-worker", expected_turn_id=turn)
+    service.record_agent_created(
+        intent.intent_id,
+        agent_id="agent-worker",
+        expected_turn_id=turn,
+        store_id="execution.db",
+        profile_id="default",
+    )
     service.record_submitted(intent.intent_id, receipt={"turn_id": turn, "seq": 1})
     cas = service._source_artifact_store
     files = []
