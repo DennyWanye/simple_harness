@@ -6,12 +6,13 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import re
 import sqlite3
 import time
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from simple_harness.execution.content_store import OBJECT_DDL
 from simple_harness.execution.tool_observations import (
@@ -22,6 +23,9 @@ from simple_harness.execution.tool_observations import (
 from simple_harness.providers.redaction import SecretRedactor
 
 from ..storage.chat_turn_bindings import DDL as CHAT_TURN_DDL
+
+if TYPE_CHECKING:
+    from .host import OrchestrationHost
 
 _EDGE_DDL = """
 CREATE TABLE IF NOT EXISTS session_audit_edges(
@@ -86,6 +90,81 @@ def encoded(value: Any) -> str:
 
 def digest(value: Any) -> str:
     return hashlib.sha256(encoded(value).encode()).hexdigest()
+
+
+def history_turn(row: dict[str, Any]) -> dict[str, Any]:
+    receipt = row["receipt"]
+    return {
+        "turn_id": row["turn_id"],
+        "input": row["input"],
+        "text": receipt["text"],
+        **({"tool_calls": receipt.get("tool_calls", [])} if row.get("engine") == "voice" else {}),
+        **({"playback": receipt["playback"]} if "playback" in receipt else {}),
+    }
+
+
+def _read_turn_page(
+    connection: sqlite3.Connection, *, after: str | None, limit: int
+) -> dict[str, Any]:
+    if type(limit) is not int or not 1 <= limit <= 500:
+        raise SessionError("invalid_argument", "limit must be between 1 and 500")
+    seq = 0
+    if after is not None:
+        if not isinstance(after, str):
+            raise SessionError("invalid_argument")
+        cursor = connection.execute("SELECT seq FROM events WHERE event_id=?", (after,)).fetchone()
+        if cursor is None:
+            raise SessionError("cursor_expired")
+        seq = cursor[0]
+    # 文本按回复提交，语音转录和播报在输入落账时已有 committed 回执。
+    # 只临时关联键，按持久事件序号续读；迟到的回复不会落在已读游标之前。
+    rows = connection.execute(
+        """
+        WITH committed AS MATERIALIZED (
+            SELECT key, json_extract(body,'$.turn_id') AS turn_id,
+                   CASE json_extract(body,'$.engine') WHEN 'voice' THEN 'input_committed'
+                       ELSE 'turn_committed' END AS kind
+            FROM records WHERE namespace='turns'
+              AND json_extract(body,'$.receipt.state')='committed'
+        )
+        SELECT e.event_id, r.body FROM events e
+        CROSS JOIN committed c ON c.turn_id=json_extract(e.body,'$.turn_id')
+                              AND c.kind=json_extract(e.body,'$.kind')
+        CROSS JOIN records r ON r.namespace='turns' AND r.key=c.key
+        WHERE e.seq>? ORDER BY e.seq LIMIT ?
+        """,
+        (seq, limit + 1),
+    ).fetchall()
+    return {
+        "turns": [history_turn(json.loads(r[1])) for r in rows[:limit]],
+        "next": rows[limit - 1][0] if len(rows) > limit else None,
+    }
+
+
+def read_session_turns(
+    host: OrchestrationHost,
+    session_id: str,
+    *,
+    after: str | None,
+    limit: int,
+) -> dict[str, Any]:
+    if not isinstance(session_id, str) or re.fullmatch(r"[A-Za-z0-9_-]{1,128}", session_id) is None:
+        raise SessionError("not_found_or_forbidden")
+    path = host.root.resolve() / "sessions" / session_id / "session.sqlite3"
+    if path.resolve() != path:
+        raise SessionError("not_found_or_forbidden")
+    try:
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as connection:
+            connection.execute("BEGIN")
+            stored = connection.execute(
+                "SELECT body FROM records WHERE namespace='meta' AND key='identity'"
+            ).fetchone()
+            identity = {"tenant_id": host.tenant_id, "principal_id": host.principal.principal_id}
+            if stored is None or json.loads(stored[0]) != identity:
+                raise SessionError("not_found_or_forbidden")
+            return _read_turn_page(connection, after=after, limit=limit)
+    except sqlite3.DatabaseError:
+        raise SessionError("not_found_or_forbidden") from None
 
 
 async def observed_thread_call(

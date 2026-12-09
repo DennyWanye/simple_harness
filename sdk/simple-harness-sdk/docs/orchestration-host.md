@@ -256,8 +256,11 @@ async def run(root, principal, model, tools, render, last_seen=0):
 | `session.tasks()` / `session.task(task_id)` | 本会话关联任务与权威快照；不调用模型，额度耗尽仍可读 |
 | `session.cancel_task(task_id)` | 接受 mission 号或 delegation 号；创建中先记录取消意图，恢复创建后继续取消；终态不倒改 |
 | `session.inbox()` / `session.ack(event_id)` | 查看结果；只有已认证的人能确认收到，模型没有 ack 命令 |
-| `session.history(limit=50)` / `session.budget()` | 已提交对话及预算引用；会话账不再结算一遍费用 |
+| `session.history(limit=50)` / `session.budget()` | 最近最多 50 个已提交回合及预算引用 |
+| `session.turns(*, after=None, limit=100)` / `host.session_turns(session_id, *, after=None, limit=100)` | 按提交顺序分页读取已提交回合。Host 可在 Session 关闭后凭原租户与主体读取 |
 | `await session.close()` | 关闭文字引擎和驱动，保留任务、会话与结果；重开后继续 |
+
+补档从 `after=None` 开始。每页的 `turns` 使用与 `history()` 相同的字段：`turn_id`、`input`、`text`，语音回合还可带 `tool_calls` 和 `playback`。将返回的 `next` 原样传给下一页，直到它为 `None`。每页允许 1～500 条。游标跟随持久化的提交顺序，重开同一会话后可以续读，翻页期间新提交的回合也可出现在后续页。快速聊天的 `host.chat_history()` 继续读取其独立台账。
 
 会话只用新池 `…-chat-v3-c2-<配置哈希>`，执行库在 `sessions/<session_id>/chat/`。
 旧 `chat()` 的 v1 编号、提示词、工具名单与行为保留。`SessionPolicy` 默认每回合 16 次模型调用、
@@ -374,9 +377,16 @@ capabilities = parent.capabilities()
 
 ## 运行审计
 
-手机收到一条用户请求后，可以用 SDK 的用户回合号查看这条请求引起的工作。一个 Agent 或 Run 可以连续处理多个回合。用 `AuditScope("turn", turn_id)` 打开某次请求，用 `AuditScope("mission", mission_id)` 查看某个获准访问的委派任务，用 `AuditScope("run", run_id)` 查看可达的具体运行。一个逻辑调用可以有多次物理尝试，例如主模型返回 503 后改走备用模型。统计实际出站次数时，数 `physical_attempt` 中 `visibility == "wire"` 的节点。第三方 provider 若只暴露 SDK 交接，则可见性为 `sdk_boundary`。
+手机收到一条用户请求后，可以用 SDK 的用户回合号查看这条请求引起的工作。一个 Agent 或 Run 可以连续处理多个回合。用 `AuditScope("turn", turn_id)` 打开某次请求，用 `AuditScope("mission", mission_id)` 查看获准访问的任务，用 `AuditScope("run", run_id)` 查看可达的具体运行。一个逻辑调用可以有多次物理尝试，例如主模型返回 503 后改走备用模型。统计实际出站次数时，数 `physical_attempt` 中 `visibility == "wire"` 的节点。第三方 provider 若只暴露 SDK 交接，则可见性为 `sdk_boundary`。
 
 正在交互时使用 `session.audit`。查看历史时，在已认证的 Host 上调用同步方法 `host.audit(session_id=...)` 即可。它以只读方式打开已有账本，查看历史不会触发 Session 恢复、调用模型、派发工具或启动事件泵。reader 绑定数据根代次、宿主所有者、租户、主体和会话。引用的权限来自当前 scope 的可达关系。其他会话、其他数据根或凭空构造的引用不能用于取正文。独立聊天使用创建回执核对原租户与主体。无 Agent 的独立 Run 还须位于 Host 装配的 profile 执行库中，以部署激活回执及其 SHA-256 核验租户和 profile，再核对执行会话与用户。
+
+从“开始任务”入口直接拿到 Mission 号时，用 `host.audit()`。这个 reader 的 `manifest.session_id` 为 `None`，支持以下两种 scope。
+
+- **Mission** 从当前数据根的任务库读取。与 `host.events(mission_id)` 一样，直接创建和会话委派的任务都可按 Mission 号查询。审计正文还要求任务的租户、创建事务中第 1 版需求的 `authority_subject` 同时匹配当前 Host。原 Session reader 继续按本会话的委派及路由限定可达任务。
+- **独立 SDK Run** 从 Host 已装配的 profile 执行库读取。部署激活回执须证明 profile 和租户，Run 关联的执行会话须属于当前主体，且该 Run 没有 Base Agent 绑定。会话 Agent 的 Run 仍由对应会话 reader 按已授权回合读取。
+
+两者沿用同一分页、正文签名和 JSONL 契约。Host 级 reader 收到 `turn` scope、未知编号或无法证明归属的对象时返回 `not_found_or_forbidden`。正文引用只在签发它的 reader 权限域和 scope 中有效。
 
 ### 分页、正文与缺口
 
@@ -437,7 +447,7 @@ capabilities = parent.capabilities()
 
 ### 存储份数与脱敏边界
 
-SDK 在原业务库中保存关联。请求信封记录有序消息引用；同一权限域、类型和编码下，相同内容共享一个对象，消息重复出现时保留各个引用位置。执行原值和公开投影字节相同可复用，脱敏改变字节时各自保存。成功封口后，逻辑记录与对应物理尝试共用公开回复和公开思考；中断时读已确认的流分段。分页快照只保留成员定位和来源元数据。同一宿主的同一会话复用 reader。读取大对象时，reader 短期保留已脱敏字节，按引用和偏移切片。每个 reader 最多保留 128 个对象、合计 16 MiB，单个超出 16 MiB 的对象独占缓存。来源发生变化时重新验证可达性和相关内容。调用方写 JSONL 时才会额外产生一份导出文件。
+SDK 在原业务库中保存关联。请求信封记录有序消息引用；同一权限域、类型和编码下，相同内容共享一个对象，消息重复出现时保留各个引用位置。执行原值和公开投影字节相同可复用，脱敏改变字节时各自保存。成功封口后，逻辑记录与对应物理尝试共用公开回复和公开思考；中断时读已确认的流分段。分页快照只保留成员定位和来源元数据。同一宿主的同一会话复用 reader。读取大对象时，reader 短期保留已脱敏字节，按引用和偏移切片。每个 reader 最多保留 128 个对象、合计 16 MiB，单个超过 16 MiB 的对象跳过缓存，分块读取时重新渲染并校验。来源发生变化时重新验证可达性和相关内容。调用方写 JSONL 时才会额外产生一份导出文件。
 
 公开对象是请求、回复、思考、工具参数或结果、错误、人工输入等的审计投影。工具执行可以使用原参数。重放使用的 `private_continuation` 和效果私有原值留在执行边界。导出时还对既有业务字段和扩展值应用脱敏，引用标记 `redaction_rules` 说明已应用的规则。源码等自由文本中的认证值只遮盖到可识别的结束边界，后续代码仍可读取。敏感表达式缺少可识别的终点时，引用的 `completeness` 为 `truncated`，`reason` 为 `ambiguous_sensitive_tail`。认证头不参与采集。有意保留的公开思考、工具输出及人工输入仍可能涉及用户资料，接入端按已认证用户的访问权限提供下载。
 
@@ -458,9 +468,23 @@ async def send_from_phone(session, phone_request_id, text):
     }
 
 
+def start_task_from_phone(host, phone_request_id, goal, success_criteria):
+    receipt = host.create_mission({
+        "goal": goal,
+        "success_criteria": success_criteria,
+        "idempotency_key": phone_request_id,
+    })
+    return {"phone_request_id": phone_request_id, "mission_id": receipt["mission_id"]}
+
+
+def request_audit(host, record):
+    if "session_id" in record:
+        return host.audit(session_id=record["session_id"]), AuditScope("turn", record["turn_id"])
+    return host.audit(), AuditScope("mission", record["mission_id"])
+
+
 def request_history(host, request_record):
-    reader = host.audit(session_id=request_record["session_id"])
-    scope = AuditScope("turn", request_record["turn_id"])
+    reader, scope = request_audit(host, request_record)
     page = reader.page(scope, limit=100)
     nodes = list(page.nodes)
     while page.next_cursor is not None:
@@ -470,8 +494,7 @@ def request_history(host, request_record):
 
 
 def export_request(host, request_record, path):
-    reader = host.audit(session_id=request_record["session_id"])
-    scope = AuditScope("turn", request_record["turn_id"])
+    reader, scope = request_audit(host, request_record)
     with open(path, "wb") as destination:
         destination.writelines(reader.jsonl(scope))
     with open(path, "rb") as received:

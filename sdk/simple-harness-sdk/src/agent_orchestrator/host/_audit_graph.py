@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""从经过身份核验的 Session 账定位原始行，关系只由提交时保留的编号决定。"""
+"""从经过身份核验的任务、执行或 Session 账定位原始行，关系只由提交时保留的编号决定。"""
 
 from __future__ import annotations
 
@@ -693,7 +693,7 @@ def _profile_owner(db: sqlite3.Connection, profile: str, tenant: str) -> bool:
     return bool(rows)
 
 
-def _run(g: Graph, sid: str, run: str, db: sqlite3.Connection | None) -> None:
+def _run(g: Graph, sid: str | None, run: str, db: sqlite3.Connection | None) -> None:
     targets: dict[str, set[tuple[str, str, str]]] = {}
     candidates = (
         [
@@ -707,8 +707,9 @@ def _run(g: Graph, sid: str, run: str, db: sqlite3.Connection | None) -> None:
         if db is not None
         else []
     )
-    candidates.extend((r, "chat") for r in _standalone_bindings(g, sid))
-    for mid in _missions(g, sid) if db is not None else ():
+    if sid is not None:
+        candidates.extend((r, "chat") for r in _standalone_bindings(g, sid))
+    for mid in _missions(g, sid) if db is not None and sid is not None else ():
         candidates.extend(
             (row, "")
             for row in g.db(g.task_store).execute(
@@ -742,9 +743,9 @@ def _run(g: Graph, sid: str, run: str, db: sqlite3.Connection | None) -> None:
             independent = edb.execute(
                 "SELECT 1 FROM runs r JOIN execution_sessions s "
                 "ON s.session_id=r.execution_session_id "
-                "WHERE r.run_id=? AND s.session_id=? AND s.user_id=? "
+                "WHERE r.run_id=? AND (? IS NULL OR s.session_id=?) AND s.user_id=? "
                 "AND NOT EXISTS(SELECT 1 FROM base_agent_bindings_v1 b WHERE b.run_id=r.run_id)",
-                (run, sid, g.host.principal.principal_id),
+                (run, sid, sid, g.host.principal.principal_id),
             ).fetchone()
             if independent is not None and _profile_owner(edb, profile, g.host.tenant_id):
                 targets.setdefault(source, set())
@@ -753,13 +754,12 @@ def _run(g: Graph, sid: str, run: str, db: sqlite3.Connection | None) -> None:
     if len(targets) != 1:
         raise SessionError("not_found_or_forbidden")
     store, turns = targets.popitem()
-    execution_run(
-        g, store, run, None, {"session_id": sid, "run_id": run}, authorized_turns=sorted(turns)
-    )
+    ids = {"session_id": sid} if sid is not None else {}
+    execution_run(g, store, run, None, ids, authorized_turns=sorted(turns))
 
 
-def build_graph(g: Graph) -> None:
-    sid, scope = g.session_id, g.scope
+def _session_graph(g: Graph, sid: str) -> None:
+    scope = g.scope
     exists = (g.root / _store_id(sid)).is_file()
     session_db = _session(g, sid) if exists else None
     if scope.kind == "turn":
@@ -791,5 +791,31 @@ def build_graph(g: Graph) -> None:
         _run(g, sid, scope.id, session_db)
     else:
         raise SessionError("not_found_or_forbidden")
-    visible = {member.key[1] for member in g.members.values()} | {_store_id(sid)}
+
+
+def build_graph(g: Graph) -> None:
+    sid, scope = g.session_id, g.scope
+    if sid is not None:
+        _session_graph(g, sid)
+    elif scope.kind == "mission":
+        # 创建事务冻结 revision 1 的授权主体；后续改要求或同租户查询均不改变创建归属。
+        owned = (
+            g.db(g.task_store)
+            .execute(
+                "SELECT 1 FROM missions m JOIN requirements_revisions r USING(mission_id) "
+                "WHERE m.mission_id=? AND m.tenant_id=? AND r.revision=1 AND r.authority_subject=?",
+                (scope.id, g.host.tenant_id, g.host.principal.principal_id),
+            )
+            .fetchone()
+        )
+        if owned is None:
+            raise SessionError("not_found_or_forbidden")
+        mission(g, scope.id, None, {})
+    elif scope.kind == "run":
+        _run(g, None, scope.id, None)
+    else:
+        raise SessionError("not_found_or_forbidden")
+    visible = {member.key[1] for member in g.members.values()}
+    if sid is not None:
+        visible.add(_store_id(sid))
     g.highwaters = {store: marks for store, marks in g.highwaters.items() if store in visible}

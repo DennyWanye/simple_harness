@@ -211,6 +211,85 @@ def make_session(tmp_path):
     return host, Session(host, session_id="s")
 
 
+def test_committed_turn_pages_include_voice_and_resume_after_reopen(tmp_path):
+    from test_chat import _open
+
+    from agent_orchestrator.host.realtime_bridge import VoiceBinding, VoiceProfile
+
+    async def case():
+        host = await _open(tmp_path, chat=_chat_script(["first reply"]))
+        try:
+            session = await host.open_session("pages")
+            first = await session.send("first input", key="first")
+            assert first["state"] == "committed"
+            expected = [
+                {"turn_id": first["turn_id"], "input": "first input", "text": first["text"]}
+            ]
+            delayed = session._commit_input("earlier input", "delayed")
+            for index in range(123):
+                key = f"key-{index}"
+                row = session._commit_input(f"input {index}", key)
+                state = "failed" if index == 71 else "committed"
+                reply = {"state": state, "text": f"reply {index}"}
+                with session._store.transaction():
+                    session._store.put("turns", key, {**row, "receipt": reply})
+                    session._store.event(
+                        "error" if state == "failed" else "turn_committed",
+                        key=f"reply:{row['turn_id']}",
+                        turn_id=row["turn_id"],
+                        payload=reply,
+                    )
+                if state == "committed":
+                    expected.append(
+                        {"turn_id": row["turn_id"], "input": row["input"], "text": reply["text"]}
+                    )
+            page = session.turns()
+            assert page["turns"] == expected[:100] and page["next"]
+            continuation = session.turns(after=page["next"], limit=17)
+            assert continuation["turns"] == expected[100:117]
+
+            voice = VoiceBinding(
+                session, SimpleNamespace(played_audio_ms=lambda: 0), VoiceProfile(lambda _: None)
+            )
+            voice_key = voice._commit_transcript("item-1", "voice input")
+            voice._response_turns["response-1"] = voice_key
+            voice._texts["response-1"] = {"part": "voice reply"}
+            voice._commit_reply("response-1", "completed")
+            voice_id = session.history(limit=1)[0]["turn_id"]
+            expected.append(
+                {
+                    "turn_id": voice_id,
+                    "input": "voice input",
+                    "text": "voice reply",
+                    "tool_calls": [],
+                }
+            )
+            assert session.history(limit=1000) == expected[-50:]
+            reply = {"state": "committed", "text": "later reply"}
+            with session._store.transaction():
+                session._store.put("turns", "delayed", {**delayed, "receipt": reply})
+                session._store.event(
+                    "turn_committed",
+                    key=f"reply:{delayed['turn_id']}",
+                    turn_id=delayed["turn_id"],
+                    payload=reply,
+                )
+            expected.append(
+                {"turn_id": delayed["turn_id"], "input": delayed["input"], "text": reply["text"]}
+            )
+            await session.close()
+            assert host.session_turns("pages", after=page["next"], limit=17) == continuation
+            session = await host.open_session("pages")
+            assert session.turns() == page
+            last = session.turns(after=continuation["next"], limit=17)
+            assert last["next"] is None
+            assert page["turns"] + continuation["turns"] + last["turns"] == expected
+        finally:
+            await host.close()
+
+    asyncio.run(case())
+
+
 def test_input_replay_conflict_and_principal_binding(tmp_path):
     host, session = make_session(tmp_path)
     one = session._commit_input("hello", "k")
@@ -220,6 +299,35 @@ def test_input_replay_conflict_and_principal_binding(tmp_path):
     host.principal = Principal("other", "Other")
     with pytest.raises(Exception, match="permission_denied"):
         Session(host, session_id="s")
+
+
+def test_turn_pages_recheck_persisted_identity_and_do_not_create_sessions(tmp_path):
+    from test_chat import _open
+
+    from agent_orchestrator.host.session_ledger import SessionError
+
+    async def case():
+        host = await _open(tmp_path, chat=_chat_script(["reply"]))
+        try:
+            session = await host.open_session("mine")
+            assert session.turns() == {"turns": [], "next": None}
+            for sid in ("missing", "../outside"):
+                with pytest.raises(SessionError, match="not_found_or_forbidden"):
+                    host.session_turns(sid)
+            assert not (host.root / "sessions" / "missing").exists()
+            principal = host.principal
+            host.principal = Principal("someone-else")
+            try:
+                with pytest.raises(SessionError, match="not_found_or_forbidden"):
+                    host.session_turns("mine")
+                with pytest.raises(SessionError, match="not_found_or_forbidden"):
+                    session.turns()
+            finally:
+                host.principal = principal
+        finally:
+            await host.close()
+
+    asyncio.run(case())
 
 
 def test_missing_key_cannot_replay_the_literal_none_key(tmp_path):

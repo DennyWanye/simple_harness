@@ -441,7 +441,7 @@ class OrchestrationHost:
         self._last_watermark: Any = None
         self._driver: asyncio.Task[None] | None = None
         self._sessions: dict[str, Any] = {}
-        self._audit_readers: WeakValueDictionary[str, Reader] = WeakValueDictionary()
+        self._audit_readers: WeakValueDictionary[str | None, Reader] = WeakValueDictionary()
         self._audit_reader_lock = Lock()
         self._last_audit_reader: Reader | None = None
         self._session_open_lock = asyncio.Lock()
@@ -483,11 +483,15 @@ class OrchestrationHost:
             raise HostUnavailable(self.reason or "编排宿主没有启动")
         return self
 
-    def audit(self, *, session_id: str) -> AuditReader:
+    def audit(self, *, session_id: str | None = None) -> AuditReader:
         from ._audit_reader import Reader
 
         with self._audit_reader_lock:
-            reader = self._audit_readers.get(session_id) if isinstance(session_id, str) else None
+            reader = (
+                self._audit_readers.get(session_id)
+                if session_id is None or isinstance(session_id, str)
+                else None
+            )
             if reader is None:
                 reader = Reader(self, session_id)
                 self._audit_readers[session_id] = reader
@@ -1627,6 +1631,15 @@ class OrchestrationHost:
         """台账 ``chat-turns.jsonl`` 里这个会话的回合，最新的在后。"""
 
         return self.chat_service.history(session_id, limit=limit)
+
+    def session_turns(
+        self, session_id: str, *, after: str | None = None, limit: int = 100
+    ) -> dict[str, Any]:
+        """只读枚举统一 Session 的已提交回合，可用于已经关闭的会话。"""
+        from .session_ledger import read_session_turns
+
+        self._require()
+        return read_session_turns(self, session_id, after=after, limit=limit)
 
     def step_actions(self, mission_id: str) -> list[dict[str, Any]]:
         """一个任务里步骤中途提议过的动作（含被拒、已结案），按提出顺序。"""

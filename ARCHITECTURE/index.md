@@ -1,4 +1,6 @@
-最后更新：2026-12-09（`sdk/audit-export`，审计导出单元 5）。
+最后更新：2026-12-09（`sdk/audit-standalone`，审计导出第 6 步工作树源码）。
+
+SDK 工作树新增 Host 级独立任务审计和已提交会话回合的分页枚举。AIPhone 可从创建回执中的 Mission 编号读取调用树；接口、授权与源码验证见 [SDK 编排架构](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)。
 
 SDK 源码现提供运行审计入口。已认证 Host 可以用会话号分页查看历史、读取已确认的公开内容并导出可离线核验的 JSONL。手机接入示例及字段表见[运行审计](../sdk/simple-harness-sdk/docs/orchestration-host.md#运行审计)，本地验证情况见 [SDK 编排架构](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)。
 

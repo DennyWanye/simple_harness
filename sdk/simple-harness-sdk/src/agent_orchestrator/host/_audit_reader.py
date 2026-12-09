@@ -101,8 +101,10 @@ def _unpack(kind: str, token: str, code: str) -> list[Any]:
 
 
 class Reader:
-    def __init__(self, host: OrchestrationHost, session_id: str):
-        if not isinstance(session_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", session_id):
+    def __init__(self, host: OrchestrationHost, session_id: str | None):
+        if session_id is not None and (
+            not isinstance(session_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", session_id)
+        ):
             raise SessionError("invalid_argument")
         self.host = host
         self.session_id = session_id
@@ -128,6 +130,11 @@ class Reader:
             raise SessionError("audit_cursor_expired") from exc
         if (host.tenant_id, host.principal.principal_id, host.principal.kind) != self._identity:
             raise SessionError("not_found_or_forbidden")
+        if self.session_id is None:
+            if scope.kind == "turn":
+                raise SessionError("not_found_or_forbidden")
+            if not host.assurance_root_diagnostic()["execution_allowed"]:
+                raise SessionError("not_found_or_forbidden")
         return (
             os.getpid(),
             generation,
@@ -145,9 +152,11 @@ class Reader:
             try:
                 build_graph(graph)
             except (ValueError, KeyError, TypeError, OSError, OverflowError, sqlite3.Error):
+                if self.session_id is None and not graph.members:
+                    raise SessionError("not_found_or_forbidden") from None
                 visible = {member.key[1] for member in graph.members.values()}
                 graph.highwaters = {k: v for k, v in graph.highwaters.items() if k in visible}
-                graph.gap(self.session_id, "source_unavailable")
+                graph.gap(self.session_id or scope.id, "source_unavailable")
             members = tuple(sorted(graph.members.values(), key=lambda m: m.key))
             snap = Snapshot(
                 scope,
@@ -209,16 +218,15 @@ class Reader:
     def _remember_body(
         self, ref_id: str, data: bytes, deps: FileDependencies, context: bytes
     ) -> None:
+        if len(data) > _MAX_BODY_BYTES:
+            return
         with _LOCK:
             old = self._bodies.pop(ref_id, None)
             if old is not None:
                 self._body_bytes -= len(old[0])
             self._bodies[ref_id] = (data, deps, context)
             self._body_bytes += len(data)
-            # 超大对象独占一项，连续分块仍只渲染一次。
-            while len(self._bodies) > 1 and (
-                self._body_bytes > _MAX_BODY_BYTES or len(self._bodies) > _MAX_BODIES
-            ):
+            while self._body_bytes > _MAX_BODY_BYTES or len(self._bodies) > _MAX_BODIES:
                 _, (discarded, _, _) = self._bodies.popitem(last=False)
                 self._body_bytes -= len(discarded)
 
