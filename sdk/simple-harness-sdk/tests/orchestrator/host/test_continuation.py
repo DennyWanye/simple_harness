@@ -13,10 +13,10 @@ from test_session_async import FakeChat, eventually
 from agent_orchestrator.host import HostSettings, Session
 
 
-async def parent_with_result(root, *, settings=None, policy=None):
+async def parent_with_result(root, *, settings=None, policy=None, session_policy=None):
     host = FakeHost(root)
     host.settings = settings or HostSettings(continuation_merge_window_seconds=0)
-    parent = Session(host, session_id="main", continuation_policy=policy)
+    parent = Session(host, session_id="main", policy=session_policy, continuation_policy=policy)
     parent._chat = FakeChat(parent)
     await parent.create_child("a", command_id="create")
     mission = await parent._delegations.delegate("original", "call", {**SPEC, "child_key": "a"})
@@ -563,8 +563,9 @@ def test_voice_continuation_uses_existing_admission_with_session_budget(tmp_path
         from agent_orchestrator.host import SessionPolicy
 
         settings = HostSettings(continuation_merge_window_seconds=0)
-        _, parent = await parent_with_result(tmp_path, settings=settings)
-        parent.policy = SessionPolicy(max_model_calls=1)
+        _, parent = await parent_with_result(
+            tmp_path, settings=settings, session_policy=SessionPolicy(max_model_calls=1)
+        )
         binding = await parent.attach_voice(
             Audio(), VoiceProfile(client_factory=Client(), playback_poll_seconds=0.005)
         )
@@ -872,7 +873,10 @@ def test_voice_reconnect_after_first_response_exposes_unknown_followup(tmp_path,
     asyncio.run(case())
 
 
-def test_d2_followup_user_sees_summary_on_the_same_main_agent(tmp_path, recovery_owner_identity):
+@pytest.mark.parametrize("mode", ["disabled", "enabled"])
+def test_d2_followup_user_sees_summary_on_the_same_main_agent(
+    tmp_path, recovery_owner_identity, mode
+):
     from test_chat import _chat_script
 
     from agent_orchestrator.host import Principal, SessionPolicy
@@ -892,10 +896,12 @@ def test_d2_followup_user_sees_summary_on_the_same_main_agent(tmp_path, recovery
         parent = await Session.open(
             tmp_path,
             principal=Principal("u", "User"),
-            provider=ScriptedProvider(chat=script),
+            provider=ScriptedProvider(chat=script if mode == "disabled" else None),
+            thinking_provider=ScriptedProvider(chat=script if mode == "enabled" else None),
+            thinking_counter=FixtureWordCounter(),
             counter=FixtureWordCounter(),
             require_acceptance=False,
-            policy=SessionPolicy(poll_seconds=0.01),
+            policy=SessionPolicy(poll_seconds=0.01, thinking=mode),
             settings=HostSettings(
                 continuation_merge_window_seconds=0.01,
                 tick_active_seconds=0.01,
@@ -905,6 +911,9 @@ def test_d2_followup_user_sees_summary_on_the_same_main_agent(tmp_path, recovery
         try:
             await parent.send("请建立工作会话并写一份报告", key="report", wait=False)
             await eventually(lambda: len(parent.history()) == 2, seconds=60)
+            [summary] = [q for q in parent.queued_inputs() if q["source"] == "continuation"]
+            turn = parent._store.get("turns", summary["idempotency_key"])
+            assert turn["receipt"]["thinking"] == mode
             n = len(script.asked)
             reply = await parent.send("刚才那份报告结论是什么", key="followup")
             assert reply["state"] == "committed"

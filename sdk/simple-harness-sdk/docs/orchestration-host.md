@@ -249,7 +249,7 @@ async def run(root, principal, model, tools, render, last_seen=0):
 | 接口 | 返回与行为 |
 |---|---|
 | `await Session.open(root, principal, model, tools=(), connectors=(), policy=SessionPolicy(), session_id="default", **host_options)` | 打开或恢复；当事人与租户绑定在持久台账中 |
-| `await session.send(text, idempotency_key=...)` | 回执含 `turn_id/state/text/tool_calls/usage`，`engine_turn_id` 是底层聊天回合号；也可写 `key=`，同一键与相同输入原样回放 |
+| `await session.send(text, idempotency_key=...)` | 回执含 `turn_id/state/text/tool_calls/usage/thinking`，`engine_turn_id` 是底层聊天回合号；也可写 `key=`，同一键与相同输入原样回放 |
 | `session.events(after=0)` | 持续异步迭代；补读持久事件并接收当前正文片段 |
 | `session.respond(request_id, decision, version, **fields)` | 同步回答；规划问题可给 `answer/nonce/attach_as_source`，审批/复核可给 `reason/note/nonce`，裁定 `arbitrate` 可给 `ruling/basis/nonce`；仍校验本会话、版本、过期和请求状态 |
 | `await session.interrupt()` | 只停正在回答的文字回合，任务继续 |
@@ -263,8 +263,27 @@ async def run(root, principal, model, tools, render, last_seen=0):
 补档从 `after=None` 开始。每页的 `turns` 使用与 `history()` 相同的字段：`turn_id`、`input`、`text`，语音回合还可带 `tool_calls` 和 `playback`。将返回的 `next` 原样传给下一页，直到它为 `None`。每页允许 1～500 条。游标跟随持久化的提交顺序，重开同一会话后可以续读，翻页期间新提交的回合也可出现在后续页。快速聊天的 `host.chat_history()` 继续读取其独立台账。
 
 会话只用新池 `…-chat-v3-c2-<配置哈希>`，执行库在 `sessions/<session_id>/chat/`。
-旧 `chat()` 的 v1 编号、提示词、工具名单与行为保留。`SessionPolicy` 默认每回合 16 次模型调用、
-32 次工具调用、180 秒；会话账本只冻结版本与策略；每个 Agent 的允许工具名在创建时冻结，改策略请使用新会话号。
+独立的 `host.chat()` 使用普通模型和 v1 聊天池。Session 的每个 Agent 在创建时冻结允许的工具名。
+
+`SessionPolicy.thinking` 默认是 `"disabled"`，也可设为 `"enabled"`。例如：
+
+```python
+from agent_orchestrator.host import SessionPolicy
+
+policy = SessionPolicy(thinking="enabled")
+session = await host.open_session("main-e0002", policy=policy)
+```
+
+文字聊天执行者随 Session 策略冻结。要切换模式，等当前段空闲后以新会话号开下一段；
+重开已有的段要传原策略，同号改模式会得到 `session_config_frozen`。子会话继承父会话策略。
+后台结果经文字队列续办时与用户输入共用执行者，两者使用同一思考模式。语音绑定继续使用 realtime；
+已提交的转写、回复与播报经会话历史进入下一次文字输入。
+
+默认每回合最多 16 次模型调用、32 次工具调用，整个回合限时 180 秒。
+需要更长时间时，在建段时设置 `SessionPolicy(thinking="enabled", turn_seconds=300)`。
+内置 DeepSeek 思考线路的请求超时为 900 秒，执行器仍会按本回合剩余时间打断请求。
+思考和正文共享 32,768 token 起步额度。Host 的 `fallback_model` 只包装普通 provider；
+思考线路失败会按原错误结算。
 
 模型可见 `delegate_task`、`task_status`、`task_cancel`，以及原生执行层已有的
 `session_history_read/search` 和宿主只读 `DomainTool`。委派属于 SDK 控制命令，不能注册成
@@ -369,11 +388,11 @@ capabilities = parent.capabilities()
 `child_session_id`；父账本 `requests` 也登记一行。人在父会话 `respond(request_id, decision, version)`
 即可，不必找到工作会话；子会话先补读、父后镜像（中间崩溃）也不漏。能力名 `child_request_mirroring`。
 
-`capabilities()` 本地返回协议版本 2、配置版本 3、根/子角色、能力列表和策略限制，
-不调用模型或查询任务。返回键：`owner_generation / catalog_version / protocol_version / session_config_version / role / capabilities / limits / unsupported`；`limits` 里是 `max_depth / delegations_in_flight_per_session / policy`（策略公开字段），动作工具是 `capabilities` 列表里的 `action_tools` 一项，没有单独顶层键。`unsupported` 只有 `steer_running_mission`；Goal、自动汇总、授权回调、取消范围、恢复报告、归档见后文各节。
-旧版本状态库返回 `incompatible_store_version`，同版本策略或工具目录冲突仍返回
+`capabilities()` 本地返回协议版本 3、配置版本 5、根/子角色、能力列表和策略限制，
+不调用模型或查询任务。返回键：`owner_generation / catalog_version / protocol_version / session_config_version / chat_thinking / role / capabilities / limits / unsupported`；`limits` 里是 `max_depth / delegations_in_flight_per_session / policy`（策略公开字段），动作工具是 `capabilities` 列表里的 `action_tools` 一项，没有单独顶层键。`unsupported` 只有 `steer_running_mission`；Goal、自动汇总、授权回调、取消范围、恢复报告、归档见后文各节。
+旧版本状态库返回 `incompatible_store_version`，同版本冻结策略冲突返回
 `session_config_frozen`；公开错误 `SessionError.public()` 含 `code/retryable/safe_message`。
-本阶段不迁移旧数据，请使用新数据根。
+会话配置 v5 将思考模式纳入公开策略与 profile 摘要。已有 v4 会话请使用新数据根。
 
 ## 运行审计
 
@@ -452,6 +471,19 @@ SDK 在原业务库中保存关联。请求信封记录有序消息引用；同�
 公开对象是请求、回复、思考、工具参数或结果、错误、人工输入等的审计投影。工具执行可以使用原参数。重放使用的 `private_continuation` 和效果私有原值留在执行边界。导出时还对既有业务字段和扩展值应用脱敏，引用标记 `redaction_rules` 说明已应用的规则。源码等自由文本中的认证值只遮盖到可识别的结束边界，后续代码仍可读取。敏感表达式缺少可识别的终点时，引用的 `completeness` 为 `truncated`，`reason` 为 `ambiguous_sensitive_tail`。认证头不参与采集。有意保留的公开思考、工具输出及人工输入仍可能涉及用户资料，接入端按已认证用户的访问权限提供下载。
 
 ### AIPhone 接入示例
+
+手机展示开关前读取 `host.status()["chat"]["thinking"]` 的 `available` 和 `reason`。
+缺少思考 provider 或配套计数器时，打开 enabled 会话会返回 `chat_unavailable`，原因是
+`chat_thinking_unavailable`，不会发出模型请求。切换时将选择写入下一段的 `SessionPolicy`；
+服务端可把 `session.capabilities()["chat_thinking"]` 的 `mode / available / reason` 回传给 App。
+`send(wait=False)` 的受理回执带该段的 `thinking`，最终文字回执也记录这个字段。
+
+用下例的 `request_audit` 按回合取 reader 和 scope，翻页找到 `kind="physical_attempt"`、
+`facts.visibility="wire"` 的节点。用 `reader.content` 读取该节点的 `wire_request` 引用并解析 JSON，
+核对 `thinking.type` 和 `max_tokens`。开启时第一轮应为 `enabled` 和 `32768`；工具续答的请求
+在 assistant 工具消息上回放 `reasoning_content`。每次尝试的 `facts.reasoning_blocks` 给出格式与完整性，
+公开的完整文本块为 `text / complete`，正文从 `reasoning` 引用读取。回合超时后，按部分完成的
+物理尝试找到其 `stream_part` 子节点，在已确认偏移范围内仍可读取 `reasoning` 分段。
 
 `orchestration_runtime` 只保留手机请求号、SDK 会话号及用户回合号，以及确有跨界关联需要的 Run、invocation、call、Mission 编号。首字到达手机的延迟、设备操作、语音输入输出是手机独有的观测，可以继续保存在手机侧。下面的函数返回手机需要保存的关联，调用方可以将它写入现有请求记录。
 
@@ -1230,7 +1262,7 @@ SDK 没有推送。定时调 `events(mission_id, after_seq=上次的 through_seq
 ## 异步受理与自动汇总
 
 `await session.send(text, key="稳定输入键", wait=False)` 在输入及 `input_accepted` 已持久保存后
-返回 `{"status": "accepted", "input_id": ..., "turn_id": ...}`，后台执行与调用者的等待寿命分离。
+返回 `{"status": "accepted", "input_id": ..., "turn_id": ..., "thinking": ...}`，后台执行与调用者的等待寿命分离。
 默认 `wait=True` 仍等待最终回执。同键同文重放不再产生回合，同键异文返回
 `idempotency_conflict`。`session.queued_inputs()` 可查询 `queued / running / done / failed`、
 最终 `turn_id`；`events()` 继续提供 `input_queued / turn_committed`。同一会话串行，主会话及各子会话
@@ -1306,7 +1338,7 @@ Goal 已关或改版 → **撤回控制动作**，这回合退成只读汇总，
 后到回执不降低已知用量。连续续办轮次与用量均持久保存；用户新输入重置连续轮次，重开不重置。额度用尽产生 `continuation_budget_exhausted` 并保留结果等待；队列为空不调用模型。
 能力发现有 `async_accept / queued_input_execution / continuation`，以及三项各自的名字
 `continuation_reevaluation`（暂缓后重评）、`continuation_controls`（授权内续办）、`goal_acceptance_records`（目标验收记录）；
-`protocol_version=3`、`session_config_version=4`。Goal 与宿主授权回调见下一节；仍不支持修改在跑 Mission（`steer_running_mission`）。
+`protocol_version=3`、`session_config_version=5`。Goal 与宿主授权回调见下一节；仍不支持修改在跑 Mission（`steer_running_mission`）。
 
 存在未完成文字回合或排队输入时，新输入统一持久排在后面，由会话后台依次恢复执行。
 语音绑定期间排队输入不执行：已批准的动作跟进与子会话指令要等语音断开（`_next_input` 让语音先拿着回合），断开后按受理顺序继续。

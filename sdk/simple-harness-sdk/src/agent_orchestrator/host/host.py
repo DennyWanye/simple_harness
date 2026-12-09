@@ -108,6 +108,7 @@ from .provider import (
     upper_bound_counter,
 )
 from .script_runner import SandboxScriptRunner
+from .session_chat import chat_thinking_status
 from .settings import NO_COUNTER_REASON, HostSettings, ModelConfig, SandboxOptions
 from .tokenizer import ensure_deepseek_tokenizer, tokenizer_matches
 
@@ -410,6 +411,7 @@ class OrchestrationHost:
         self._profile_model: str | None = None
         #: 任务池在用的认证计数器实例（聊天池必须用同一个：上界计数器的 meter_factory 只认自己）
         self._pool_counter: Any = None
+        self._thinking_pool_counter: Any = None
         self.thinking_provider: Any = None
         self.config: Any = None
         self.policy: Any = None  # DeploymentPolicy
@@ -732,6 +734,9 @@ class OrchestrationHost:
         self.config = replace(self.config, shared_provider_admission=self._provider_admission)
         counter, thinking_counter = self._counters()
         self._pool_counter = counter
+        self._thinking_pool_counter = (
+            thinking_counter if self.thinking_provider is not None else None
+        )
         meter_factory = (
             counter.meter_factory
             if counter is not None and hasattr(counter, "meter_factory")
@@ -746,7 +751,7 @@ class OrchestrationHost:
             counter=counter,
             provider_kind=self._provider_kind or ("env" if self.model is not None else "fixtures"),
             thinking_provider=self.thinking_provider,
-            thinking_counter=thinking_counter,
+            thinking_counter=self._thinking_pool_counter,
         )
         if not self.runtime_options["profiles"]:
             raise HostUnavailable(self._no_pool_reason())
@@ -994,6 +999,7 @@ class OrchestrationHost:
             self.on_rebuilt()
 
     async def _close_runtime(self) -> None:
+        self._thinking_pool_counter = None
         orchestrator, self.orchestrator = self.orchestrator, None
         self.control = None
         self.deployment.bind(None, None)
@@ -2126,7 +2132,7 @@ class OrchestrationHost:
                 "max_attempts": self.settings.default_mission_max_attempts,
             },
             "global_budget": self.global_budget_status(),
-            "chat": self.chat_service.status(),
+            "chat": {**self.chat_service.status(), "thinking": chat_thinking_status(self)},
             "owner": self.owner,
         }
 

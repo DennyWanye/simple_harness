@@ -35,7 +35,7 @@ def test_capabilities_name_the_three_new_abilities_and_bump_versions(tmp_path):
         "continuation_reevaluation",
         "goal_acceptance_records",
     } <= set(caps["capabilities"])
-    assert caps["protocol_version"] == 3 and caps["session_config_version"] == 4
+    assert caps["protocol_version"] == 3 and caps["session_config_version"] == 5
 
 
 def test_hold_then_trusted_reevaluation_consumes_the_result_exactly_once(tmp_path):

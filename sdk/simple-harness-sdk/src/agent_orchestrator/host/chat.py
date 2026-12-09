@@ -118,14 +118,20 @@ class ChatService:
     def available(self) -> bool:
         return self._assembled is not None
 
+    def _model_pair(self) -> tuple[Any, Any, int] | None:
+        host = self._host
+        # 复用任务池的计数器；上界计数器只接受认证过的那个实例。
+        if host._pool_counter is None or host.provider is None or host.native is None:
+            self.reason = "没有认证计数器或模型提供方"
+            return None
+        return host.provider, host._pool_counter, 8192
+
     async def open(self) -> None:
         host = self._host
-        # 与任务池同一个计数器实例：上界计数器的 meter_factory 只认自己，另建一个就起不来
-        # （2026-10-21 Sol 真实模型局发现）
-        counter = host._pool_counter
-        if counter is None or host.provider is None or host.native is None:
-            self.reason = "没有认证计数器或模型提供方"
+        pair = self._model_pair()
+        if pair is None:
             return
+        provider, counter, default_output = pair
         tokens = int(host.settings.context_input_tokens)
         profile_id = native_profile_id(
             tokens, model=getattr(counter, "profile_slug", None), chat=True
@@ -145,12 +151,12 @@ class ChatService:
             raise RuntimeError(f"上下文执行库配置不一致：{profile_id}")
         profile = RuntimeProfile(
             profile_id,
-            calibrated(host.provider, counter),
+            calibrated(provider, counter),
             config.model,
             provider_kind=host._provider_kind or ("env" if host.model is not None else "fixtures"),
             context_policy=policy,
             tokenizer=counter,
-            default_max_output_tokens=8192,
+            default_max_output_tokens=default_output,
             max_output_tokens_ceiling=NATIVE_OUTPUT_TOKENS,
             native_plane=self._native_plane(profile_id, tokens, counter),
         )

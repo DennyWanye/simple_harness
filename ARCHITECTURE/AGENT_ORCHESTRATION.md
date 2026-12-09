@@ -1,4 +1,6 @@
-最后更新：2026-12-09（`sdk/audit-standalone`，审计导出第 6 步工作树源码）。
+最后更新：2026-12-09（`sdk/chat-thinking` 工作树源码）。
+
+SDK 会话文字执行者按冻结策略选取普通或思考模型及配套计数器。换段时可以选择另一模式，已创建的子会话和恢复执行者沿用原策略。审计能从物理请求和已确认的思考分段分别核验配置与输出。[SDK 编排架构与验证](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)
 
 SDK 的 Host reader 支持从 Mission 创建回执直接查任务执行和产物，及从已装配执行库查独立 Run。会话补档可用 `host.session_turns(session_id)` 在原身份下续读文本和语音回合。[授权、示例与分页约定](../sdk/simple-harness-sdk/docs/orchestration-host.md#运行审计)
 
