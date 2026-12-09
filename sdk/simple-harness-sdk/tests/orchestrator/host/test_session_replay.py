@@ -4,11 +4,13 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import subprocess
 import sys
 from pathlib import Path
 
+import httpx
 import pytest
 from test_session import SPEC, Crash, make_session
 
@@ -270,7 +272,11 @@ def test_durable_agent_result_is_reused_even_if_agent_was_closed(tmp_path, recov
     ],
 )
 def test_real_process_retry_at_five_boundaries(tmp_path, point):
-    command = [sys.executable, str(Path(__file__).resolve()), str(tmp_path), point]
+    _restart_at(tmp_path, point)
+
+
+def _restart_at(root, point):
+    command = [sys.executable, str(Path(__file__).resolve()), str(root), point]
     first = subprocess.run(command, capture_output=True, text=True, timeout=120)
     assert first.returncode == 77, first.stderr[-3000:]
     resumed = subprocess.run([*command, "resume"], capture_output=True, text=True, timeout=120)
@@ -280,7 +286,6 @@ def test_real_process_retry_at_five_boundaries(tmp_path, point):
 async def process_retry(root, point, resume):
     from agent_orchestrator.host import HostSettings, Principal
     from agent_orchestrator.host.offline import FixtureWordCounter, ScriptedProvider
-    from simple_harness.runtime.react_checkpoint import DurableReactCheckpoint
 
     def chat(request):
         if "task_result" in str(request.messages[-1].content):
@@ -306,17 +311,7 @@ async def process_retry(root, point, resume):
         settings=HostSettings(tick_active_seconds=0.01, tick_idle_seconds=0.01),
     )
     if not resume and point == "tool_result_recorded":
-        original = DurableReactCheckpoint.cas
-
-        def crash_after_tool(self, run_id, lease, expected_version, state, **kwargs):
-            result = original(self, run_id, lease, expected_version, state, **kwargs)
-            if state.tool_result_progress and "delegate_task" in str(
-                state.provider_response_snapshot
-            ):
-                os._exit(77)
-            return result
-
-        DurableReactCheckpoint.cas = crash_after_tool
+        _exit_after_tool("delegate_task")
     session = await Session.open(root, **options)
 
     def crash(name):
@@ -352,14 +347,77 @@ async def process_retry(root, point, resume):
         await session.close()
 
 
-def test_old_configuration_requires_new_data_root(tmp_path):
+def _exit_after_tool(name):
+    from simple_harness.runtime.react_checkpoint import DurableReactCheckpoint
+
+    original = DurableReactCheckpoint.cas
+
+    def crash_after_tool(self, run_id, lease, expected_version, state, **kwargs):
+        result = original(self, run_id, lease, expected_version, state, **kwargs)
+        if state.tool_result_progress and name in str(state.provider_response_snapshot):
+            os._exit(77)
+        return result
+
+    DurableReactCheckpoint.cas = crash_after_tool
+
+
+def test_thinking_tool_checkpoint_reopens_with_original_reasoning(tmp_path):
+    _restart_at(tmp_path, "thinking_tool")
+
+
+async def thinking_process_retry(root, resume):
+    from test_chat import _device_tool
+    from test_session import _wire_options, _wire_response
+
+    from agent_orchestrator.host import SessionPolicy
+
+    def transport(request):
+        body = json.loads(request.content)
+        # 跨进程保留实际请求，幂等重试结束后可数清两端的所有出站。
+        with (root / "requests.jsonl").open("a") as out:
+            out.write(json.dumps(body) + "\n")
+        return _wire_response(tool=not resume)
+
+    if not resume:
+        _exit_after_tool("device_status")
+    seen = []
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
+        session = await Session.open(
+            root,
+            policy=SessionPolicy(thinking="enabled"),
+            tools=[_device_tool(seen)],
+            **_wire_options(client),
+        )
+        try:
+            reply = await session.send("Check the device", key="same")
+            assert reply["state"] == "committed" and reply["thinking"] == "enabled"
+            assert await session.send("Check the device", key="same") == reply
+            assert not seen
+        finally:
+            await session.close()
+    first, second = [
+        json.loads(line) for line in (root / "requests.jsonl").read_text().splitlines()
+    ]
+    for wire in (first, second):
+        assert wire["thinking"] == {"type": "enabled"}
+        assert wire["max_tokens"] == 32768
+    assistant, tool_result = second["messages"][-2:]
+    assert assistant["role"] == "assistant"
+    assert assistant["reasoning_content"] == "fixture thought before lookup"
+    assert tool_result["role"] == "tool" and "battery" in tool_result["content"]
+    assert tool_result["tool_call_id"] == assistant["tool_calls"][0]["id"]
+
+
+@pytest.mark.parametrize("old_version", [1, 4])
+def test_old_configuration_requires_new_data_root(tmp_path, old_version):
     host, session = make_session(tmp_path)
     with session._store.transaction():
         configuration = session._store.get("meta", "configuration")
-        configuration["version"] = 1
+        configuration["version"] = old_version
+        configuration["policy"].pop("thinking", None)
         session._store.put("meta", "configuration", configuration)
     session._store.connection.close()
-    with pytest.raises(Exception, match="incompatible_store_version"):
+    with pytest.raises(Exception, match="incompatible_store_version.*new data root"):
         Session(host, session_id="s")
 
 
@@ -442,4 +500,8 @@ if __name__ == "__main__":
 
     with pytest.MonkeyPatch.context() as patch:
         install_recovery_identity(patch)
-        asyncio.run(process_retry(Path(sys.argv[1]), sys.argv[2], len(sys.argv) > 3))
+        root, point, resume = Path(sys.argv[1]), sys.argv[2], len(sys.argv) > 3
+        if point == "thinking_tool":
+            asyncio.run(thinking_process_retry(root, resume))
+        else:
+            asyncio.run(process_retry(root, point, resume))

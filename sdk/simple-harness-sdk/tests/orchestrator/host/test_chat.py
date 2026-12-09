@@ -107,6 +107,70 @@ def test_plain_question_is_one_model_call_without_tools(tmp_path):
     _run(case())
 
 
+def test_standalone_chat_keeps_plain_wire_request_with_thinking_pair(tmp_path):
+    import hashlib
+    import json
+
+    import httpx
+
+    from simple_harness.providers import OpenAICompatibleProvider, Secret
+
+    requests = []
+    counter = FixtureWordCounter()
+    thinking = _chat_script(["unexpected"])
+
+    def transport(request):
+        requests.append(request.content)
+        return httpx.Response(
+            200,
+            json={
+                "id": "one",
+                "model": "plain",
+                "choices": [
+                    {"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}
+                ],
+                "usage": {"prompt_tokens": 4, "completion_tokens": 1, "total_tokens": 5},
+            },
+        )
+
+    async def case():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
+            host = await OrchestrationHost.open(
+                tmp_path,
+                principal=Principal("u", "User"),
+                provider=OpenAICompatibleProvider(
+                    client,
+                    "https://example.test/v1",
+                    "plain",
+                    Secret("fixture"),
+                    thinking="disabled",
+                ),
+                counter=counter,
+                thinking_provider=ScriptedProvider(chat=thinking),
+                thinking_counter=FixtureWordCounter(),
+                settings=HostSettings(tool_search=False),
+                require_acceptance=False,
+            )
+            try:
+                reply = await host.chat(
+                    {"session_id": "fixed", "text": "Hello", "idempotency_key": "one"}
+                )
+                assert reply["text"] == "ok" and "thinking" not in reply
+                assert host.chat_service._pool().profile.tokenizer is counter
+                assert not thinking.asked
+                [body] = requests
+                assert json.loads(body)["max_tokens"] == 8192
+                # 固定输入在已有普通聊天入口生成的完整 HTTP 请求体。
+                assert (
+                    hashlib.sha256(body).hexdigest()
+                    == "db6d7485ea3b1abe6c3d320712ce5d4703ab684ec089ff2d7d74000e75677a36"
+                )
+            finally:
+                await host.close()
+
+    _run(case())
+
+
 def test_read_only_query_calls_the_registered_tool(tmp_path):
     async def case():
         seen: list[dict[str, Any]] = []

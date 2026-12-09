@@ -58,6 +58,7 @@ async def open_session(
                 parent=parent,
                 continuation_policy=continuation_policy,
             )
+        assert session._chat is not None
         if not session._chat.available:
             try:
                 await session._chat.open()
@@ -71,10 +72,8 @@ async def open_session(
                 )
                 host._sessions[session_id] = session
             except BaseException:
-                await session._chat.close()
-                session._closed = True
-                if host._sessions.get(session_id) is session:
-                    host._sessions.pop(session_id)
+                await session.close()
+                session._store.connection.close()
                 raise
     # 恢复子会话会再次拿宿主锁，因此根会话必须先释放它。
     try:

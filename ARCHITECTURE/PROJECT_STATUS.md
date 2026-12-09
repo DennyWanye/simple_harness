@@ -1,4 +1,6 @@
-最后更新：2026-12-09（SDK opt.235：独立任务审计与回合分页已合并 main 并发版源码；桌面 Host 按用户决定仍钉 opt.233）。
+最后更新：2026-12-09（`sdk/chat-thinking` 工作树源码）。
+
+**SDK 会话文字聊天**　`sdk/chat-thinking` 工作树已验证按 Session 固定思考模式、缺少思考对时拒绝出站、工具回合重启续接和超时分段读取。两组定向回归共 523 项通过，0 失败、0 跳过。当前 SDK 源码版本为 opt.235，桌面 Host 钉版仍为 opt.233。[接口与验证范围](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)
 
 **SDK 运行审计第 6 步**已在工作树验证 Host 直接创建及会话委派 Mission 的导出、无 Agent 的独立 Run、回合分页续读与缓存上限。当前为 opt.234 之后的源码改动，尚未发版。[实现与测试入口](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)
 

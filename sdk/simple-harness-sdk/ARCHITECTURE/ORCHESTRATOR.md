@@ -1,4 +1,16 @@
-最后更新：2026-12-09（`sdk/audit-standalone`，审计导出第 6 步工作树源码）。
+最后更新：2026-12-09（`sdk/chat-thinking` 工作树源码）。
+
+### Session 文字聊天的思考模式
+
+Session 以冻结的 `SessionPolicy.thinking` 选择 provider、配套的认证计数器和起步输出额度，策略摘要进入执行库的 profile_id。默认模式为 `disabled`。选择 `enabled` 时与 Mission 思考池共用 32,768 token 起步常量。Host 仅在思考对齐备时报告可用。子会话继承父策略，恢复继续使用原 profile。配置版本为 5，协议为 3，v4 会话需新数据根。[策略与 AIPhone 接入](../docs/orchestration-host.md#运行审计)
+
+定向测试在 HTTP 边界核对了关闭模式的旧请求字节、开启模式的两轮工具请求和 `reasoning_content` 回放。两个物理尝试的公开思考均可按 `text / complete` 读取。工具结果落盘后强制退出，跨进程恢复和同键重试共计两次出站。停在 SSE 思考分段后的回合按时限失败，reader 仍读到已确认的 7 字节。[请求与审计](../tests/orchestrator/host/test_session.py) · [进程恢复](../tests/orchestrator/host/test_session_replay.py)
+
+用户输入、后台文字续办和随后的追问共用同一 Agent；两种模式都已按续办回执核验。语音转写、回复与播报先进入 Session 账本，后续文字执行者按该 Agent 上次读取的语音历史摘要补入资料。在开启思考的 Session 中绑定和断开测试语音通道后，普通转写及对应答复均进入首个思考模型请求。[后台续办](../tests/orchestrator/host/test_continuation.py) · [语音历史](../tests/orchestrator/host/test_realtime_bridge.py)
+
+2026-12-09 源码验收：任务书 18 个回归文件与受配置和策略影响的 `test_goals.py`、`test_continuation_reevaluation.py`、`test_shared_admission.py`、`test_continuation.py` 合跑 508 项通过。借用 Host 生命周期另跑 `test_host_sessions.py`，通过 15 项。受限 macOS 环境禁止启动 ps，该文件用 pytest 参数 `-o usefixtures=recovery_owner_identity` 读取真实进程身份。两组均为 0 失败、0 跳过。mypy 和格式检查通过，ruff 与 HEAD 相比没有新增诊断。源码部署清单由本地临时 wheel 生成，883 个文件经 reader 验证，正式发布门状态为 `NOT_RUN`。
+
+本地证据目录为仓库根下的 `.local-test-evidence/2026-12-09/session-chat-thinking/`。联合回归 `final-suite.xml` 的 SHA-256 为 `4b057a0d5b8a3839998c32f2541ac8887039aa7deb9a6ab2382aa896857279f3`，借用 Host 回归 `borrowed.xml` 为 `c441607cc0989a619062ac58b8b580ec7acd79c8bb12265597a78528e966e20a`。
 
 ### Host 级审计与会话补档
 

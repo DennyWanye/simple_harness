@@ -10,7 +10,7 @@ from simple_harness.agents import AgentConfig
 from simple_harness.contracts import thaw_json
 
 from ..contracts import Budget
-from ..deployment.native_pools import DeploymentToolAuthorization
+from ..deployment.native_pools import THINKING_DEFAULT_OUTPUT_TOKENS, DeploymentToolAuthorization
 from ..governance.budgets import BudgetExhausted
 from ..orchestrator.budget_accounts import global_account_id
 from ..runtime.control_commands import ControlCommand
@@ -155,6 +155,11 @@ COMMAND_SCHEMAS = {
 }
 
 
+def chat_thinking_status(host: Any) -> dict[str, Any]:
+    available = getattr(host, "_thinking_pool_counter", None) is not None
+    return {"available": available, "reason": None if available else "chat_thinking_unavailable"}
+
+
 class _SessionHost:
     def __init__(self, session: Any) -> None:
         self.session = session
@@ -183,6 +188,16 @@ class SessionChatService(ChatService):
         super().__init__(_SessionHost(session))
         self.root = session._store.path.parent / "chat"
         self.ledger_path = session._store.path
+
+    def _model_pair(self) -> tuple[Any, Any, int] | None:
+        if self.session.policy.thinking == "disabled":
+            return super()._model_pair()
+        host = self._host
+        status = chat_thinking_status(host)
+        if not status["available"]:
+            self.reason = status["reason"]
+            return None
+        return host.thinking_provider, host._thinking_pool_counter, THINKING_DEFAULT_OUTPUT_TOKENS
 
     async def _recover_pending_turns(self) -> None:
         pool = self._pool()
@@ -385,6 +400,7 @@ class SessionChatService(ChatService):
         return result
 
     def _append(self, row: Any) -> None:
+        row["thinking"] = self.session.policy.thinking
         # 把冻结错误转换为公开回执可持久化的 JSON。
         with self.session._store.transaction():
             if row.get("error") is not None:

@@ -48,6 +48,7 @@ NATIVE_PROFILE_PREFIX = "deepseek-native-"
 #: 取的；10-09 两局里执行者 9 次把 32,768 全部用来思考、一字正文没写。流式探测一次完整输出 103,000 个
 #: token 正常结束，线路允许。执行层"写满翻倍重试到顶"的路径因此能翻到 131,072。
 NATIVE_OUTPUT_TOKENS = 131_072
+THINKING_DEFAULT_OUTPUT_TOKENS = 32_768
 #: The context sizes this deployment offers, smallest first (the first is the catalogue owner).
 #: 2026-10-10 用户决定加 600K 档并做默认。线路实测：60 万 token 输入答对；64 万～91 万 token 输入都被
 #: 接受但模型看不到末尾（四次都答同一个错数，直连上游也一样，且不报错）。原生面每次请求只扣当次的
@@ -541,7 +542,7 @@ def pool_options(
                 thinking_counter,
                 thinking_provider,
                 kind="env",
-                default_output=32768,
+                default_output=THINKING_DEFAULT_OUTPUT_TOKENS,
             )
     options["provider_token_estimators"] = dict(counters)
     return options

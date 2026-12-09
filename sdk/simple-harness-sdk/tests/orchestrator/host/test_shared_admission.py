@@ -218,14 +218,13 @@ def test_closing_session_keeps_host_gate_and_other_pools_usable(tmp_path):
     asyncio.run(run())
 
 
-def test_chat_profile_ids_match_main_before_injection(tmp_path):
-    # Extracted from 169363812: test_session.py and SessionChatService._profile_id.
+def test_shared_admission_preserves_chat_profile_ids(tmp_path):
     async def run():
         host = await open_host(tmp_path, CountingProvider())
         try:
             session = await host.open_session("alpha")
             assert host.chat_service.profile_id == "deepseek-native-600k-chat-v1"
-            assert session._chat.profile_id == "deepseek-native-600k-chat-v3-c2-9f49f4fc1de3"
+            assert session._chat.profile_id == "deepseek-native-600k-chat-v3-c2-38de5c301df4"
         finally:
             await host.close()
 

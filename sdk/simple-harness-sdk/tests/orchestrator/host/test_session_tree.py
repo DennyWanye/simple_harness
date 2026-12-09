@@ -8,7 +8,7 @@ import asyncio
 import pytest
 from test_session import SPEC, FakeHost
 
-from agent_orchestrator.host import Session
+from agent_orchestrator.host import Session, SessionPolicy
 from agent_orchestrator.host.session_ledger import SessionError
 
 
@@ -53,6 +53,43 @@ def test_create_child_is_idempotent_and_refuses_drift_and_depth(tmp_path):
     assert depth.value.code == "invalid_request"
     assert [c["child_key"] for c in parent.children()] == ["photos"]
     assert sum(e["kind"] == "child_created" for e in parent._store.events(0)) == 1
+
+
+def test_created_and_restored_child_inherits_thinking_policy(tmp_path, recovery_owner_identity):
+    from test_chat import _chat_script
+
+    from agent_orchestrator.host import OrchestrationHost, Principal
+    from agent_orchestrator.host.offline import FixtureWordCounter, ScriptedProvider
+
+    async def case():
+        plain, thinking = _chat_script(["ordinary"]), _chat_script(["child answer"])
+        host = await OrchestrationHost.open(
+            tmp_path,
+            principal=Principal("u", "User"),
+            provider=ScriptedProvider(chat=plain),
+            counter=FixtureWordCounter(),
+            thinking_provider=ScriptedProvider(chat=thinking),
+            thinking_counter=FixtureWordCounter(),
+            require_acceptance=False,
+        )
+        try:
+            policy = SessionPolicy(thinking="enabled")
+            parent = await host.open_session("main", policy=policy)
+            with pytest.raises(AttributeError):
+                parent.policy = SessionPolicy()
+            await parent.create_child("work", command_id="create")
+            child = parent.child("work")
+            assert child.policy.thinking == parent.policy.thinking == "enabled"
+            await parent.close()
+            parent = await host.open_session("main", policy=policy)
+            restored = parent.child("work")
+            assert restored.policy.thinking == "enabled"
+            assert (await restored.send("Continue", key="one"))["text"] == "child answer"
+            assert not plain.asked and len(thinking.asked) == 1
+        finally:
+            await host.close()
+
+    run(case())
 
 
 def test_child_cannot_be_opened_as_a_root_and_reopen_restores_relation(tmp_path):
@@ -337,7 +374,7 @@ def test_capabilities_are_local_and_errors_do_not_disclose_details(tmp_path, mon
 
     monkeypatch.setattr(parent._host, "snapshot", fail)
     caps = parent.capabilities()
-    assert caps["session_config_version"] == 4 and caps["role"] == "root"
+    assert caps["session_config_version"] == 5 and caps["role"] == "root"
     assert parent.child("a").capabilities()["role"] == "child"
     assert caps["limits"] == {
         "max_depth": 1,
@@ -370,7 +407,9 @@ def test_identity_and_parent_cannot_be_rebound(tmp_path):
         Session(host, session_id="main")
 
 
-def test_real_host_tree_restores_child_history_and_refuses_root_alias(tmp_path):
+def test_real_host_tree_restores_child_history_and_refuses_root_alias(
+    tmp_path, recovery_owner_identity
+):
     from test_host_sessions import running_host
 
     async def case():
@@ -397,7 +436,7 @@ def test_real_host_tree_restores_child_history_and_refuses_root_alias(tmp_path):
     run(case())
 
 
-def test_real_model_commands_create_queue_query_and_delegate(tmp_path):
+def test_real_model_commands_create_queue_query_and_delegate(tmp_path, recovery_owner_identity):
     from test_host_sessions import running_host
 
     async def case():
@@ -467,7 +506,9 @@ def test_child_id_length_is_bounded(tmp_path):
     assert parent.children() == []
 
 
-def test_concurrent_create_uses_one_handle_and_close_prevents_recover(tmp_path):
+def test_concurrent_create_uses_one_handle_and_close_prevents_recover(
+    tmp_path, recovery_owner_identity
+):
     from test_host_sessions import running_host
 
     async def case():
@@ -489,7 +530,9 @@ def test_concurrent_create_uses_one_handle_and_close_prevents_recover(tmp_path):
     run(case())
 
 
-def test_chat_recovery_sees_child_handles_before_replaying_commands(tmp_path, monkeypatch):
+def test_chat_recovery_sees_child_handles_before_replaying_commands(
+    tmp_path, monkeypatch, recovery_owner_identity
+):
     from test_host_sessions import running_host
 
     from agent_orchestrator.host.session_chat import SessionChatService
@@ -584,7 +627,7 @@ def test_unopened_child_cannot_be_claimed_by_another_principal(tmp_path, monkeyp
     assert reopened.child("a").parent["parent_session_id"] == "main"
 
 
-def test_parent_close_joins_child_open_in_flight(tmp_path, monkeypatch):
+def test_parent_close_joins_child_open_in_flight(tmp_path, monkeypatch, recovery_owner_identity):
     from test_host_sessions import running_host
 
     from agent_orchestrator.host.session import TreeSessionChatService

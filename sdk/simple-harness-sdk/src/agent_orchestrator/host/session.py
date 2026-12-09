@@ -23,7 +23,7 @@ from .goals import Goals
 from .host import OrchestrationHost
 from .inbox import SessionInbox, request_version
 from .recovery_report import build_recovery_report
-from .session_chat import COMMAND_SCHEMAS, RESERVED_TOOLS, SessionChatService
+from .session_chat import COMMAND_SCHEMAS, RESERVED_TOOLS, SessionChatService, chat_thinking_status
 from .session_ledger import (
     SessionError,
     SessionLedger,
@@ -52,8 +52,11 @@ class SessionPolicy:
     max_tool_calls: int = 32
     turn_seconds: float = 180.0
     poll_seconds: float = 0.25
+    thinking: str = "disabled"
 
     def __post_init__(self) -> None:
+        if self.thinking not in ("enabled", "disabled"):
+            raise ValueError("thinking must be enabled or disabled")
         for name in ("max_model_calls", "max_tool_calls"):
             if type(getattr(self, name)) is not int or getattr(self, name) < 1:
                 raise ValueError(f"{name} must be a positive integer")
@@ -69,6 +72,10 @@ class SessionPolicy:
 
 
 class Session:
+    @property
+    def policy(self) -> SessionPolicy:
+        return self._policy
+
     @cached_property
     def audit(self) -> AuditReader:
         return self._host.audit(session_id=self.session_id)
@@ -86,7 +93,7 @@ class Session:
         if not isinstance(session_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", session_id):
             raise SessionError("invalid_request", "session_id must be a safe identifier")
         self.session_id, self._host, self._own_host = session_id, host, own_host
-        self.policy = policy or SessionPolicy()
+        self._policy = policy or SessionPolicy()
         identity = {"tenant_id": host.tenant_id, "principal_id": host.principal.principal_id}
         if parent is not None and (
             not isinstance(parent, tuple)
@@ -211,9 +218,11 @@ class Session:
             session._pump_task = asyncio.create_task(session._pump(), name=f"session-{session_id}")
             return session
         except BaseException:
-            if session is not None and session._chat is not None:
-                await session._chat.close()
-            await host.close()
+            if session is None:
+                await host.close()
+            else:
+                await session.close()
+                session._store.connection.close()
             raise
 
     def _checkpoint(self, point: str) -> None:
@@ -388,6 +397,7 @@ class Session:
                     "text": "",
                     "turn_id": queued["turn_id"],
                     "error": {"code": "cancelled"},
+                    "thinking": self.policy.thinking,
                 },
             )
             self._store.put("queued_inputs", queued["input_id"], queued)
@@ -925,7 +935,12 @@ class Session:
                     turn_id=turn_id,
                 )
         self._checkpoint("input_accepted")
-        return {"status": "accepted", "input_id": input_id, "turn_id": turn_id}
+        return {
+            "status": "accepted",
+            "input_id": input_id,
+            "turn_id": turn_id,
+            "thinking": self.policy.thinking,
+        }
 
     def _next_input(self) -> dict[str, Any] | None:
         if self._voice is not None:
@@ -1051,6 +1066,7 @@ class Session:
                         "state": "failed",
                         "text": "",
                         "error": {"code": queued["error"]},
+                        "thinking": self.policy.thinking,
                     }
                     if queued.get("source") == "user" and (turn is None or not turn.get("receipt")):
                         self._store.observe(
@@ -1228,6 +1244,7 @@ class Session:
                             "tool_calls": [],
                             "usage": {"input_tokens": 0, "output_tokens": 0, "unknown": False},
                             "error": {"code": "budget_exhausted"},
+                            "thinking": self.policy.thinking,
                         }
                         if row["source"] == "user":
                             self._store.observe(
@@ -1643,6 +1660,7 @@ class Session:
             ),
             "protocol_version": PROTOCOL_VERSION,
             "session_config_version": CONFIG_VERSION,
+            "chat_thinking": {"mode": self.policy.thinking, **chat_thinking_status(self._host)},
             "role": "child" if self.parent is not None else "root",
             "capabilities": [
                 "command_receipts",
