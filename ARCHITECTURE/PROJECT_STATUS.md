@@ -1,8 +1,10 @@
-最后更新：2026-12-10（`sdk/chat-thinking-levels` 工作树源码）。
+最后更新：2026-12-10（SDK opt.237：会话思考强度档位与思考内容实时输出已合并 main 并发版源码；桌面 Host 按用户决定仍钉 opt.233）。
 
-**SDK 会话文字聊天**　在工作树验证了内置 DeepSeek 三档的实际 HTTP 请求、独立 profile 和回执。会话配置为 v6，SDK 源码仍为 opt.236。开启思考的文字会话支持实时 `reasoning_delta`。思考预览采用流级脱敏。回合结束后，下游以审计 `physical_attempt` 的字段级脱敏定稿重画，结果可能与预览不同。[SDK 编排架构与验证](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)
+**SDK 会话文字聊天**　在工作树验证了内置 DeepSeek 三档的实际 HTTP 请求、独立 profile 和回执。会话配置为 v6，已随 opt.237 发版。开启思考的文字会话支持实时 `reasoning_delta`。思考预览采用流级脱敏。回合结束后，下游以审计 `physical_attempt` 的字段级脱敏定稿重画，结果可能与预览不同。[SDK 编排架构与验证](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)
 
 **SDK 运行审计第 6 步**已在工作树验证 Host 直接创建及会话委派 Mission 的导出、无 Agent 的独立 Run、回合分页续读与缓存上限。当前为 opt.234 之后的源码改动，尚未发版。[实现与测试入口](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)
+
+**SDK opt.237（2026-12-10）：** 会话思考强度档位与思考内容实时输出已合并 main 并发版源码：`SessionPolicy.thinking` 取 `disabled` 或线路声明的档位（DeepSeek `low / high / max`，默认 `high`；`enabled` 下线），按档位构造并缓存思考执行对，`host.status()` 与 `Session.capabilities()` 回显 `levels / default`；会话事件流新增非持久 `reasoning_delta`（流级脱敏，按 `turn_id + generation` 分段；字段级脱敏的定稿以审计 `physical_attempt` 为准）；内核只加了一个可选思考预览回调；会话配置版本 6（需新数据根）。验收门与三条接缝通过；独立评审 PASS（[记录](../plans/2026-12-10-chat-thinking-levels/review.md)）；审查人复跑 22 个文件 494 通过。现用线路实测三档思考量可区分（low≈3.2k、high≈6.7k、max≈10.1k tokens）。桌面 Host 仍钉 opt.233；opt.237 wheel 供 AIPhone 接入，见 `.local-test-evidence/2026-12-10/opt237-wheel/`（wheel SHA-256 `868709132e67c45eedd5efb2cf5b4e9710f7269c0fb1c7ab679d14d0a7ed217f`）。
 
 **SDK opt.236（2026-12-09）：** 会话文字聊天可选思考模式已合并 main 并发版源码：`SessionPolicy.thinking`（默认 `disabled`）冻结进会话与 profile，`enabled` 时聊天执行者用思考 provider/计数器与 32768 起步输出，无思考对时明确不可用；状态、能力与回执回显模式；会话配置版本 5。按回合切换的方案经独立挑战否决（要改 Mission 共用内核）。验收门与三条接缝通过；独立评审 PASS（[记录](../plans/2026-12-09-chat-thinking/review.md)）；审查人复跑 21 个文件 479 通过。桌面 Host 仍钉 opt.233；opt.236 wheel 供 AIPhone 接入，见 `.local-test-evidence/2026-12-09/opt236-wheel/`。
 
