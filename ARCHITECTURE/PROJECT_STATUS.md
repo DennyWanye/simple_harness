@@ -1,6 +1,9 @@
-最后更新：2026-12-09（`sdk/audit-export`，审计导出单元 5）。
+最后更新：2026-12-09（SDK opt.234 Agent 运行审计导出已合并 main 并发版源码；桌面 Host 按用户决定仍钉 opt.233）。
 
-运行审计 reader 与 JSONL 导出已接入 SDK 工作树。真实 Session 的首个请求对应 3 条逻辑调用、4 次 HTTP 模型请求和 1 次 HTTP 工具请求。第二次请求复用同一 Agent 后，第一轮导出仍只含第一轮的 4 次出站。复审回归覆盖源码脱敏后的可读尾部，以及 1,114,142 字节工具结果分块读取时的实际建图和渲染次数。当前交付阶段为源码验证，分支为 `sdk/audit-export`；合并及发版由审查人执行。[接口、字节边界与验证](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)
+**SDK opt.234（2026-12-09）：** `sdk/audit-export` 第 1～5 步已合并 main（合并提交 `e31cabae6`，发版提交为 SDK opt.234）。合并前 52 个定向测试文件 1,057 通过、0 失败、14 跳过（缺可选 Memory SDK）；独立评审两轮，第一轮 2 个阻断（审计脱敏吞掉后文、分块读 O(n²)）修复后第二轮 PASS（[评审记录](../plans/2026-12-09-agent-audit-export/review-independent.md)）。opt.234 要求全新数据根，旧根明确报错。**用户 2026-12-09 决定桌面 Host 暂不升级**：`backend/vendor` 仍为 opt.233（wheel SHA-256 `80179a5c…67e6`），发版脚本的 Host 钉版段未执行；opt.234 wheel 另行构建供 AIPhone 接入（SHA-256 `a1b6c36a586e7514b224f5b3fd1f1359bcc4c80058fa87cd1d090b0808d3d3d6`）。桌面升级时需：删除 `composition.py` 对 `migrate_execution_to_v9/v10` 的调用及其旧库升级测试、换用新数据目录（`execution-v6.sqlite3` 与 `data/agent-orchestrator/` 均会被拒绝）、`test_desktop_session_contract` 的占锁用例先初始化数据根。
+
+
+运行审计 reader 与 JSONL 导出已接入 SDK 工作树。真实 Session 的首个请求对应 3 条逻辑调用、4 次 HTTP 模型请求和 1 次 HTTP 工具请求。第二次请求复用同一 Agent 后，第一轮导出仍只含第一轮的 4 次出站。复审回归覆盖源码脱敏后的可读尾部，以及 1,114,142 字节工具结果分块读取时的实际建图和渲染次数。已合并 main 并随 SDK opt.234 发版。[接口、字节边界与验证](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)
 
 单元 4 的累计回归在 47 个文件中取得 902 通过、0 失败、14 项可选记忆 SDK 跳过。
 
