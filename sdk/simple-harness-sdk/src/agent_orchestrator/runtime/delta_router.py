@@ -27,9 +27,11 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Mapping
+from contextlib import AbstractContextManager, nullcontext
 from typing import Any
 
 from simple_harness.providers.attempts import invoke_provider
+from simple_harness.providers.redaction import SecretRedactor
 
 from .model_fallback import run_of
 
@@ -215,10 +217,25 @@ class StreamSignals:
     """提供方最外层：一次调用结束发 ``end``、抛错发 ``error``；别的都透传。"""
 
     manages_provider_attempts = True
+    audit_redactor: SecretRedactor | None
 
-    def __init__(self, inner: Any, stream: OutputStream) -> None:
+    def __init__(
+        self,
+        inner: Any,
+        stream: OutputStream,
+        preview_for: Callable[[Any], AbstractContextManager[None]] | None = None,
+    ) -> None:
         self._inner = inner
         self._stream = stream
+        self._preview_for = preview_for
+
+    def with_reasoning_preview(
+        self, preview_for: Callable[[Any], AbstractContextManager[None]]
+    ) -> StreamSignals:
+        scoped = StreamSignals(self._inner, self._stream, preview_for)
+        # 注入线路的宿主脱敏器可能覆盖了叶子的配置，会话须沿用同一份。
+        scoped.audit_redactor = getattr(self, "audit_redactor", None)
+        return scoped
 
     @property
     def target(self) -> Any:
@@ -229,7 +246,8 @@ class StreamSignals:
 
     async def invoke(self, request: Any, *, cancel: Any) -> Any:
         try:
-            response = await invoke_provider(self._inner, request, cancel=cancel)
+            with self._preview_for(request) if self._preview_for is not None else nullcontext():
+                response = await invoke_provider(self._inner, request, cancel=cancel)
         except BaseException as error:
             self._stream.failed(request, error)
             raise

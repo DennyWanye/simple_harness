@@ -29,9 +29,9 @@ from ..runtime.model_fallback import FallbackProvider
 from ..runtime.openai_upper_bound_meter import OpenAIUpperBoundCounter, RelayMargin
 from .settings import (
     DEEPSEEK_COUNTER_MODELS,
+    DEEPSEEK_DEFAULT_EFFORT,
     DEEPSEEK_OFFICIAL_HOSTS,
     MODEL_ALIASES,
-    THINKING_EFFORT,
     ModelConfig,
 )
 
@@ -110,15 +110,20 @@ def build_providers(
         )
     if not deepseek:
         return plain, None
-    thinking = provider_on_client(
+    return plain, thinking_on_client(client, config, DEEPSEEK_DEFAULT_EFFORT, extra_secrets)
+
+
+def thinking_on_client(
+    client: httpx.AsyncClient, config: ModelConfig, effort: str, extra_secrets: tuple[str, ...]
+) -> Any:
+    return provider_on_client(
         client,
         config,
         thinking="enabled",
-        reasoning_effort=THINKING_EFFORT,
+        reasoning_effort=effort,
         timeout=THINKING_TIMEOUT,
         extra_secrets=extra_secrets,
     )
-    return plain, thinking
 
 
 _RELAY_MARGINS: dict[str, Any] = {}
@@ -150,6 +155,7 @@ def deepseek_counter(
     *,
     thinking: str,
     state_dir: Path | None,
+    reasoning_effort: str = DEEPSEEK_DEFAULT_EFFORT,
 ) -> Any:
     """这个端点的认证计数器，不是 DeepSeek 就返回 None。"""
 
@@ -157,7 +163,7 @@ def deepseek_counter(
         return None
     host = (urlparse(config.base_url).hostname or "").lower()
     model = requested_model(config)
-    effort = THINKING_EFFORT if thinking == "enabled" else None
+    effort = reasoning_effort if thinking == "enabled" else None
     if host in DEEPSEEK_OFFICIAL_HOSTS:
         return CertifiedDeepSeekCounter(
             tokenizer_path, model=model, thinking=thinking, reasoning_effort=effort
@@ -180,4 +186,5 @@ __all__ = (
     "provider_on_client",
     "relay_tool_margin",
     "requested_model",
+    "thinking_on_client",
 )

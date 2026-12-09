@@ -63,27 +63,29 @@ def test_created_and_restored_child_inherits_thinking_policy(tmp_path, recovery_
 
     async def case():
         plain, thinking = _chat_script(["ordinary"]), _chat_script(["child answer"])
+        fixed = ScriptedProvider(chat=thinking)
+        fixed.reasoning_effort = "high"
         host = await OrchestrationHost.open(
             tmp_path,
             principal=Principal("u", "User"),
             provider=ScriptedProvider(chat=plain),
             counter=FixtureWordCounter(),
-            thinking_provider=ScriptedProvider(chat=thinking),
+            thinking_provider=fixed,
             thinking_counter=FixtureWordCounter(),
             require_acceptance=False,
         )
         try:
-            policy = SessionPolicy(thinking="enabled")
+            policy = SessionPolicy(thinking="high")
             parent = await host.open_session("main", policy=policy)
             with pytest.raises(AttributeError):
                 parent.policy = SessionPolicy()
             await parent.create_child("work", command_id="create")
             child = parent.child("work")
-            assert child.policy.thinking == parent.policy.thinking == "enabled"
+            assert child.policy.thinking == parent.policy.thinking == "high"
             await parent.close()
             parent = await host.open_session("main", policy=policy)
             restored = parent.child("work")
-            assert restored.policy.thinking == "enabled"
+            assert restored.policy.thinking == "high"
             assert (await restored.send("Continue", key="one"))["text"] == "child answer"
             assert not plain.asked and len(thinking.asked) == 1
         finally:
@@ -374,7 +376,7 @@ def test_capabilities_are_local_and_errors_do_not_disclose_details(tmp_path, mon
 
     monkeypatch.setattr(parent._host, "snapshot", fail)
     caps = parent.capabilities()
-    assert caps["session_config_version"] == 5 and caps["role"] == "root"
+    assert caps["session_config_version"] == 6 and caps["role"] == "root"
     assert parent.child("a").capabilities()["role"] == "child"
     assert caps["limits"] == {
         "max_depth": 1,

@@ -3,20 +3,28 @@
 
 from __future__ import annotations
 
+import logging
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 from typing import Any
 
 from simple_harness.agents import AgentConfig
 from simple_harness.contracts import thaw_json
+from simple_harness.providers.base import REASONING_EFFORTS
+from simple_harness.providers.openai_compatible import reasoning_preview
 
 from ..contracts import Budget
 from ..deployment.native_pools import THINKING_DEFAULT_OUTPUT_TOKENS, DeploymentToolAuthorization
 from ..governance.budgets import BudgetExhausted
 from ..orchestrator.budget_accounts import global_account_id
 from ..runtime.control_commands import ControlCommand
+from ..runtime.model_fallback import run_of
 from ..runtime.tool_catalog import META_SCHEMAS
 from .chat import ChatService
 from .session_ledger import SessionError, digest, encoded
+
+logger = logging.getLogger(__name__)
 
 HISTORY_TOOLS = ("session_history_read", "session_history_search")
 RESERVED_TOOLS = (*HISTORY_TOOLS, "delegate_task", "task_status", "task_cancel")
@@ -156,8 +164,22 @@ COMMAND_SCHEMAS = {
 
 
 def chat_thinking_status(host: Any) -> dict[str, Any]:
-    available = getattr(host, "_thinking_pool_counter", None) is not None
-    return {"available": available, "reason": None if available else "chat_thinking_unavailable"}
+    levels = list(getattr(host, "_chat_thinking_pairs", {}))
+    provider = getattr(host, "thinking_provider", None)
+    default = getattr(provider, "reasoning_effort", None)
+    reason = None
+    if not levels:
+        reason = (
+            "thinking_provider_effort_undeclared"
+            if provider is not None and default not in REASONING_EFFORTS
+            else "chat_thinking_unavailable"
+        )
+    return {
+        "available": bool(levels),
+        "reason": reason,
+        "levels": levels,
+        "default": default if levels else None,
+    }
 
 
 class _SessionHost:
@@ -193,11 +215,40 @@ class SessionChatService(ChatService):
         if self.session.policy.thinking == "disabled":
             return super()._model_pair()
         host = self._host
-        status = chat_thinking_status(host)
-        if not status["available"]:
-            self.reason = status["reason"]
-            return None
-        return host.thinking_provider, host._thinking_pool_counter, THINKING_DEFAULT_OUTPUT_TOKENS
+        provider, counter = host._chat_thinking_pair(self.session.policy.thinking)
+        return (
+            provider.with_reasoning_preview(self._reasoning_preview),
+            counter,
+            THINKING_DEFAULT_OUTPUT_TOKENS,
+        )
+
+    @contextmanager
+    def _reasoning_preview(self, request: Any) -> Iterator[None]:
+        session = self.session
+        active = session._current_input
+        try:
+            bound = active is not None and (
+                session._store.get("run_inputs", run_of(request)) == active["idempotency_key"]
+            )
+        except Exception:
+            logger.warning("reasoning preview unavailable", exc_info=True)
+            bound = False
+        if not bound:
+            yield
+            return
+
+        generation = request.request_id.value
+
+        def publish(text: str) -> None:
+            # 超时或换回合后的迟到片段不能归入下一条用户输入。
+            if session._current_input is active:
+                session._piece({"text": text, "generation": generation}, kind="reasoning_delta")
+
+        token = reasoning_preview.set((generation, publish))
+        try:
+            yield
+        finally:
+            reasoning_preview.reset(token)
 
     async def _recover_pending_turns(self) -> None:
         pool = self._pool()

@@ -73,10 +73,13 @@ class ChatStream:
         self,
         *,
         on_content: Callable[[str], None] | None = None,
+        on_reasoning: Callable[[str], None] | None = None,
         redactor: SecretRedactor | None = None,
         capture_parts: bool = False,
     ) -> None:
-        self._projection = StreamProjection(redactor or SecretRedactor(), on_content, capture_parts)
+        self._projection = StreamProjection(
+            redactor or SecretRedactor(), on_content, capture_parts, on_reasoning
+        )
         self.content = self._projection.body
         self.reasoning = io.StringIO()
         self._projection.raw_strings["reasoning_content"] = self.reasoning

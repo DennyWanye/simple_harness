@@ -265,24 +265,24 @@ async def run(root, principal, model, tools, render, last_seen=0):
 会话只用新池 `…-chat-v3-c2-<配置哈希>`，执行库在 `sessions/<session_id>/chat/`。
 独立的 `host.chat()` 使用普通模型和 v1 聊天池。Session 的每个 Agent 在创建时冻结允许的工具名。
 
-`SessionPolicy.thinking` 默认是 `"disabled"`，也可设为 `"enabled"`。例如：
+`SessionPolicy.thinking` 默认为 `"disabled"`。选择模型后，从 `host.status()["chat"]["thinking"]` 读取该线路的 `levels` 和 `default`。内置 DeepSeek 线路提供 `low / high / max`，默认推荐 `high`。需要默认开启思考的应用可在建会话时传入线路默认档。
 
 ```python
 from agent_orchestrator.host import SessionPolicy
 
-policy = SessionPolicy(thinking="enabled")
+policy = SessionPolicy(thinking="high")
 session = await host.open_session("main-e0002", policy=policy)
 ```
 
-文字聊天执行者随 Session 策略冻结。要切换模式，等当前段空闲后以新会话号开下一段；
-重开已有的段要传原策略，同号改模式会得到 `session_config_frozen`。子会话继承父会话策略。
+文字聊天执行者随 Session 策略冻结。要切换强度或开关思考，等当前段空闲后以新会话号开下一段；
+重开已有的段要传原策略，同号改档会得到 `session_config_frozen`。子会话继承父会话策略。
 后台结果经文字队列续办时与用户输入共用执行者，两者使用同一思考模式。语音绑定继续使用 realtime；
 已提交的转写、回复与播报经会话历史进入下一次文字输入。
 
 默认每回合最多 16 次模型调用、32 次工具调用，整个回合限时 180 秒。
-需要更长时间时，在建段时设置 `SessionPolicy(thinking="enabled", turn_seconds=300)`。
+需要更长时间时，在建段时设置 `SessionPolicy(thinking="high", turn_seconds=300)`。
 内置 DeepSeek 思考线路的请求超时为 900 秒，执行器仍会按本回合剩余时间打断请求。
-思考和正文共享 32,768 token 起步额度。Host 的 `fallback_model` 只包装普通 provider；
+每个思考档位的思考和正文共享 32,768 token 起步额度。Host 的 `fallback_model` 只包装普通 provider；
 思考线路失败会按原错误结算。
 
 模型可见 `delegate_task`、`task_status`、`task_cancel`，以及原生执行层已有的
@@ -308,6 +308,7 @@ session = await host.open_session("main-e0002", policy=policy)
 | `kind` | 持久与补读规则 |
 |---|---|
 | `text_delta` | 正文预览，含 `text/generation/turn_id`；不保存正文、不重放；慢订阅者片段队列有界，终稿仍从回执读取 |
+| `reasoning_delta` | 开启思考的 Session 文字聊天逐段发送公开、已脱敏的思考文本，字段为 `turn_id/generation/text`。仅实时可见，断线后从回合审计读取已确认的文本块。 |
 | `input_committed` / `turn_committed` | 输入已持久提交 / 回复已提交；失败回复走 `error` |
 | `delegated` | 已完成 delegation 与 mission 关联 |
 | `task_progress` | 任务事件的白名单摘要，只带类型、序号、时间和关联号；人工评论可带短摘要，内部 payload 不透传 |
@@ -315,7 +316,11 @@ session = await host.open_session("main-e0002", policy=policy)
 | `result_ready` | 任务终态进入 inbox；按终态事件号去重 |
 | `error` | 稳定错误码，不把底层异常文字交给模型 |
 
-所有事件的 `seq` 在会话内递增，正文片段也占序号，所以补读可见空隙。只将已收到的事件序号作为
+`text_delta` 与 `reasoning_delta` 共用会话的 `seq`。消费端按 `(turn_id, generation)` 分段，在同一段内按 `seq` 分别拼接正文和思考。模型调用工具后再次生成时，`turn_id` 沿用当前回合，`generation` 换为下一次模型调用的请求号。
+
+`reasoning_delta` 是流级脱敏的实时预览，与审计 `stream_part` 的公开思考共用流投影。审计 `physical_attempt` 的思考正文还会整段执行字段级脱敏，定稿可能与已显示的预览不同。下游在回合结束后应以该审计正文重画思考内容。
+
+两类片段共用有界预览队列，补读时可能看到序号空隙。思考预览只收审计投影的公开文本，`opaque`、`opaque_ref` 和 `unrecognized` 块均无预览。只将已收到的事件序号作为
 下一次 `after`；正文是预览，终稿以 `turn_committed.payload.text` 为准。任务泵只读已有 mission
 事件序号，变化时补读并投影。inbox、`result_ready` 和任务补读游标同事务提交，重启后至少一次
 读取、按终态事件号幂等应用。下一次输入把尚未应用的结果冻结成明确标注的“任务结果资料”，
@@ -388,11 +393,11 @@ capabilities = parent.capabilities()
 `child_session_id`；父账本 `requests` 也登记一行。人在父会话 `respond(request_id, decision, version)`
 即可，不必找到工作会话；子会话先补读、父后镜像（中间崩溃）也不漏。能力名 `child_request_mirroring`。
 
-`capabilities()` 本地返回协议版本 3、配置版本 5、根/子角色、能力列表和策略限制，
+`capabilities()` 本地返回协议版本 3、配置版本 6、根/子角色、能力列表和策略限制，
 不调用模型或查询任务。返回键：`owner_generation / catalog_version / protocol_version / session_config_version / chat_thinking / role / capabilities / limits / unsupported`；`limits` 里是 `max_depth / delegations_in_flight_per_session / policy`（策略公开字段），动作工具是 `capabilities` 列表里的 `action_tools` 一项，没有单独顶层键。`unsupported` 只有 `steer_running_mission`；Goal、自动汇总、授权回调、取消范围、恢复报告、归档见后文各节。
 旧版本状态库返回 `incompatible_store_version`，同版本冻结策略冲突返回
 `session_config_frozen`；公开错误 `SessionError.public()` 含 `code/retryable/safe_message`。
-会话配置 v5 将思考模式纳入公开策略与 profile 摘要。已有 v4 会话请使用新数据根。
+会话配置 v6 将强度档位纳入公开策略与 profile 摘要。配置版本为 v5 或更早的会话需要新数据根。
 
 ## 运行审计
 
@@ -472,15 +477,16 @@ SDK 在原业务库中保存关联。请求信封记录有序消息引用；同�
 
 ### AIPhone 接入示例
 
-手机展示开关前读取 `host.status()["chat"]["thinking"]` 的 `available` 和 `reason`。
-缺少思考 provider 或配套计数器时，打开 enabled 会话会返回 `chat_unavailable`，原因是
-`chat_thinking_unavailable`，不会发出模型请求。切换时将选择写入下一段的 `SessionPolicy`；
-服务端可把 `session.capabilities()["chat_thinking"]` 的 `mode / available / reason` 回传给 App。
+手机用 `host.status()["chat"]["thinking"]` 生成强度选择器，字段为 `available / reason / levels / default`。
+内置 DeepSeek 的清单来自 SDK 线路适配层。注入固定的 provider 和计数器时，只公布该 provider 声明的 `reasoning_effort`。
+不可用时返回 `available=False`、`levels=[]`、`default=None`。注入的思考线路须声明内核 `REASONING_EFFORTS` 接受的 `reasoning_effort`，缺失或无效时 `reason="thinking_provider_effort_undeclared"`。没有思考线路，或线路已声明有效档位但缺少配套计数器时，原因是 `chat_thinking_unavailable`。
+会话只接受 `disabled` 或当前线路的档位，旧策略值 `enabled` 和清单外的档位会在打开阶段报错。
+切换时将选择写入下一段的 `SessionPolicy`。服务端可把 `session.capabilities()["chat_thinking"]` 回传给 App，该字段在上述四项以外还含当前会话的 `mode`。
 `send(wait=False)` 的受理回执带该段的 `thinking`，最终文字回执也记录这个字段。
 
 用下例的 `request_audit` 按回合取 reader 和 scope，翻页找到 `kind="physical_attempt"`、
 `facts.visibility="wire"` 的节点。用 `reader.content` 读取该节点的 `wire_request` 引用并解析 JSON，
-核对 `thinking.type` 和 `max_tokens`。开启时第一轮应为 `enabled` 和 `32768`；工具续答的请求
+核对 `thinking.type="enabled"`、`reasoning_effort` 为所选档位、起步 `max_tokens=32768`。工具续答的请求
 在 assistant 工具消息上回放 `reasoning_content`。每次尝试的 `facts.reasoning_blocks` 给出格式与完整性，
 公开的完整文本块为 `text / complete`，正文从 `reasoning` 引用读取。回合超时后，按部分完成的
 物理尝试找到其 `stream_part` 子节点，在已确认偏移范围内仍可读取 `reasoning` 分段。
@@ -1338,7 +1344,7 @@ Goal 已关或改版 → **撤回控制动作**，这回合退成只读汇总，
 后到回执不降低已知用量。连续续办轮次与用量均持久保存；用户新输入重置连续轮次，重开不重置。额度用尽产生 `continuation_budget_exhausted` 并保留结果等待；队列为空不调用模型。
 能力发现有 `async_accept / queued_input_execution / continuation`，以及三项各自的名字
 `continuation_reevaluation`（暂缓后重评）、`continuation_controls`（授权内续办）、`goal_acceptance_records`（目标验收记录）；
-`protocol_version=3`、`session_config_version=5`。Goal 与宿主授权回调见下一节；仍不支持修改在跑 Mission（`steer_running_mission`）。
+`protocol_version=3`、`session_config_version=6`。Goal 与宿主授权回调见下一节；仍不支持修改在跑 Mission（`steer_running_mission`）。
 
 存在未完成文字回合或排队输入时，新输入统一持久排在后面，由会话后台依次恢复执行。
 语音绑定期间排队输入不执行：已批准的动作跟进与子会话指令要等语音断开（`_next_input` 让语音先拿着回合），断开后按受理顺序继续。

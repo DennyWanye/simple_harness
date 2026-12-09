@@ -873,7 +873,7 @@ def test_voice_reconnect_after_first_response_exposes_unknown_followup(tmp_path,
     asyncio.run(case())
 
 
-@pytest.mark.parametrize("mode", ["disabled", "enabled"])
+@pytest.mark.parametrize("mode", ["disabled", "high"])
 def test_d2_followup_user_sees_summary_on_the_same_main_agent(
     tmp_path, recovery_owner_identity, mode
 ):
@@ -893,11 +893,13 @@ def test_d2_followup_user_sees_summary_on_the_same_main_agent(
     )
 
     async def case():
+        fixed = ScriptedProvider(chat=script if mode == "high" else None)
+        fixed.reasoning_effort = "high"
         parent = await Session.open(
             tmp_path,
             principal=Principal("u", "User"),
             provider=ScriptedProvider(chat=script if mode == "disabled" else None),
-            thinking_provider=ScriptedProvider(chat=script if mode == "enabled" else None),
+            thinking_provider=fixed,
             thinking_counter=FixtureWordCounter(),
             counter=FixtureWordCounter(),
             require_acceptance=False,

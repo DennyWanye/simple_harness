@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,7 +21,15 @@ import httpx
 import pytest
 
 from agent_orchestrator.deployment.native_pools import calibrated, native_profile_id
-from agent_orchestrator.host import HostSettings, ModelConfig, OrchestrationHost, Principal
+from agent_orchestrator.host import (
+    HostSettings,
+    ModelConfig,
+    OrchestrationHost,
+    Principal,
+    SessionError,
+    SessionPolicy,
+)
+from agent_orchestrator.host.offline import FixtureWordCounter, ScriptedProvider
 from agent_orchestrator.host.provider import (
     build_providers,
     deepseek_counter,
@@ -119,6 +128,95 @@ def test_official_endpoint_is_exact_and_a_relay_gets_the_learned_upper_bound(tmp
     raw = object()
     assert calibrated(raw, official) is raw  # the official endpoint is not recalibrated
     assert deepseek_counter(OTHER, tokenizer, thinking="disabled", state_dir=tmp_path) is None
+
+
+@pytest.mark.parametrize("declared", [None, "medium", "xhigh"])
+def test_injected_thinking_levels_and_rejections_use_the_provider_declaration(tmp_path, declared):
+    async def exercise():
+        plain, thinking = ScriptedProvider(), ScriptedProvider()
+        if declared is not None:
+            thinking.reasoning_effort = declared
+        host = await OrchestrationHost.open(
+            tmp_path,
+            principal=Principal("p"),
+            provider=plain,
+            thinking_provider=thinking,
+            counter=FixtureWordCounter(),
+            thinking_counter=FixtureWordCounter(),
+            require_acceptance=False,
+        )
+        try:
+            levels = ["xhigh"] if declared == "xhigh" else []
+            reason = None if levels else "thinking_provider_effort_undeclared"
+            expected = {
+                "available": bool(levels),
+                "reason": reason,
+                "levels": levels,
+                "default": declared if levels else None,
+            }
+            assert host.status()["chat"]["thinking"] == expected
+            session = await host.open_session("plain")
+            assert session.capabilities()["chat_thinking"] == {"mode": "disabled", **expected}
+            for candidate in ("enabled", "medium", "high"):
+                policy = SessionPolicy(thinking=candidate)
+                with pytest.raises(SessionError) as failure:
+                    await host.open_session("rejected", policy=policy)
+                assert str(failure.value).endswith(f"available values {['disabled', *levels]}")
+                assert failure.value.code == ("invalid_request" if levels else "chat_unavailable")
+            assert not plain.requests and not thinking.requests
+        finally:
+            await host.close()
+
+    asyncio.run(exercise())
+
+
+def test_relay_nondefault_session_effort_survives_runtime_rebuild_with_a_fresh_pair(tmp_path):
+    from test_session import _wire_stream
+
+    tokenizer = _tokenizer()
+    if tokenizer is None:
+        pytest.skip("pinned DeepSeek tokenizer not installed")
+    requests = []
+
+    def transport(request):
+        body = json.loads(request.content)
+        requests.append((request.url.host, body["thinking"], body["reasoning_effort"]))
+        return _wire_stream(body)
+
+    async def exercise():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
+            host = await OrchestrationHost.open(
+                tmp_path,
+                principal=Principal("p"),
+                model=RELAY,
+                tokenizer_path=tokenizer,
+                http_client=client,
+                require_acceptance=False,
+            )
+            try:
+                pairs = []
+                for session_id in ("before", "after"):
+                    session = await host.open_session(
+                        session_id, policy=SessionPolicy(thinking="max")
+                    )
+                    try:
+                        pair = host._chat_thinking_pair("max")
+                        assert pair is host._chat_thinking_pair("max")
+                        assert isinstance(pair[1], RelayDeepSeekCounter)
+                        assert session._chat._pool().profile.tokenizer is pair[1]
+                        receipt = await session.send("Which device?", key="lookup")
+                        assert receipt["state"] == "committed", receipt
+                        pairs.append(pair)
+                    finally:
+                        await session.close()
+                    if session_id == "before":
+                        await host._rebuild()
+                assert pairs[0][0] is not pairs[1][0] and pairs[0][1] is not pairs[1][1]
+                assert requests == [("relay.example.test", {"type": "enabled"}, "max")] * 2
+            finally:
+                await host.close()
+
+    asyncio.run(exercise())
 
 
 def test_a_new_mission_takes_the_thinking_pool_only_when_asked_and_present(tmp_path) -> None:

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import io
 import json
+import logging
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
@@ -26,6 +27,8 @@ from .errors import ProviderProtocolError
 from .reasoning import is_reasoning_type, reasoning_fragments, replay_target_id
 from .redaction import SecretRedactor, StreamRedactor
 
+logger = logging.getLogger(__name__)
+
 Part = tuple[str, str, int, str, tuple[str, ...]]
 
 
@@ -45,10 +48,15 @@ class _Block:
 
 class StreamProjection:
     def __init__(
-        self, redactor: SecretRedactor, preview: Callable[[str], None] | None, capture: bool
+        self,
+        redactor: SecretRedactor,
+        preview: Callable[[str], None] | None,
+        capture: bool,
+        reasoning_preview: Callable[[str], None] | None = None,
     ) -> None:
         self.redactor = redactor
         self.preview = preview
+        self.reasoning_preview = reasoning_preview
         self.capture = capture
         self.parts: list[Part] = []
         self.body = io.StringIO()
@@ -81,6 +89,11 @@ class StreamProjection:
             block = self.blocks[index]
             block.text.write(text)
             block.rules.update(rules)
+            if channel == "reasoning" and text and self.reasoning_preview is not None:
+                try:
+                    self.reasoning_preview(text)
+                except Exception:  # 预览接收方失败不能打断模型调用与审计。
+                    logger.warning("reasoning preview failed", exc_info=True)
 
     def text(self, channel: str, source: str, index: int, text: str) -> None:
         if not text:

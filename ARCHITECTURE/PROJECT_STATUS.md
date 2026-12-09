@@ -1,6 +1,6 @@
-最后更新：2026-12-09（SDK opt.236：会话文字聊天可选思考模式已合并 main 并发版源码；桌面 Host 按用户决定仍钉 opt.233）。
+最后更新：2026-12-10（`sdk/chat-thinking-levels` 工作树源码）。
 
-**SDK 会话文字聊天**　`sdk/chat-thinking` 工作树已验证按 Session 固定思考模式、缺少思考对时拒绝出站、工具回合重启续接和超时分段读取。两组定向回归共 523 项通过，0 失败、0 跳过。当前 SDK 源码版本为 opt.235，桌面 Host 钉版仍为 opt.233。[接口与验证范围](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)
+**SDK 会话文字聊天**　在工作树验证了内置 DeepSeek 三档的实际 HTTP 请求、独立 profile 和回执。会话配置为 v6，SDK 源码仍为 opt.236。开启思考的文字会话支持实时 `reasoning_delta`。思考预览采用流级脱敏。回合结束后，下游以审计 `physical_attempt` 的字段级脱敏定稿重画，结果可能与预览不同。[SDK 编排架构与验证](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)
 
 **SDK 运行审计第 6 步**已在工作树验证 Host 直接创建及会话委派 Mission 的导出、无 Agent 的独立 Run、回合分页续读与缓存上限。当前为 opt.234 之后的源码改动，尚未发版。[实现与测试入口](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)
 

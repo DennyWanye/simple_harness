@@ -384,13 +384,13 @@ async def thinking_process_retry(root, resume):
     async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
         session = await Session.open(
             root,
-            policy=SessionPolicy(thinking="enabled"),
+            policy=SessionPolicy(thinking="low"),
             tools=[_device_tool(seen)],
-            **_wire_options(client),
+            **_wire_options(client, effort="low"),
         )
         try:
             reply = await session.send("Check the device", key="same")
-            assert reply["state"] == "committed" and reply["thinking"] == "enabled"
+            assert reply["state"] == "committed" and reply["thinking"] == "low"
             assert await session.send("Check the device", key="same") == reply
             assert not seen
         finally:
@@ -400,7 +400,7 @@ async def thinking_process_retry(root, resume):
     ]
     for wire in (first, second):
         assert wire["thinking"] == {"type": "enabled"}
-        assert wire["max_tokens"] == 32768
+        assert wire["reasoning_effort"] == "low" and wire["max_tokens"] == 32768
     assistant, tool_result = second["messages"][-2:]
     assert assistant["role"] == "assistant"
     assert assistant["reasoning_content"] == "fixture thought before lookup"
@@ -408,7 +408,7 @@ async def thinking_process_retry(root, resume):
     assert tool_result["tool_call_id"] == assistant["tool_calls"][0]["id"]
 
 
-@pytest.mark.parametrize("old_version", [1, 4])
+@pytest.mark.parametrize("old_version", [1, 4, 5])
 def test_old_configuration_requires_new_data_root(tmp_path, old_version):
     host, session = make_session(tmp_path)
     with session._store.transaction():
