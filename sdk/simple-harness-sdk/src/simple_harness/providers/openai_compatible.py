@@ -11,6 +11,7 @@ import logging
 import re
 import sqlite3
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import replace
 from enum import StrEnum
 from ipaddress import ip_address, ip_network
@@ -63,6 +64,11 @@ from .reasoning import (
 )
 from .redaction import SecretRedactor
 from .stream_projection import Part
+
+# 同一提供方可同时服务会话和任务；只有匹配当前请求的预览才能收到其公开思考。
+reasoning_preview: ContextVar[tuple[str, Callable[[str], None]] | None] = ContextVar(
+    "reasoning_preview", default=None
+)
 
 LEGACY_TOOL_SCHEMA_MODE = "legacy"
 _STREAM_IDLE_TIMEOUT_SECONDS = 180.0
@@ -758,9 +764,11 @@ class OpenAICompatibleProvider:
         self, response: httpx.Response, request: ProviderRequest, attempt: PhysicalAttempt
     ) -> ProviderResponse:
         writer = attempt.open_stream()
+        preview = reasoning_preview.get()
         accumulator = ChatStream(
             redactor=self._redactor,
             on_content=self._content_sink(request),
+            on_reasoning=preview[1] if preview and preview[0] == request.request_id.value else None,
             capture_parts=attempt.commit_stream_parts is not None,
         )
         lines = _EventLines()

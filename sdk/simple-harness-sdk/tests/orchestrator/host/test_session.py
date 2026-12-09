@@ -30,7 +30,7 @@ SPEC = {
 }
 
 
-def _wire_options(client, *, stream=False):
+def _wire_options(client, *, stream=False, effort="high"):
     def provider(mode):
         return OpenAICompatibleProvider(
             client,
@@ -38,6 +38,7 @@ def _wire_options(client, *, stream=False):
             "fixture",
             Secret("fixture-key"),
             thinking=mode,
+            reasoning_effort=effort if mode == "enabled" else None,
             stream=stream,
         )
 
@@ -105,7 +106,301 @@ def test_disabled_session_preserves_wire_bytes(tmp_path):
     asyncio.run(case())
 
 
-def test_enabled_session_thinking_tool_replay_audit_and_freeze(tmp_path):
+def _wire_stream(body, *, tool=False, preview_seen=None):
+    from test_audit_session_end_to_end import _event
+
+    def piece(delta, finish=None):
+        return _event(
+            {
+                "model": body["model"],
+                "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+            }
+        )
+
+    message = _wire_response(tool=tool).json()["choices"][0]["message"]
+    parts = [
+        piece({"reasoning_content": word + " "})
+        for word in ('"before"' if tool else "after", "lookup")
+    ]
+    if tool:
+        parts.extend(
+            piece({"reasoning_content": part})
+            for part in (
+                "Bea",
+                "rer abcdefgh ",
+                "The wifi key is hunter2value-xyz. ",
+                'I will send {"pass',
+                'word":"hunter2value-xyz"} now. ',
+                'Then "arguments": {"q": 1} done. ',
+            )
+        )
+        parts.append(
+            piece(
+                {"reasoning_details": [{"type": "reasoning.encrypted", "data": "opaque-fixture"}]}
+            )
+        )
+        calls = [dict(call, index=i) for i, call in enumerate(message["tool_calls"])]
+        parts.append(piece({"tool_calls": calls}, "tool_calls"))
+    else:
+        parts.append(piece({"reasoning_content": '{"token": 5} still thinking. '}))
+        parts.append(piece({"content": message["content"]}, "stop"))
+    parts.append(
+        _event(
+            {
+                "choices": [],
+                "usage": {"prompt_tokens": 12, "completion_tokens": 6, "total_tokens": 18},
+            }
+        )
+    )
+
+    class Stream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            for index, frame in enumerate(parts):
+                yield frame
+                # 服务端在正文开始前等前端预览，防止将剩余思考拖到正文之后。
+                if index == 2 and not tool and preview_seen is not None:
+                    await asyncio.wait_for(preview_seen.wait(), 3)
+            yield b"data: [DONE]\n\n"
+
+    return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=Stream())
+
+
+def test_deepseek_session_levels_wire_profile_and_freeze(tmp_path):
+    from test_audit_session_end_to_end import _export
+    from test_provider import DEEPSEEK, _tokenizer
+
+    from agent_orchestrator.host import OrchestrationHost
+
+    tokenizer = _tokenizer()
+    if tokenizer is None:
+        pytest.skip("pinned DeepSeek tokenizer not installed")
+    wire = []
+
+    def transport(request):
+        body = json.loads(request.content)
+        wire.append(body)
+        return _wire_stream(body)
+
+    async def case():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
+            host = await OrchestrationHost.open(
+                tmp_path,
+                principal=Principal("u", "User"),
+                model=DEEPSEEK,
+                http_client=client,
+                tokenizer_path=tokenizer,
+                require_acceptance=False,
+            )
+            try:
+                levels = ["low", "high", "max"]
+                capabilities = {
+                    "available": True,
+                    "reason": None,
+                    "levels": levels,
+                    "default": "high",
+                }
+                assert host.status()["chat"]["thinking"] == capabilities
+                for invalid in ("enabled", "xhigh", "medium", "auto"):
+                    with pytest.raises(
+                        (SessionError, ValueError), match="disabled.*low.*high.*max"
+                    ):
+                        await host.open_session("invalid", policy=SessionPolicy(thinking=invalid))
+                assert not wire
+                profiles, counters = set(), set()
+                for mode in ["disabled", *levels]:
+                    session = await host.open_session(mode, policy=SessionPolicy(thinking=mode))
+                    try:
+                        assert session.capabilities()["chat_thinking"] == {
+                            "mode": mode,
+                            **capabilities,
+                        }
+                        profiles.add(session._chat.profile_id)
+                        counters.add(session._chat._pool().profile.tokenizer.fingerprint)
+                        if mode == "disabled":
+                            continue
+                        receipt = await session.send("Which device?", key="lookup")
+                        assert receipt["state"] == "committed", receipt
+                        assert (
+                            receipt["thinking"]
+                            == session._store.get("chat_receipts", receipt["turn_id"])["thinking"]
+                            == mode
+                        )
+                        assert wire[-1]["thinking"] == {"type": "enabled"}
+                        assert wire[-1]["reasoning_effort"] == mode
+                        assert wire[-1]["max_tokens"] == 32768
+                        nodes, _, _ = _export(session.audit, receipt["turn_id"])
+                        [attempt] = [n for n in nodes if n["kind"] == "physical_attempt"]
+                        assert attempt["facts"]["target"]["adapter_key"].endswith(
+                            f".thinking-enabled-v1.effort-{mode}"
+                        )
+                    finally:
+                        await session.close()
+                assert len(wire) == 3 and len(profiles) == len(counters) == 4
+                with pytest.raises(SessionError, match="session_config_frozen"):
+                    await host.open_session("low", policy=SessionPolicy(thinking="max"))
+            finally:
+                await host.close()
+
+    asyncio.run(case())
+
+
+def test_injected_single_level_rejects_other_levels_before_dispatch(tmp_path):
+    wire = []
+
+    async def case():
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda req: wire.append(req))
+        ) as client:
+            for mode in ("enabled", "xhigh", "low"):
+                with pytest.raises((ValueError, SessionError), match="high"):
+                    await Session.open(
+                        tmp_path, policy=SessionPolicy(thinking=mode), **_wire_options(client)
+                    )
+            assert not wire
+
+    asyncio.run(case())
+
+
+@pytest.mark.parametrize("effort", [None, "xhigh"])
+def test_fixed_provider_advertises_only_its_actual_effort(tmp_path, effort):
+    wire = []
+
+    def transport(req):
+        wire.append(json.loads(req.content))
+        return _wire_response(tool=False)
+
+    async def case():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
+            session = await Session.open(tmp_path, **_wire_options(client, effort=effort))
+            try:
+                status = session.capabilities()["chat_thinking"]
+                assert status["levels"] == ([] if effort is None else [effort])
+                assert status["default"] == effort
+                if effort is None:
+                    with pytest.raises(SessionError, match="thinking_provider_effort_undeclared"):
+                        await session._host.open_session(
+                            "fixed", policy=SessionPolicy(thinking="high")
+                        )
+                    assert not wire
+                else:
+                    fixed = await session._host.open_session(
+                        "fixed", policy=SessionPolicy(thinking=effort)
+                    )
+                    try:
+                        reply = await fixed.send("Which device?", key="fixed")
+                        assert reply["state"] == "committed"
+                        assert reply["thinking"] == wire[0]["reasoning_effort"] == effort
+                    finally:
+                        await fixed.close()
+            finally:
+                await session.close()
+
+    asyncio.run(case())
+
+
+@pytest.mark.parametrize("mode", ["high", "disabled"])
+def test_live_reasoning_events_follow_model_generation_and_audit(tmp_path, mode):
+    from test_audit_session_end_to_end import _export
+
+    seen = []
+    preview_seen = asyncio.Event()
+
+    def transport(request):
+        seen.append(request)
+        first = len(seen) == 1
+        return _wire_stream(
+            json.loads(request.content),
+            tool=first,
+            preview_seen=preview_seen if mode == "high" else None,
+        )
+
+    async def case():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
+            session = await Session.open(
+                tmp_path,
+                policy=SessionPolicy(thinking=mode),
+                tools=[_device_tool([])],
+                **_wire_options(client, stream=True),
+            )
+            events, host_events = [], []
+            unsubscribe = session._host.output_stream.subscribe(host_events.append)
+
+            async def collect():
+                async for event in session.events():
+                    events.append(event)
+                    if event["kind"] == "reasoning_delta" and "still thinking." in event["text"]:
+                        preview_seen.set()
+                    if event["kind"] == "turn_committed":
+                        break
+
+            subscriber = asyncio.create_task(collect())
+            try:
+                receipt = await session.send("Which device?", key="lookup")
+                assert receipt["state"] == "committed", receipt
+                await asyncio.wait_for(subscriber, 5)
+                assert all(e["kind"] in {"piece", "end", "error"} for e in host_events)
+                deltas = [e for e in events if e["kind"] in {"text_delta", "reasoning_delta"}]
+                assert [e["seq"] for e in deltas] == sorted({e["seq"] for e in deltas})
+                assert all(e["turn_id"] == receipt["turn_id"] for e in deltas)
+                assert not any(e["kind"].endswith("_delta") for e in session._store.events(0))
+                assert (
+                    "".join(e["text"] for e in deltas if e["kind"] == "text_delta")
+                    == receipt["text"]
+                )
+                groups = {}
+                for e in deltas:
+                    if e["kind"] == "reasoning_delta":
+                        groups[e["generation"]] = groups.get(e["generation"], "") + e["text"]
+                if mode == "disabled":
+                    assert not groups
+                    return
+                assert (
+                    session._chat._pool().profile.provider.audit_redactor
+                    is session._host.thinking_provider.audit_redactor
+                )
+                assert list(groups.values()) == [
+                    '"before" lookup <redacted:bearer_token> The wifi key is hunter2value-xyz. '
+                    'I will send {"password":"hunter2value-xyz"} now. '
+                    'Then "arguments": {"q": 1} done. ',
+                    'after lookup {"token": 5} still thinking. ',
+                ]
+                assert "abcdefgh" not in json.dumps(deltas)
+                assert "opaque-fixture" not in json.dumps(deltas)
+                assert (
+                    deltas[-1]["kind"] == "text_delta"
+                    and deltas[-1]["generation"] == list(groups)[1]
+                )
+                nodes, objects, _ = _export(session.audit, receipt["turn_id"])
+                assert any(
+                    r["format"] == "opaque" and bytes(objects[r["id"]]) == b"opaque-fixture"
+                    for n in nodes
+                    if n["kind"] == "physical_attempt"
+                    for r in n["content"]
+                    if r["channel"] == "reasoning"
+                )
+                audited = [
+                    bytes(objects[r["id"]]).decode()
+                    for n in nodes
+                    if n["kind"] == "physical_attempt"
+                    for r in n["content"]
+                    if r["channel"] == "reasoning" and r["format"] == "text"
+                ]
+                assert len(audited) == 2
+                wifi = next(text for text in audited if "wifi" in text)
+                assert "hunter2value-xyz" not in wifi
+                assert '"password":"[REDACTED]"' in wifi
+                assert 'Then "arguments": {"q": 1} done. ' in wifi
+                assert 'after lookup {"token": "[REDACTED]"} still thinking. ' in audited
+            finally:
+                unsubscribe()
+                subscriber.cancel()
+                await asyncio.gather(subscriber, return_exceptions=True)
+                await session.close()
+
+    asyncio.run(case())
+
+
+def test_high_session_thinking_tool_replay_audit_and_freeze(tmp_path):
     from test_audit_session_end_to_end import _export
 
     wire, tools = [], []
@@ -119,7 +414,7 @@ def test_enabled_session_thinking_tool_replay_audit_and_freeze(tmp_path):
             options = _wire_options(client)
             session = await Session.open(
                 tmp_path,
-                policy=SessionPolicy(thinking="enabled"),
+                policy=SessionPolicy(thinking="high"),
                 tools=[_device_tool(tools)],
                 **options,
             )
@@ -127,7 +422,7 @@ def test_enabled_session_thinking_tool_replay_audit_and_freeze(tmp_path):
                 profile = session._chat.profile_id
                 assert session._chat._pool().profile.tokenizer is options["thinking_counter"]
                 accepted = await session.send("Which device?", key="lookup", wait=False)
-                assert accepted["status"] == "accepted" and accepted["thinking"] == "enabled"
+                assert accepted["status"] == "accepted" and accepted["thinking"] == "high"
                 receipt = await session.send("Which device?", key="lookup")
                 assert accepted["turn_id"] == receipt["turn_id"]
                 assert receipt["state"] == "committed", receipt
@@ -137,15 +432,18 @@ def test_enabled_session_thinking_tool_replay_audit_and_freeze(tmp_path):
                     assert body["thinking"] == {"type": "enabled"} and body["max_tokens"] == 32768
                 [replayed] = [msg for msg in second["messages"] if msg["role"] == "assistant"]
                 assert replayed["reasoning_content"] == "fixture thought before lookup"
-                assert receipt["thinking"] == "enabled"
-                assert (
-                    session._store.get("chat_receipts", receipt["turn_id"])["thinking"] == "enabled"
-                )
+                assert receipt["thinking"] == "high"
+                assert session._store.get("chat_receipts", receipt["turn_id"])["thinking"] == "high"
                 assert session._store.get("turns", "lookup")["receipt"] == receipt
-                availability = {"available": True, "reason": None}
+                availability = {
+                    "available": True,
+                    "reason": None,
+                    "levels": ["high"],
+                    "default": "high",
+                }
                 assert session._host.status()["chat"]["thinking"] == availability
                 assert session.capabilities()["chat_thinking"] == {
-                    "mode": "enabled",
+                    "mode": "high",
                     **availability,
                 }
                 nodes, objects, _ = _export(session.audit, receipt["turn_id"])
@@ -179,7 +477,7 @@ def test_enabled_session_thinking_tool_replay_audit_and_freeze(tmp_path):
 
 
 @pytest.mark.parametrize("missing", ["thinking_provider", "thinking_counter"])
-def test_enabled_session_missing_pair_refuses_before_dispatch(tmp_path, missing):
+def test_high_session_missing_pair_refuses_before_dispatch(tmp_path, missing):
     wire = []
 
     def transport(request):
@@ -191,16 +489,21 @@ def test_enabled_session_missing_pair_refuses_before_dispatch(tmp_path, missing)
             options = _wire_options(client)
             options[missing] = None
             with pytest.raises(SessionError, match="chat_thinking_unavailable") as failure:
-                await Session.open(tmp_path, policy=SessionPolicy(thinking="enabled"), **options)
+                await Session.open(tmp_path, policy=SessionPolicy(thinking="high"), **options)
             assert failure.value.code == "chat_unavailable"
             plain = await Session.open(tmp_path, session_id="plain", **options)
             try:
-                unavailable = {"available": False, "reason": "chat_thinking_unavailable"}
+                unavailable = {
+                    "available": False,
+                    "reason": "chat_thinking_unavailable",
+                    "levels": [],
+                    "default": None,
+                }
                 assert plain._host.status()["chat"]["thinking"] == unavailable
                 assert plain.capabilities()["chat_thinking"] == {"mode": "disabled", **unavailable}
                 with pytest.raises(SessionError, match="chat_thinking_unavailable"):
                     await plain._host.open_session(
-                        "borrowed", policy=SessionPolicy(thinking="enabled")
+                        "borrowed", policy=SessionPolicy(thinking="high")
                     )
                 assert "borrowed" not in plain._host._session_handles
                 assert "borrowed" not in plain._host._sessions
@@ -211,9 +514,9 @@ def test_enabled_session_missing_pair_refuses_before_dispatch(tmp_path, missing)
     asyncio.run(case())
 
 
-@pytest.mark.parametrize("mode", ["auto", "", True, None])
+@pytest.mark.parametrize("mode", ["", True, None])
 def test_session_thinking_mode_rejects_invalid_values(mode):
-    with pytest.raises(ValueError, match="thinking"):
+    with pytest.raises(ValueError, match="nonempty string"):
         SessionPolicy(thinking=mode)
 
 
@@ -232,12 +535,12 @@ def test_timed_out_session_preserves_confirmed_thinking(tmp_path):
         async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: response)) as client:
             session = await Session.open(
                 tmp_path,
-                policy=SessionPolicy(thinking="enabled", turn_seconds=2),
+                policy=SessionPolicy(thinking="high", turn_seconds=2),
                 **_wire_options(client, stream=True),
             )
             try:
                 receipt = await asyncio.wait_for(session.send("Wait", key="wait"), timeout=15)
-                assert receipt["state"] == "failed" and receipt["thinking"] == "enabled", receipt
+                assert receipt["state"] == "failed" and receipt["thinking"] == "high", receipt
                 assert receipt["error"]["error_code"] == "react_wall_clock_exceeded"
                 nodes, objects, _ = _export(session.audit, receipt["turn_id"])
                 [attempt] = [n for n in nodes if n["kind"] == "physical_attempt"]

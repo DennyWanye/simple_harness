@@ -156,6 +156,47 @@ def channel(rows, name):
     return b"".join(r["content"] for r in rows if r["channel"] == name).decode()
 
 
+@pytest.mark.parametrize(
+    ("bound_id", "callback_fails"), [("q", False), ("q", True), ("other", False)]
+)
+def test_reasoning_preview_receives_only_clean_text_and_cannot_abort_call(
+    tmp_path, parts_before_seal, caplog, bound_id, callback_fails
+):
+    from simple_harness.providers.openai_compatible import reasoning_preview
+
+    previews = []
+
+    def observe(text):
+        previews.append(text)
+        if callback_fails:
+            raise RuntimeError("preview unavailable")
+
+    chunks = [
+        delta({"reasoning_content": "before Bea"}),
+        delta({"reasoning_content": "rer abcdefgh after "}),
+        delta({"reasoning_details": [{"type": "reasoning.encrypted", "data": "sealed"}]}),
+        delta({"reasoning_details": [{"type": "opaque_ref", "ref": "reference"}]}),
+        delta({"reasoning_details": [{"type": "vendor.unknown", "value": "unknown"}]}),
+        delta({"content": "answer"}, "stop"),
+        event({"choices": [], "usage": USAGE}),
+        DONE,
+    ]
+    with execution(tmp_path / "e.db") as (db, uow, lease):
+        token = reasoning_preview.set((bound_id, observe))
+        try:
+            result = asyncio.run(invoke(uow, lease, chunks))
+        finally:
+            reasoning_preview.reset(token)
+        sealed_attempt(db)
+    assert result.message.content == "answer"
+    rows = parts_before_seal
+    assert {"opaque", "opaque_ref", "unrecognized"} <= {r["channel"] for r in rows}
+    assert channel(rows, "reasoning") == "before <redacted:bearer_token> after "
+    expected = [r["content"].decode() for r in rows if r["channel"] == "reasoning"]
+    assert previews == (expected if bound_id == "q" else [])
+    assert ("reasoning preview failed" in caplog.text) == callback_fails
+
+
 def test_success_projects_ui_and_audit_but_executes_original_arguments(tmp_path, parts_before_seal):
     ui = []
     args = '{"password":"private value","number":42}'

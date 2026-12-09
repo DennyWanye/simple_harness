@@ -23,9 +23,11 @@ DEEPSEEK_OFFICIAL_HOSTS = frozenset({"api.deepseek.com"})
 MODEL_ALIASES = {"deepseek-v4-flash": "deepseek-flash"}
 #: 认证计数器认的两个线路名字。
 DEEPSEEK_COUNTER_MODELS = frozenset({"deepseek-flash", "deepseek-v4.1-flash"})
+#: DeepSeek 文档列出这三档，2026-12-10 在现用线路上实测，三档的思考用量可区分。
+DEEPSEEK_THINKING_LEVELS = ("low", "high", "max")
 #: 思考池连同开关一起显式送出的努力档（2026-09-24 在转发线路上实测：只开开关 0/6 次出思考，
 #: 开关加档位 11/11 次都出）；"high" 是 DeepSeek 文档的默认值，对官方端点不改变任何东西。
-THINKING_EFFORT = "high"
+DEEPSEEK_DEFAULT_EFFORT = "high"
 #: 新任务上下文窗口可选的三档（token）。
 CONTEXT_INPUT_CHOICES = (262_144, 524_288, 614_400)
 
@@ -209,10 +211,10 @@ def host_settings_from_mapping(section: Mapping[str, Any] | None) -> HostSetting
         max_actions_per_turn=raw["max_actions_per_turn"]
         if type(raw.get("max_actions_per_turn")) is int and raw["max_actions_per_turn"] > 0
         else defaults.max_actions_per_turn,
-        tool_search=raw.get("tool_search")
+        tool_search=raw["tool_search"]
         if type(raw.get("tool_search")) is bool
         else defaults.tool_search,
-        main_session_sandbox_run=raw.get("main_session_sandbox_run")
+        main_session_sandbox_run=raw["main_session_sandbox_run"]
         if type(raw.get("main_session_sandbox_run")) is bool
         else defaults.main_session_sandbox_run,
         max_concurrency=bounded("max_concurrency", 1, 4),
@@ -249,7 +251,8 @@ __all__ = (
     "DEEPSEEK_OFFICIAL_HOSTS",
     "MODEL_ALIASES",
     "NO_COUNTER_REASON",
-    "THINKING_EFFORT",
+    "DEEPSEEK_THINKING_LEVELS",
+    "DEEPSEEK_DEFAULT_EFFORT",
     "HostSettings",
     "ModelConfig",
     "host_settings_from_mapping",

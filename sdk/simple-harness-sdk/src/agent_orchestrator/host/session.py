@@ -55,8 +55,8 @@ class SessionPolicy:
     thinking: str = "disabled"
 
     def __post_init__(self) -> None:
-        if self.thinking not in ("enabled", "disabled"):
-            raise ValueError("thinking must be enabled or disabled")
+        if not isinstance(self.thinking, str) or not self.thinking:
+            raise ValueError("thinking must be a nonempty string")
         for name in ("max_model_calls", "max_tool_calls"):
             if type(getattr(self, name)) is not int or getattr(self, name) < 1:
                 raise ValueError(f"{name} must be a positive integer")
@@ -131,6 +131,15 @@ class Session:
                     )
                 if frozen is not None and frozen != configuration:
                     raise SessionError("session_config_frozen", "use the original policy")
+                if self.policy.thinking != "disabled":
+                    status = chat_thinking_status(host)
+                    if self.policy.thinking not in status["levels"]:
+                        choices = ["disabled", *status["levels"]]
+                        reason = status["reason"] or "unsupported thinking level"
+                        raise SessionError(
+                            "chat_unavailable" if not status["available"] else "invalid_request",
+                            f"{reason}: available values {choices}",
+                        )
                 self._store.put("meta", "configuration", configuration)
                 if self._store.get("meta", "continuation_epoch") is None:
                     self._store.put("meta", "continuation_epoch", 0)
@@ -1269,20 +1278,23 @@ class Session:
             finally:
                 self._current_input = None
 
-    def _piece(self, piece: Mapping[str, Any]) -> None:
+    def _piece(self, piece: Mapping[str, Any], *, kind: str = "text_delta") -> None:
         if not self._current_input:
             return
         self._check_owner()
         with self._store.transaction():
             seq = self._store.get("meta", "sequence")
             event = self._store.event(
-                "text_delta",
+                kind,
                 key=f"piece:{seq + 1}",
                 durable=False,
                 turn_id=self._current_input["turn_id"],
-                text=piece.get("text"),
+                **({"text": piece.get("text")} if kind == "text_delta" else {}),
                 generation=piece.get("generation"),
             )
+        if kind == "reasoning_delta":
+            # 流投影已脱敏，逐片再按 JSON 字段解释会破坏文本边界。
+            event["text"] = piece["text"]
         for queue in self._subscribers:
             if not queue.full():
                 queue.put_nowait(event)

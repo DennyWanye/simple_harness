@@ -343,3 +343,189 @@ def test_global_subscription_turn_ids_follow_each_turn(tmp_path):
             await host.close()
 
     asyncio.run(asyncio.wait_for(case(), timeout=120))
+
+
+def _thinking_reply(thought, text):
+    data = (
+        _event(_chunk({"reasoning_content": thought}))
+        + _event(_chunk({"content": text}, finish="stop", usage=_USAGE))
+        + "data: [DONE]\n\n"
+    )
+    return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_Bytes(data))
+
+
+async def _reasoning_until_committed(session):
+    parts = []
+    async for event in session.events():
+        if event["kind"] == "reasoning_delta":
+            parts.append(event)
+        if event["kind"] == "turn_committed":
+            return parts
+
+
+def test_concurrent_sessions_using_one_provider_isolate_their_reasoning(tmp_path):
+    from test_session import _wire_options
+
+    from agent_orchestrator.host import SessionPolicy
+
+    async def case():
+        barrier = asyncio.Barrier(2)
+        markers = ("east-fixture", "west-fixture")
+
+        async def transport(request):
+            body = json.loads(request.content)
+            [marker] = [tag for tag in markers if tag in str(body["messages"])]
+            assert body["reasoning_effort"] == "high"
+            # 两条请求都进入同一线路后才回包，串行执行不能满足这个断言。
+            await barrier.wait()
+            return _thinking_reply("thought-" + marker, "answer-" + marker)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
+            options = _wire_options(client, stream=True)
+            async with OrchestrationHost(tmp_path, **options) as host:
+                events = []
+                host.output_stream.subscribe(events.append)
+
+                async def turn(marker):
+                    session = await host.open_session(marker, policy=SessionPolicy(thinking="high"))
+                    assert leaf_providers(session._chat._pool().profile.provider) == [
+                        options["thinking_provider"]
+                    ]
+                    async with asyncio.TaskGroup() as group:
+                        preview = group.create_task(_reasoning_until_committed(session))
+                        receipt = await session.send(marker, key="same-key")
+                        assert receipt["state"] == "committed"
+                    assert "".join(e["text"] for e in preview.result()) == "thought-" + marker
+                    assert {e["turn_id"] for e in preview.result()} == {receipt["turn_id"]}
+
+                await asyncio.gather(*(turn(marker) for marker in markers))
+                for marker in markers:
+                    assert (
+                        "".join(
+                            e["text"]
+                            for e in events
+                            if e["kind"] == "piece" and e["session_id"] == marker
+                        )
+                        == "answer-" + marker
+                    )
+                assert "thought-" not in json.dumps(events)
+
+    asyncio.run(asyncio.wait_for(case(), timeout=45))
+
+
+def _record_parser_previews(monkeypatch):
+    from simple_harness.providers import openai_compatible
+
+    callbacks = []
+
+    def stream(**options):
+        callbacks.append(options["on_reasoning"])
+        return ChatStream(**options)
+
+    monkeypatch.setattr(openai_compatible, "ChatStream", stream)
+    return callbacks
+
+
+def test_mission_thinking_call_has_no_preview_inside_active_session(
+    tmp_path, monkeypatch, recovery_owner_identity
+):
+    from test_session import _wire_options
+
+    from agent_orchestrator.deployment.native_pools import native_profile_id
+    from agent_orchestrator.host import SessionPolicy
+    from simple_harness.providers.openai_compatible import reasoning_preview
+
+    callbacks = _record_parser_previews(monkeypatch)
+
+    async def case():
+        global_events = []
+
+        async def transport(request):
+            body = json.loads(request.content)
+            assert body["reasoning_effort"] == "high"
+            if "session-probe-input" not in str(body["messages"]):
+                binding = reasoning_preview.get()
+                if binding is not None:
+                    assert binding[0] != request.headers["X-Client-Request-Id"]
+                return _thinking_reply("mission-private", "mission-body")
+            # 从会话调用内部驱动真实任务，让任务即使继承了会话上下文也必须按请求号隔离。
+            profile = native_profile_id(host.settings.context_input_tokens, thinking=True)
+            mid = host.create_mission(
+                {
+                    "goal": "Write notes.",
+                    "success_criteria": ["file:notes.md"],
+                    "runtime_profile_id": profile,
+                    "idempotency_key": "mission-probe",
+                }
+            )["mission_id"]
+            async with asyncio.timeout(20):
+                while not callbacks:
+                    await host.run_once()
+                    await asyncio.sleep(0)
+            host.cancel(mid)
+            return _thinking_reply("session-private", "session-body")
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
+            options = _wire_options(client, stream=True)
+            async with OrchestrationHost(tmp_path, auto_mode=True, **options) as host:
+                host.output_stream.subscribe(global_events.append)
+                session = await host.open_session("active", policy=SessionPolicy(thinking="high"))
+                async with asyncio.TaskGroup() as group:
+                    preview = group.create_task(_reasoning_until_committed(session))
+                    receipt = await session.send("session-probe-input", key="fixed")
+                    assert receipt["state"] == "committed"
+                assert any(e.get("text") == "mission-body" for e in global_events)
+                assert len(callbacks) >= 2
+                assert all(callback is None for callback in callbacks[:-1])
+                assert callable(callbacks[-1])
+                assert "".join(e["text"] for e in preview.result()) == "session-private"
+                assert "-private" not in json.dumps(global_events)
+
+    asyncio.run(asyncio.wait_for(case(), timeout=60))
+
+
+def test_timed_out_reasoning_callback_drops_late_pieces_across_turns(tmp_path, monkeypatch):
+    from test_session import _wire_options
+
+    from agent_orchestrator.host import Session, SessionPolicy
+
+    callbacks = _record_parser_previews(monkeypatch)
+
+    class Paused(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield _event(_chunk({"reasoning_content": "first-preview"})).encode()
+            await asyncio.Event().wait()
+
+    async def case():
+        def transport(request):
+            if not callbacks:
+                return httpx.Response(
+                    200, headers={"content-type": "text/event-stream"}, stream=Paused()
+                )
+            # 旧请求在下一回合活跃时迟到，也不能取得新回合的序号。
+            callbacks[0]("late-during-next-turn")
+            return _thinking_reply("next-preview", "next-answer")
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
+            session = await Session.open(
+                tmp_path,
+                policy=SessionPolicy(thinking="high", turn_seconds=2),
+                **_wire_options(client, stream=True),
+            )
+            try:
+                async with asyncio.TaskGroup() as group:
+                    preview = group.create_task(_reasoning_until_committed(session))
+                    failed = await session.send("first", key="first")
+                    assert failed["error"]["error_code"] == "react_wall_clock_exceeded"
+                    [previous] = callbacks
+                    previous("late-after-timeout")
+                    committed = await session.send("next", key="next")
+                    assert committed["state"] == "committed"
+                assert [(e["turn_id"], e["text"]) for e in preview.result()] == [
+                    (failed["turn_id"], "first-preview"),
+                    (committed["turn_id"], "next-preview"),
+                ]
+            finally:
+                await session.close()
+
+    asyncio.run(asyncio.wait_for(case(), timeout=25))

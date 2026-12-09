@@ -34,6 +34,7 @@ from weakref import WeakValueDictionary
 import httpx
 
 from simple_harness.execution.provider_admission import LocalProviderAdmission
+from simple_harness.providers.base import REASONING_EFFORTS
 from simple_harness.providers.redaction import SecretRedactor
 
 if TYPE_CHECKING:
@@ -105,11 +106,18 @@ from .provider import (
     deepseek_counter,
     is_deepseek,
     requested_model,
+    thinking_on_client,
     upper_bound_counter,
 )
 from .script_runner import SandboxScriptRunner
 from .session_chat import chat_thinking_status
-from .settings import NO_COUNTER_REASON, HostSettings, ModelConfig, SandboxOptions
+from .settings import (
+    DEEPSEEK_THINKING_LEVELS,
+    NO_COUNTER_REASON,
+    HostSettings,
+    ModelConfig,
+    SandboxOptions,
+)
 from .tokenizer import ensure_deepseek_tokenizer, tokenizer_matches
 
 logger = logging.getLogger(__name__)
@@ -412,6 +420,7 @@ class OrchestrationHost:
         #: 任务池在用的认证计数器实例（聊天池必须用同一个：上界计数器的 meter_factory 只认自己）
         self._pool_counter: Any = None
         self._thinking_pool_counter: Any = None
+        self._chat_thinking_pairs: dict[str, tuple[Any, Any] | None] = {}
         self.thinking_provider: Any = None
         self.config: Any = None
         self.policy: Any = None  # DeploymentPolicy
@@ -616,6 +625,26 @@ class OrchestrationHost:
             "view": binding.view,
         }
 
+    def _chat_thinking_pair(self, level: str) -> tuple[Any, Any]:
+        pair = self._chat_thinking_pairs[level]
+        if pair is None:
+            # 非默认档只在建会话时加载，沿用现有连接池和分词文件。
+            assert self._http_client is not None and self.model is not None
+            assert self._tokenizer_path is not None
+            provider = thinking_on_client(
+                self._http_client, self.model, level, self.secret_values()
+            )
+            counter = deepseek_counter(
+                self.model,
+                self._tokenizer_path,
+                thinking="enabled",
+                reasoning_effort=level,
+                state_dir=self.root,
+            )
+            pair = self.output_stream.attach(provider), counter
+            self._chat_thinking_pairs[level] = pair
+        return pair
+
     def _counters(self) -> tuple[Any, Any]:
         """``(普通计数器, 思考计数器)``；没有认证计数器就 ``(None, None)``。"""
 
@@ -737,6 +766,13 @@ class OrchestrationHost:
         self._thinking_pool_counter = (
             thinking_counter if self.thinking_provider is not None else None
         )
+        self._chat_thinking_pairs.clear()
+        default = getattr(self.thinking_provider, "reasoning_effort", None)
+        if self._thinking_pool_counter is not None and default in REASONING_EFFORTS:
+            # 注入的线路只公布它实际发送的一档。内置线路在用户首次选档时创建对应的计数器。
+            if self._given_provider is None and self._given_counter is None:
+                self._chat_thinking_pairs.update(dict.fromkeys(DEEPSEEK_THINKING_LEVELS))
+            self._chat_thinking_pairs[default] = self.thinking_provider, self._thinking_pool_counter
         meter_factory = (
             counter.meter_factory
             if counter is not None and hasattr(counter, "meter_factory")
@@ -1000,6 +1036,7 @@ class OrchestrationHost:
 
     async def _close_runtime(self) -> None:
         self._thinking_pool_counter = None
+        self._chat_thinking_pairs.clear()
         orchestrator, self.orchestrator = self.orchestrator, None
         self.control = None
         self.deployment.bind(None, None)

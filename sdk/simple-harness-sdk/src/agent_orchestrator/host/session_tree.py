@@ -17,7 +17,7 @@ from .session_ledger import SessionError, digest
 
 _UNSET = object()
 
-CONFIG_VERSION = 5
+CONFIG_VERSION = 6
 PROTOCOL_VERSION = 3
 MAX_DEPTH = 1
 

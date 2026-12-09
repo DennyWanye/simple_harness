@@ -1,6 +1,6 @@
-最后更新：2026-12-09（`sdk/chat-thinking` 工作树源码）。
+最后更新：2026-12-10（`sdk/chat-thinking-levels` 工作树源码）。
 
-SDK Session 文字聊天支持按会话开启思考。模式随策略冻结，AIPhone 可在新段切换，并从回合审计核对每次请求和返回的思考块。[接入与运行审计](../sdk/simple-harness-sdk/docs/orchestration-host.md#运行审计)
+SDK 会话文字聊天可按模型公布的档位开段，内置 DeepSeek 提供 `low / high / max`。切换档位需新建 Session。开启思考的文字回合通过 `reasoning_delta` 实时提供脱敏后的公开思考。[SDK 编排架构与验证](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)
 
 SDK 工作树新增 Host 级独立任务审计和已提交会话回合的分页枚举。AIPhone 可从创建回执中的 Mission 编号读取调用树；接口、授权与源码验证见 [SDK 编排架构](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)。
 

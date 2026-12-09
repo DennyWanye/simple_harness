@@ -1,8 +1,16 @@
-最后更新：2026-12-09（`sdk/chat-thinking` 工作树源码）。
+最后更新：2026-12-10（`sdk/chat-thinking-levels` 工作树源码）。
 
-### Session 文字聊天的思考模式
+### Session 文字聊天的思考强度
 
-Session 以冻结的 `SessionPolicy.thinking` 选择 provider、配套的认证计数器和起步输出额度，策略摘要进入执行库的 profile_id。默认模式为 `disabled`。选择 `enabled` 时与 Mission 思考池共用 32,768 token 起步常量。Host 仅在思考对齐备时报告可用。子会话继承父策略，恢复继续使用原 profile。配置版本为 5，协议为 3，v4 会话需新数据根。[策略与 AIPhone 接入](../docs/orchestration-host.md#运行审计)
+Session 配置 v6 将 `disabled` 或当前线路的强度档冻结在 `SessionPolicy.public()`，每档有独立的 profile_id。新会话默认 `disabled`，应用可按 Host 返回的默认档开段。内置 DeepSeek 提供 `low / high / max`，默认档为 `high`。默认档与 Mission 共用 provider 和认证计数器，其他档按需构建并复用 HTTP client 和分词文件。计数器把档位纳入请求渲染与指纹。三档起步输出均为 32,768 token。转发线路的非默认档使用 `RelayDeepSeekCounter`，Host 重建运行时后重新构造该档的 provider 和计数器。注入线路须声明内核接受的 `reasoning_effort`。配置 v5 及更早版本需要新数据根，协议版本为 3。[线路与回执验证](../tests/orchestrator/host/test_session.py) · [转发与重建验证](../tests/orchestrator/host/test_provider.py)
+
+开启思考的 Session 文字执行者通过模块级 `ContextVar` 绑定可选预览，流式适配器只对匹配的模型请求号取出回调。Mission 请求没有思考预览回调。正文沿用 provider 实例上的 `delta_sink`。流解析器在 `StreamRedactor` 处理后从同一个 `reasoning` 分段写入审计并发出预览，`opaque`、`opaque_ref` 和 `unrecognized` 只走审计。Session 将预览发布为临时 `reasoning_delta`，和 `text_delta` 共用会话序号。订阅者按 `(turn_id, generation)` 分段，在段内按 `seq` 分别拼接两类文本。工具调用前后为同一回合的两次生成。实时思考使用流级脱敏，回合结束后下游应使用审计 `physical_attempt` 经过字段级脱敏的思考正文重画。独立 `host.chat()`、Mission 和关闭思考的会话使用原输出路径。[事件与补读](../docs/orchestration-host.md#运行审计) · [投影验证](../tests/providers/test_audit_stream_parts.py)
+
+2026-12-10 工作树定向回归覆盖 22 个文件，共 494 项，0 失败、0 跳过。两个并发 Session 共用同一 high 线路时，各自只收到本回合的思考，宿主全局输出流的文本片段仅含正文。[并发与迟到事件测试](../tests/orchestrator/host/test_chat_streaming.py)
+
+源码清单经 reader 核对 883 项，正式发布门为 `NOT_RUN`。本地证据为仓库根目录下的 `.local-test-evidence/2026-12-10/session-thinking-review-three/verified.xml`，SHA-256 为 `fd879163c18b8f9ed7db85e4a496dc866f77eaa15b0088e876fefdb58557c197`。
+
+### 2026-12-09 思考开关的验证记录
 
 定向测试在 HTTP 边界核对了关闭模式的旧请求字节、开启模式的两轮工具请求和 `reasoning_content` 回放。两个物理尝试的公开思考均可按 `text / complete` 读取。工具结果落盘后强制退出，跨进程恢复和同键重试共计两次出站。停在 SSE 思考分段后的回合按时限失败，reader 仍读到已确认的 7 字节。[请求与审计](../tests/orchestrator/host/test_session.py) · [进程恢复](../tests/orchestrator/host/test_session_replay.py)
 
