@@ -1,4 +1,12 @@
-最后更新：2026-12-09（`sdk/audit-export` 工作区源码，审计导出单元 5）。
+最后更新：2026-12-09（`sdk/audit-standalone`，审计导出第 6 步工作树源码）。
+
+### Host 级审计与会话补档
+
+`host.audit()` 以当前数据根为界。Mission 按租户与创建事务写入的第 1 版需求授权主体核验，包含该主体通过会话委派的任务。独立 SDK Run 按装配执行库、profile 激活回执和执行会话用户核验。Host reader 的 manifest 中 `session_id` 为 null，回合查询使用会话 reader。两种 reader 共用 Mission、执行图、分页、正文与 JSONL 实现。[独立任务与 Run 验证](../tests/orchestrator/host/test_audit_standalone.py)
+
+`session.turns()` 和 `host.session_turns(session_id)` 按持久事件序号对已提交回合分页，返回与 `history()` 相同的单条投影。reader 的正文缓存以 16 MiB 为硬上限，超限对象分块重渲染。[回合分页验证](../tests/orchestrator/host/test_session.py) · [缓存边界验证](../tests/orchestrator/host/test_audit_reader.py)
+
+第 6 步指定的 11 个测试文件共 253 项通过、0 失败、0 跳过。独立 Mission 的每个角色调用与提供方计数一致，产物正文通过哈希核对，Mission 与 Run 的分页、正文和 JSONL 读取前后业务数据库及 WAL 字节一致。本地证据为仓库根目录下的 `.local-test-evidence/2026-12-09/audit-step6/final.xml`，SHA-256 为 `3f2c7357f5b4f01b12f2491ed3a3c5c8f384f59e1297f36e728affe306a4b41d`。
 
 ### 公开运行审计
 

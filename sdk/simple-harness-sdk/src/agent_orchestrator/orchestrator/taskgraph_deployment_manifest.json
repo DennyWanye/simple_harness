@@ -1,11 +1,6 @@
 {
-  "acceptance_evidence": {
-    "gate_run_at": "2026-12-08T21:14:01+00:00",
-    "gate_sha256": "7a2368476748b0b01513837a02feea6cdd4bdf8f77ed261b12f613e6c7364934",
-    "gate_status": "PASS",
-    "source_files_sha256": "c189e9d0db2cfb91e219da8a836ddf75bab73e498016c0a456628c3e938c9472"
-  },
-  "deployment_id": "521b2adbfec35173e87fbd54942f4efd41367e775535a068b3bee992be6e5670",
+  "acceptance_evidence": null,
+  "deployment_id": "f54426ae27d457c6dc89ea38ea4188d67d0a9e31d48f49fa3f1b1d233580f39f",
   "schema": "taskgraph-htn-wiring-derivation-v1",
   "source_files": {
     "agent_orchestrator/__init__.py": "eb50152258b356bc7866e55823fc45c7209cb6150efe205dd03c40c33beedbc2",
@@ -174,11 +169,11 @@
     "agent_orchestrator/host/__init__.py": "1be0404d1d402d2dfb228b9b817e7557034a6da32c0af780fec70d60f476b6ed",
     "agent_orchestrator/host/_audit_execution.py": "0ad93b892488da90f9a7ce1baf4e8a94d56e7d97fdb4d782ee5c9585f4b896bb",
     "agent_orchestrator/host/_audit_execution_projection.py": "034091bf1d1137a2cffba0e203580320b1e94b719fe38e25a39658cc7a0e569a",
-    "agent_orchestrator/host/_audit_graph.py": "db1068f6a4f93335d802e7cc60e609f08da93350cea2f7d5b2fae0b502a7d0ae",
+    "agent_orchestrator/host/_audit_graph.py": "ef9a11278cd7bde1232d320f1a9eb908cd92cfa1ca25b9ec867f3e022325ba9c",
     "agent_orchestrator/host/_audit_jsonl.py": "8b2cd9f6d735ec945e7873e52ed54436ae6fbf4c93e90ef57dea65aad6a122a0",
     "agent_orchestrator/host/_audit_mission.py": "5a699efd0b10f052c295bd49831b75ae2dcd2ed5a61fb17ae338020389da61e5",
-    "agent_orchestrator/host/_audit_reader.py": "5117ea4a705d3f57699213ef94563b5ee1b9fd8f65ce02b6a313209eb618396f",
-    "agent_orchestrator/host/_audit_source.py": "a4442b92054806a691c4bc34cda671a06bc26e26c6501396d8e4e69b65fdd21c",
+    "agent_orchestrator/host/_audit_reader.py": "813559808ca86f8164454973958011841102e3dbfe790c4a39499436a77a352b",
+    "agent_orchestrator/host/_audit_source.py": "3dc97bea13308f4dca960485a17dac2ec5638643865723166b6dc448f0823d02",
     "agent_orchestrator/host/audit.py": "84fa932277a7764c7694f7be114b068ac812519a4e8c75ea4488f05a46911a97",
     "agent_orchestrator/host/authorization.py": "8ce39bcc0b17bfbbe737ee8a1eaca44d88a7da064230b5086d1efdb274b971a3",
     "agent_orchestrator/host/chat.py": "48dba0578819e046c77db1b519b22eedf5bca3b39437f9ca40bacd2cc8c02ec9",
@@ -186,7 +181,7 @@
     "agent_orchestrator/host/delegation.py": "efd8e9e350bd5cda63397d59b0e85fb773b9c6bb8bab6e4d2fa06e62f3e0d3bf",
     "agent_orchestrator/host/embedding.py": "ac37172e30842aec43c0af0ac81a4a7b35094fadda0c5fcae8f8efddcef22d48",
     "agent_orchestrator/host/goals.py": "1c949b8d83d3c09a6bc1a6168193dff051e6e82e2488aa8a51af6e77ae998330",
-    "agent_orchestrator/host/host.py": "d6a436ce9e7628a1559d40711886c2648f7ad60687f56d1d5fb13f972a5a280e",
+    "agent_orchestrator/host/host.py": "131ee791acecfc00929e961694fe2a605605a78602142c887ed675fb2dc28e7f",
     "agent_orchestrator/host/inbox.py": "e315c78694c3124123e89edd5a61e3f6a19915be400636cf12d9000260c14743",
     "agent_orchestrator/host/instance_lock.py": "4b2f3787ad479e51e45095216e93eac3673340e64caba70d3e8a4a30b7b26e82",
     "agent_orchestrator/host/offline.py": "28cb5277259b6fcbc4f7c9155a4cfd2862a8a50a637d68b9e994d766bb77d02a",
@@ -195,9 +190,9 @@
     "agent_orchestrator/host/recovery_report.py": "afa25d5d4d812167dd72d23c7ee13ea7cbafca51a9add5affbc86f0f9eb7d3e5",
     "agent_orchestrator/host/sandbox_doctor.py": "b28434e449bee596487d8ed78eca94fef104f76d7ad50d0d6f3a694ef9161eae",
     "agent_orchestrator/host/script_runner.py": "9ac0b54f3487b6367a7f7b7f4f1a5d9acbc177b9620b7d35aceba2c89fa74736",
-    "agent_orchestrator/host/session.py": "29ddcf992acb99340805be0fd7e6d37f391ad2f0709f674df536b437f58320ee",
+    "agent_orchestrator/host/session.py": "99879daf15716ff22364b18573cd4ba7333702c03b169cbda3a435cbf437bff3",
     "agent_orchestrator/host/session_chat.py": "2e3605c43f00b6b29ebc983d783cc4b015d09d6df20927ab3c24845fa89441d3",
-    "agent_orchestrator/host/session_ledger.py": "dea71d77b1286ab6cb71ddf1d6818bb07686485d6b3cdf40067b12f4ab01e6f7",
+    "agent_orchestrator/host/session_ledger.py": "264654e7fa494d96e5d77e66a753ee695dc82e75c3a18341a3b91f052d0a761e",
     "agent_orchestrator/host/session_tree.py": "97a210c28a5478a6d48b09b63539fdf9c8dc2593839c6b33f9790f25ba03b2d7",
     "agent_orchestrator/host/sessions.py": "9d15d0e6a7ebf971fa1aec5cf4f25982480782ce6eefb204f163a070d7b4f368",
     "agent_orchestrator/host/settings.py": "0581b64ea802b1f26fdd1b065d3a2ef8d2a99845aac80ed868d430a6c6e805df",
@@ -892,7 +887,7 @@
     "simple_harness/workflows/personal_v1/ports.py": "1e5ec7df071b3ab19729f0768811fcc5544fd6a89421b4b34f7f5dde28ead1de",
     "simple_harness/workflows/personal_v1/selection.py": "c65c5e41abebfacc359bff6fe79f39b3cd87f0ff2739e2b398215ccd9dde033f"
   },
-  "taskgraph_acceptance": "VALIDATED",
+  "taskgraph_acceptance": "NOT_RUN",
   "upstream": {
     "business_replay": "CONSISTENT",
     "business_replay_receipt_sha256": "ba06c71d6123c2726041d11fe385cfec01cb57bef29ff9b22f6d9551cda05887",

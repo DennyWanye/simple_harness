@@ -1,4 +1,6 @@
-最后更新：2026-12-09（`sdk/audit-export`，审计导出单元 5）。
+最后更新：2026-12-09（`sdk/audit-standalone`，审计导出第 6 步工作树源码）。
+
+SDK 的 Host reader 支持从 Mission 创建回执直接查任务执行和产物，及从已装配执行库查独立 Run。会话补档可用 `host.session_turns(session_id)` 在原身份下续读文本和语音回合。[授权、示例与分页约定](../sdk/simple-harness-sdk/docs/orchestration-host.md#运行审计)
 
 Session 和 Host 的运行审计共用只读入口。同一会话复用 reader，连续分块读取已脱敏的工具结果时复用可达成员与正文投影。首读固定成员和各库高水位，后续页面用业务主键读当前状态。历史 Session 验证覆盖数据库与 WAL 的读前读后字节、游标持有期间的 checkpoint，以及跨主体和跨数据根拒绝。流式思考中断时只导出已确认的片段，导出方将物理尝试的缺口写入最终覆盖结果。[实现边界与证据](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)
 

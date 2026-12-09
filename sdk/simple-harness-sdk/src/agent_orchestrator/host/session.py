@@ -24,7 +24,14 @@ from .host import OrchestrationHost
 from .inbox import SessionInbox, request_version
 from .recovery_report import build_recovery_report
 from .session_chat import COMMAND_SCHEMAS, RESERVED_TOOLS, SessionChatService
-from .session_ledger import SessionError, SessionLedger, digest, encoded
+from .session_ledger import (
+    SessionError,
+    SessionLedger,
+    digest,
+    encoded,
+    history_turn,
+    read_session_turns,
+)
 from .session_tree import CONFIG_VERSION, PROTOCOL_VERSION, Children, Commands, registered_parent
 
 if TYPE_CHECKING:
@@ -1845,20 +1852,15 @@ class Session:
 
     def history(self, *, limit: int = 50) -> list[dict[str, Any]]:
         return [
-            {
-                "turn_id": r["turn_id"],
-                "input": r["input"],
-                "text": r["receipt"]["text"],
-                **(
-                    {"tool_calls": r["receipt"].get("tool_calls", [])}
-                    if r.get("engine") == "voice"
-                    else {}
-                ),
-                **({"playback": r["receipt"]["playback"]} if "playback" in r["receipt"] else {}),
-            }
+            history_turn(r)
             for r in self._store.rows("turns")
             if r.get("receipt") and r["receipt"]["state"] == "committed"
         ][-max(1, min(50, limit)) :]
+
+    def turns(self, *, after: str | None = None, limit: int = 100) -> dict[str, Any]:
+        """按提交顺序读取文字与语音回合；用返回的 next 续读。"""
+        self._check_open()
+        return read_session_turns(self._host, self.session_id, after=after, limit=limit)
 
     def inbox(self) -> list[dict[str, Any]]:
         return self._store.rows("inbox")

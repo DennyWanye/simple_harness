@@ -1,4 +1,6 @@
-最后更新：2026-12-09（`sdk/audit-export`，审计导出单元 5）。
+最后更新：2026-12-09（`sdk/audit-standalone`，审计导出第 6 步工作树源码）。
+
+SDK 工作树的 `host.audit()` 支持以任务库和执行库为根导出，`session.turns()` 提供已提交回合的分页枚举。源码版本仍为 opt.234，候选源码的 TaskGraph 部署清单已重新生成，部署验收状态为 `NOT_RUN`。[SDK 架构与定向验证](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)
 
 SDK 的 `agent_orchestrator.host.audit` 是分页、公开内容和 JSONL 的公共契约，`agent_orchestrator.host` 重导出所有契约及离线校验函数。消费者用已有 Host 的身份查看历史。数据根代次、主体、Session、scope 与运行中的 owner 限定内容引用的使用范围。SDK 版本及宿主安装身份仍按原发布流程管理。[使用示例](../sdk/simple-harness-sdk/docs/orchestration-host.md#运行审计)
 

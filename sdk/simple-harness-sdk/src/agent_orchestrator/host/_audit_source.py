@@ -95,7 +95,12 @@ def node_id(store_id: str, kind: str, local_id: str) -> str:
 
 class Graph(ExitStack):
     def __init__(
-        self, host: OrchestrationHost, session_id: str, scope: AuditScope, *, capture: bool = True
+        self,
+        host: OrchestrationHost,
+        session_id: str | None,
+        scope: AuditScope,
+        *,
+        capture: bool = True,
     ):
         super().__init__()
         self.host = host
@@ -127,7 +132,8 @@ class Graph(ExitStack):
     def __enter__(self) -> Graph:
         super().__enter__()
         # 独立聊天和 Session 可重名。新建此前缺席的 Session 账后要重做权限遍历。
-        self.observe_file(self.root / "sessions" / self.session_id / "session.sqlite3")
+        if self.session_id is not None:
+            self.observe_file(self.root / "sessions" / self.session_id / "session.sqlite3")
         self.enter_context(observe_blob_reads(self.observe_file))
         return self
 

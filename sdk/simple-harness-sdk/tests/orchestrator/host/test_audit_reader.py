@@ -596,6 +596,36 @@ def test_audit_reader_identity_is_shared_by_session_and_host(tmp_path):
     asyncio.run(case())
 
 
+def test_oversized_content_reads_in_chunks_without_retaining_body(tmp_path, monkeypatch):
+    from agent_orchestrator.host import _audit_reader
+
+    async def case():
+        host = await _host(tmp_path)
+        try:
+            session = await host.open_session()
+            text = "审计正文" * 20
+            turn = await session.send(text, key="oversized")
+            scope = AuditScope("turn", turn["turn_id"])
+            ref = next(
+                ref
+                for node in session.audit.page(scope).nodes
+                for ref in node.content
+                if ref.channel == "user_input"
+            )
+            # 用空缓存开始，单独计量目标正文，排除同一页其他节点的缓存。
+            reader = _audit_reader.Reader(host, session.session_id)
+            monkeypatch.setattr(_audit_reader, "_MAX_BODY_BYTES", ref.confirmed_bytes - 1)
+            chunks = []
+            for offset in range(0, ref.confirmed_bytes, 31):
+                chunks.append(reader.content(scope, ref.id, offset=offset, size=31))
+                assert reader._body_bytes == 0
+            assert b"".join(chunks) == text.encode()
+        finally:
+            await host.close()
+
+    asyncio.run(case())
+
+
 def test_member_budget_evicts_oldest_cursor_across_scopes(tmp_path, monkeypatch):
     from agent_orchestrator.host import _audit_reader
 
