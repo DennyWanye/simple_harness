@@ -1,6 +1,8 @@
-最后更新：2026-12-09（审计导出第 6 步在 `sdk/audit-standalone` 验证，桌面 Host 钉 opt.233）。
+最后更新：2026-12-09（SDK opt.235：独立任务审计与回合分页已合并 main 并发版源码；桌面 Host 按用户决定仍钉 opt.233）。
 
 **SDK 运行审计第 6 步**已在工作树验证 Host 直接创建及会话委派 Mission 的导出、无 Agent 的独立 Run、回合分页续读与缓存上限。当前为 opt.234 之后的源码改动，尚未发版。[实现与测试入口](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)
+
+**SDK opt.235（2026-12-09）：** 第 6 步已合并 main 并发版源码：`host.audit()` 不带会话时提供 Host 级 reader（Host 直接创建的独立 Mission / Run 可审计，按租户与创建主体授权）、`session.turns` / `host.session_turns` 分页枚举已提交回合、reader 缓存跳过超过 16 MiB 的对象。验收门与三条接缝通过；独立评审 PASS（[记录](../plans/2026-12-09-agent-audit-export/review-step6.md)，3 条非阻断后续）；审查人复跑 16 个文件 344 通过。桌面 Host 仍钉 opt.233（发版脚本 Host 钉版段未执行）；opt.235 wheel 供 AIPhone 接入，SHA-256 见 `.local-test-evidence/2026-12-09/opt235-wheel/`。
 
 **SDK opt.234（2026-12-09）：** `sdk/audit-export` 第 1～5 步已合并 main（合并提交 `e31cabae6`，发版提交为 SDK opt.234）。合并前 52 个定向测试文件 1,057 通过、0 失败、14 跳过（缺可选 Memory SDK）；独立评审两轮，第一轮 2 个阻断（审计脱敏吞掉后文、分块读 O(n²)）修复后第二轮 PASS（[评审记录](../plans/2026-12-09-agent-audit-export/review-independent.md)）。opt.234 要求全新数据根，旧根明确报错。**用户 2026-12-09 决定桌面 Host 暂不升级**：`backend/vendor` 仍为 opt.233（wheel SHA-256 `80179a5c…67e6`），发版脚本的 Host 钉版段未执行；opt.234 wheel 另行构建供 AIPhone 接入（SHA-256 `a1b6c36a586e7514b224f5b3fd1f1359bcc4c80058fa87cd1d090b0808d3d3d6`）。桌面升级时需：删除 `composition.py` 对 `migrate_execution_to_v9/v10` 的调用及其旧库升级测试、换用新数据目录（`execution-v6.sqlite3` 与 `data/agent-orchestrator/` 均会被拒绝）、`test_desktop_session_contract` 的占锁用例先初始化数据根。
 
