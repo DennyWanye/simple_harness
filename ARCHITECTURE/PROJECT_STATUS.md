@@ -1,8 +1,10 @@
-最后更新：2026-12-09（`sdk/chat-thinking` 工作树源码）。
+最后更新：2026-12-09（SDK opt.236：会话文字聊天可选思考模式已合并 main 并发版源码；桌面 Host 按用户决定仍钉 opt.233）。
 
 **SDK 会话文字聊天**　`sdk/chat-thinking` 工作树已验证按 Session 固定思考模式、缺少思考对时拒绝出站、工具回合重启续接和超时分段读取。两组定向回归共 523 项通过，0 失败、0 跳过。当前 SDK 源码版本为 opt.235，桌面 Host 钉版仍为 opt.233。[接口与验证范围](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)
 
 **SDK 运行审计第 6 步**已在工作树验证 Host 直接创建及会话委派 Mission 的导出、无 Agent 的独立 Run、回合分页续读与缓存上限。当前为 opt.234 之后的源码改动，尚未发版。[实现与测试入口](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)
+
+**SDK opt.236（2026-12-09）：** 会话文字聊天可选思考模式已合并 main 并发版源码：`SessionPolicy.thinking`（默认 `disabled`）冻结进会话与 profile，`enabled` 时聊天执行者用思考 provider/计数器与 32768 起步输出，无思考对时明确不可用；状态、能力与回执回显模式；会话配置版本 5。按回合切换的方案经独立挑战否决（要改 Mission 共用内核）。验收门与三条接缝通过；独立评审 PASS（[记录](../plans/2026-12-09-chat-thinking/review.md)）；审查人复跑 21 个文件 479 通过。桌面 Host 仍钉 opt.233；opt.236 wheel 供 AIPhone 接入，见 `.local-test-evidence/2026-12-09/opt236-wheel/`。
 
 **SDK opt.235（2026-12-09）：** 第 6 步已合并 main 并发版源码：`host.audit()` 不带会话时提供 Host 级 reader（Host 直接创建的独立 Mission / Run 可审计，按租户与创建主体授权）、`session.turns` / `host.session_turns` 分页枚举已提交回合、reader 缓存跳过超过 16 MiB 的对象。验收门与三条接缝通过；独立评审 PASS（[记录](../plans/2026-12-09-agent-audit-export/review-step6.md)，3 条非阻断后续）；审查人复跑 16 个文件 344 通过。桌面 Host 仍钉 opt.233（发版脚本 Host 钉版段未执行）；opt.235 wheel 供 AIPhone 接入，SHA-256 见 `.local-test-evidence/2026-12-09/opt235-wheel/`。
 
