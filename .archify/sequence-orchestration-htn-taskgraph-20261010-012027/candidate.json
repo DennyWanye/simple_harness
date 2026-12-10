@@ -1,0 +1,649 @@
+{
+  "schema_version": 1,
+  "diagram_type": "sequence",
+  "meta": {
+    "title": "编排链时序：HTN 规划与 TaskGraph 执行",
+    "locale": "zh-CN",
+    "output": ".archify/sequence-orchestration-htn-taskgraph-20261010-012027/orchestration-htn-taskgraph.html",
+    "column_fit": "fixed",
+    "quality_profile": "showcase",
+    "repository": {
+      "url": "git@github.com:DennyWanye/simple_harness.git",
+      "revision": "13a2308f33711ed931a6a071587dd37289f438b0",
+      "link_mode": "local-only"
+    },
+    "views": [
+      {
+        "id": "planning",
+        "label": "HTN 规划轮",
+        "focus": [
+          "orch",
+          "planner",
+          "htn",
+          "commit"
+        ],
+        "note": "规划器回复先过纯函数准入，再由编译器生成计划增量，最后由单一写者提交修订。"
+      },
+      {
+        "id": "execution",
+        "label": "叶子执行与验收",
+        "focus": [
+          "orch",
+          "tg",
+          "worker",
+          "reviewer",
+          "commit"
+        ],
+        "note": "执行图五道门判就绪，Attempt 冻结输入，审阅员独立会话出结论。"
+      },
+      {
+        "id": "closeout",
+        "label": "收敛与收尾",
+        "focus": [
+          "commit",
+          "tg",
+          "orch",
+          "reviewer",
+          "host"
+        ],
+        "note": "跟进泵驱动收敛，复合任务推进相位，根审阅采纳后任务完成。"
+      }
+    ]
+  },
+  "participants": [
+    {
+      "id": "host",
+      "type": "backend",
+      "label": "Host 编排",
+      "sublabel": "用户入口 · 部署职责",
+      "sources": [
+        {
+          "path": "backend/deskpet/orchestration/chat_tool.py",
+          "line": 113,
+          "end_line": 140,
+          "label": "start_mission"
+        },
+        {
+          "path": "backend/deskpet/orchestration/service.py",
+          "line": 1263,
+          "end_line": 1270,
+          "label": "create_mission"
+        },
+        {
+          "path": "sdk/simple-harness-sdk/src/agent_orchestrator/deployment/assembly.py",
+          "line": 131,
+          "end_line": 137,
+          "label": "between_cycles 每轮职责"
+        }
+      ]
+    },
+    {
+      "id": "orch",
+      "type": "backend",
+      "label": "编排内核",
+      "sublabel": "事件循环 · 派发",
+      "sources": [
+        {
+          "path": "sdk/simple-harness-sdk/src/agent_orchestrator/orchestrator/event_handler.py",
+          "line": 482,
+          "label": "class Orchestrator"
+        },
+        {
+          "path": "sdk/simple-harness-sdk/src/agent_orchestrator/orchestrator/event_handler.py",
+          "line": 4320,
+          "label": "_start_planning"
+        },
+        {
+          "path": "sdk/simple-harness-sdk/src/agent_orchestrator/orchestrator/event_handler.py",
+          "line": 5150,
+          "label": "_dispatch"
+        }
+      ]
+    },
+    {
+      "id": "planner",
+      "type": "backend",
+      "label": "规划器",
+      "sublabel": "LLM 回合",
+      "sources": [
+        {
+          "path": "sdk/simple-harness-sdk/src/agent_orchestrator/orchestrator/event_handler.py",
+          "line": 4381,
+          "label": "_hierarchical_planner_package"
+        },
+        {
+          "path": "sdk/simple-harness-sdk/src/agent_orchestrator/orchestrator/event_handler.py",
+          "line": 4984,
+          "label": "_create_planner_intent"
+        },
+        {
+          "path": "sdk/simple-harness-sdk/src/agent_orchestrator/runtime/agent_worker.py",
+          "line": 54,
+          "label": "AgentBridge"
+        }
+      ]
+    },
+    {
+      "id": "htn",
+      "type": "backend",
+      "label": "HTN 规划层",
+      "sublabel": "准入 · 编译",
+      "sources": [
+        {
+          "path": "sdk/simple-harness-sdk/src/agent_orchestrator/planning/decision_admission.py",
+          "line": 1,
+          "end_line": 8,
+          "label": "admit_planning_decision 纯函数"
+        },
+        {
+          "path": "sdk/simple-harness-sdk/src/agent_orchestrator/planning/decision_adapter.py",
+          "line": 1,
+          "end_line": 8,
+          "label": "decision_adapter 值边界"
+        },
+        {
+          "path": "sdk/simple-harness-sdk/src/agent_orchestrator/planning/htn/compiler.py",
+          "line": 185,
+          "end_line": 236,
+          "label": "compile_refinement"
+        }
+      ]
+    },
+    {
+      "id": "commit",
+      "type": "backend",
+      "label": "Commit 服务",
+      "sublabel": "单一写者",
+      "sources": [
+        {
+          "path": "sdk/simple-harness-sdk/src/agent_orchestrator/orchestrator/commit_service.py",
+          "line": 267,
+          "label": "class CommitService"
+        },
+        {
+          "path": "sdk/simple-harness-sdk/src/agent_orchestrator/orchestrator/plan_commits.py",
+          "line": 295,
+          "label": "commit_plan_revision"
+        },
+        {
+          "path": "sdk/simple-harness-sdk/src/agent_orchestrator/orchestrator/taskgraph_plan_commit.py",
+          "line": 37,
+          "end_line": 58,
+          "label": "TaskGraph 提交参与者"
+        }
+      ]
+    },
+    {
+      "id": "tg",
+      "type": "backend",
+      "label": "TaskGraph",
+      "sublabel": "就绪门 · 收敛",
+      "sources": [
+        {
+          "path": "sdk/simple-harness-sdk/src/agent_orchestrator/graph/eligibility.py",
+          "line": 1222,
+          "label": "evaluate_readiness"
+        },
+        {
+          "path": "sdk/simple-harness-sdk/src/agent_orchestrator/orchestrator/hierarchical_dispatch.py",
+          "line": 651,
+          "label": "class HierarchicalDispatch"
+        },
+        {
+          "path": "sdk/simple-harness-sdk/src/agent_orchestrator/orchestrator/taskgraph_followups.py",
+          "line": 37,
+          "end_line": 72,
+          "label": "TaskGraphFollowupPump"
+        }
+      ]
+    },
+    {
+      "id": "worker",
+      "type": "backend",
+      "label": "Worker",
+      "sublabel": "工作区 · 工具",
+      "sources": [
+        {
+          "path": "sdk/simple-harness-sdk/src/agent_orchestrator/orchestrator/attempt_execution.py",
+          "line": 42,
+          "label": "freeze_attempt_execution"
+        },
+        {
+          "path": "sdk/simple-harness-sdk/src/agent_orchestrator/orchestrator/event_handler.py",
+          "line": 5392,
+          "label": "_bind_workspace"
+        },
+        {
+          "path": "sdk/simple-harness-sdk/src/agent_orchestrator/runtime/tool_gateway.py",
+          "line": 609,
+          "label": "ToolGateway.execute"
+        }
+      ]
+    },
+    {
+      "id": "reviewer",
+      "type": "security",
+      "label": "审阅员",
+      "sublabel": "独立会话 · 保证",
+      "sources": [
+        {
+          "path": "sdk/simple-harness-sdk/src/agent_orchestrator/orchestrator/assurance_review_consumer.py",
+          "line": 97,
+          "end_line": 190,
+          "label": "AssuranceReviewConsumer"
+        },
+        {
+          "path": "sdk/simple-harness-sdk/src/agent_orchestrator/orchestrator/leaf_acceptance.py",
+          "line": 348,
+          "end_line": 370,
+          "label": "LeafAcceptanceAssembly.accept"
+        },
+        {
+          "path": "sdk/simple-harness-sdk/src/agent_orchestrator/orchestrator/root_review.py",
+          "line": 133,
+          "label": "RootReviewStatus"
+        }
+      ]
+    }
+  ],
+  "segments": [
+    {
+      "from": 160,
+      "to": 242,
+      "label": "创建与授权"
+    },
+    {
+      "from": 262,
+      "to": 458,
+      "label": "HTN 规划轮"
+    },
+    {
+      "from": 476,
+      "to": 672,
+      "label": "叶子执行与验收"
+    },
+    {
+      "from": 690,
+      "to": 858,
+      "label": "收敛与根审阅"
+    },
+    {
+      "from": 876,
+      "to": 958,
+      "label": "验证失败的修复分支"
+    }
+  ],
+  "messages": [
+    {
+      "id": "m02",
+      "from": "host",
+      "to": "orch",
+      "y": 170,
+      "label": "create",
+      "note": "用户在主对话用 mission_start 工具或在任务页建任务，都走同一个 create_mission；MissionControlV1.create 做幂等键与严格字段校验，冻结领域快照，任务与根合同同事务。"
+    },
+    {
+      "id": "m03",
+      "from": "orch",
+      "to": "tg",
+      "y": 198,
+      "label": "创建时启用执行图合同",
+      "note": "assembly._complete → policy.enable_taskgraph_contract；绑定前不派规划，提交计划被拒 TASKGRAPH_REQUIRED_NOT_BOUND。"
+    },
+    {
+      "id": "m04",
+      "from": "host",
+      "to": "orch",
+      "y": 226,
+      "label": "授权规划",
+      "variant": "dashed",
+      "note": "between_cycles：投影检查策略 → 自动授权规划 → 自动确认纯内容完成要求（auto 模式）；操作类仍等用户。"
+    },
+    {
+      "id": "m05",
+      "from": "orch",
+      "to": "planner",
+      "y": 272,
+      "label": "开规划轮",
+      "variant": "emphasis",
+      "note": "_start_planning：规划包含根任务、当前计划修订、可用方法库、预算与上一轮反馈；签时点使用证书 PLAN。"
+    },
+    {
+      "id": "m08",
+      "from": "planner",
+      "to": "orch",
+      "y": 300,
+      "label": "回复",
+      "variant": "return",
+      "note": "AgentBridge.submit 冻结 AgentConfig 与输入消息，模型回 PlanningDecisionEnvelopeV1；_collect_plan_decision 收回，格式错误走重试余量，不扣规划次数；回复多余字段忽略。"
+    },
+    {
+      "id": "m09",
+      "from": "orch",
+      "to": "htn",
+      "y": 328,
+      "label": "admit_planning_decision",
+      "note": "纯函数准入：方法/实例/授权/能力/预算/操作状态视图逐项核对，不开库不发事件。"
+    },
+    {
+      "id": "m10",
+      "from": "orch",
+      "to": "htn",
+      "y": 356,
+      "label": "compile_refinement",
+      "note": "方法实例 → ProposedPlanDelta：复合任务编成 entry/exit 门，DATA 经声明端口，REUSE_ACCEPTED 引用既有验收；未覆盖准则或成环直接拒绝。"
+    },
+    {
+      "id": "m11",
+      "from": "htn",
+      "to": "commit",
+      "y": 384,
+      "label": "提交修订",
+      "variant": "emphasis",
+      "note": "commit_plan_revision：核读集与范围纪元、方法审阅、绑定改写，一个事务写入或整体拒绝。"
+    },
+    {
+      "id": "m12",
+      "from": "commit",
+      "to": "tg",
+      "y": 412,
+      "label": "收敛影响",
+      "note": "TaskGraph 参与者 prepare：算 ConvergenceImpact 并记 APPLIED；运行中的工作未解决则拒 RUNNING_WORK_UNRESOLVED。"
+    },
+    {
+      "id": "m13",
+      "from": "commit",
+      "to": "orch",
+      "y": 440,
+      "label": "PlanRevision APPLIED / 拒绝",
+      "variant": "return",
+      "note": "拒绝记 PlanCommitRefused 交回规划器，不代为重编或变基。"
+    },
+    {
+      "id": "m14",
+      "from": "orch",
+      "to": "tg",
+      "y": 486,
+      "label": "evaluate_readiness 五道门",
+      "note": "完整性 → 细化 → 选择 → 顺序 → 数据；结论是结构化判决，不读 TaskStatus 字符串。"
+    },
+    {
+      "id": "m15",
+      "from": "tg",
+      "to": "orch",
+      "y": 514,
+      "label": "就绪叶子 + DispatchReceipt",
+      "variant": "return",
+      "note": "复合任务被 intercept_worker_dispatch 拦下（NEEDS_REFINEMENT），永不建 Attempt。"
+    },
+    {
+      "id": "m16",
+      "from": "orch",
+      "to": "commit",
+      "y": 542,
+      "label": "冻结 Attempt 输入清单",
+      "note": "freeze_attempt_execution：允许范围、按内容哈希的种子文件与上游产物、领域与策略一次写定。"
+    },
+    {
+      "id": "m17",
+      "from": "orch",
+      "to": "worker",
+      "y": 570,
+      "label": "create / submit",
+      "variant": "emphasis",
+      "note": "执行者回合：_bind_workspace 挂载清单里的上游产物，来源根只读；签时点证书 CONTEXT；工具经 ToolGateway.execute 按 run_id 解析工作区，次数 = 网关上限 + 共用余量。"
+    },
+    {
+      "id": "m20",
+      "from": "worker",
+      "to": "orch",
+      "y": 598,
+      "label": "结果，结算用量",
+      "variant": "return",
+      "note": "_collect_attempt：用量可以多算不能少算；未知用量收尾按上限计入。"
+    },
+    {
+      "id": "m21",
+      "from": "orch",
+      "to": "reviewer",
+      "y": 626,
+      "label": "开审阅（保证通道）",
+      "variant": "security",
+      "note": "AssuranceReviewConsumer.prepare：按已批准的检查策略组审阅包；审阅员是同一模型的独立会话，一个包最多两次计预算调用。"
+    },
+    {
+      "id": "m24",
+      "from": "reviewer",
+      "to": "commit",
+      "y": 654,
+      "label": "accept → Acceptance",
+      "variant": "security",
+      "note": "LeafAcceptanceAssembly：已验证结果 → Acceptance → 产出索引，只搬已有事实，不做新判断。"
+    },
+    {
+      "id": "m25",
+      "from": "commit",
+      "to": "tg",
+      "y": 700,
+      "label": "跟进通知",
+      "note": "at-least-once 跟进消息；被隔离任务的跟进原样留库。"
+    },
+    {
+      "id": "m26",
+      "from": "tg",
+      "to": "orch",
+      "y": 728,
+      "label": "pump_once：认领 → 收敛 → 唤醒",
+      "note": "认领事务先结束再进消费者；取消在途 Attempt、对账操作都按精确主体。"
+    },
+    {
+      "id": "m27",
+      "from": "orch",
+      "to": "tg",
+      "y": 756,
+      "label": "advance_compound_phases",
+      "note": "PLANNING_READY → REFINING → WAITING_CHILDREN → COMPOSITION_REVIEW → RESOLUTION_COMMITTED；纯归约，不建 Attempt。"
+    },
+    {
+      "id": "m28",
+      "from": "orch",
+      "to": "reviewer",
+      "y": 784,
+      "label": "根审阅 MISSION_FINAL",
+      "variant": "security",
+      "note": "_advance_root_review：按根范围的已批准策略切审阅包；卡住时交人裁决。"
+    },
+    {
+      "id": "m29",
+      "from": "reviewer",
+      "to": "commit",
+      "y": 812,
+      "label": "采纳 GoalResolution",
+      "variant": "security",
+      "note": "根决议带认证等级；任务整体判定复述它，不另请未认证评判。"
+    },
+    {
+      "id": "m30",
+      "from": "commit",
+      "to": "host",
+      "y": 840,
+      "label": "MissionCompleted + notify",
+      "variant": "return",
+      "note": "通知按事件 id 去重保留，直到用户在主对话确认；变更泵广播 mission_changed，任务卡片重读。"
+    },
+    {
+      "id": "m32",
+      "from": "reviewer",
+      "to": "orch",
+      "y": 886,
+      "label": "验证失败",
+      "variant": "dashed"
+    },
+    {
+      "id": "m33",
+      "from": "orch",
+      "to": "htn",
+      "y": 914,
+      "label": "记录修复请求（H4）",
+      "variant": "dashed",
+      "note": "_dispatch_h4_repair_trigger：归一化触发 + 程序算出的影响，进入持久修复边界。"
+    },
+    {
+      "id": "m34",
+      "from": "orch",
+      "to": "planner",
+      "y": 942,
+      "label": "重新规划",
+      "variant": "dashed",
+      "note": "规划器 REPLACE_METHOD：旧做法连同无人持有的子目标一起退役（_retirement_closure），回到规划轮。"
+    }
+  ],
+  "activations": [
+    {
+      "participant": "host",
+      "from": 165,
+      "to": 846,
+      "type": "backend"
+    },
+    {
+      "participant": "orch",
+      "from": 175,
+      "to": 946,
+      "type": "backend"
+    },
+    {
+      "participant": "planner",
+      "from": 267,
+      "to": 305,
+      "type": "backend"
+    },
+    {
+      "participant": "planner",
+      "from": 937,
+      "to": 952,
+      "type": "backend"
+    },
+    {
+      "participant": "htn",
+      "from": 323,
+      "to": 389,
+      "type": "backend"
+    },
+    {
+      "participant": "htn",
+      "from": 909,
+      "to": 924,
+      "type": "backend"
+    },
+    {
+      "participant": "commit",
+      "from": 379,
+      "to": 445,
+      "type": "backend"
+    },
+    {
+      "participant": "commit",
+      "from": 537,
+      "to": 552,
+      "type": "backend"
+    },
+    {
+      "participant": "commit",
+      "from": 649,
+      "to": 705,
+      "type": "backend"
+    },
+    {
+      "participant": "commit",
+      "from": 807,
+      "to": 845,
+      "type": "backend"
+    },
+    {
+      "participant": "tg",
+      "from": 193,
+      "to": 208,
+      "type": "backend"
+    },
+    {
+      "participant": "tg",
+      "from": 407,
+      "to": 422,
+      "type": "backend"
+    },
+    {
+      "participant": "tg",
+      "from": 481,
+      "to": 519,
+      "type": "backend"
+    },
+    {
+      "participant": "tg",
+      "from": 695,
+      "to": 761,
+      "type": "backend"
+    },
+    {
+      "participant": "worker",
+      "from": 565,
+      "to": 603,
+      "type": "backend"
+    },
+    {
+      "participant": "reviewer",
+      "from": 621,
+      "to": 659,
+      "type": "security"
+    },
+    {
+      "participant": "reviewer",
+      "from": 779,
+      "to": 817,
+      "type": "security"
+    },
+    {
+      "participant": "reviewer",
+      "from": 881,
+      "to": 891,
+      "type": "security"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "HTN 规划轮",
+      "items": [
+        "判断交给规划器：怎么拆、选哪个做法、要不要重规划都由模型回复决定。",
+        "Harness 只做秩序：纯函数准入核引用与预算，编译器只接受能过结构检查的增量。",
+        "一个事务写一版修订。读集或纪元过期按请求过期退回，不扣规划次数。"
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "TaskGraph 执行网络",
+      "items": [
+        "就绪不是“依赖都 COMPLETED”，而是完整性、细化、选择、顺序、数据五道门的结构化判决。",
+        "复合任务按相位推进，从不建 Attempt；只有叶子才派给执行者。",
+        "Attempt 输入清单按内容哈希冻结，上游产物只从清单挂载，不猜工作区。"
+      ]
+    },
+    {
+      "dot": "rose",
+      "title": "保证通道",
+      "items": [
+        "审阅员是同一模型的独立会话，按 Host 批准的检查策略审，一个包最多两次调用。",
+        "叶子验收只搬已验证事实到 Acceptance；根审阅采纳 GoalResolution 才算任务完成。",
+        "验证失败不在 Harness 里加分支，而是记修复请求交回规划器 REPLACE_METHOD。"
+      ]
+    },
+    {
+      "dot": "amber",
+      "title": "收敛与跟进",
+      "items": [
+        "提交修订时先算收敛影响；运行中的工作没解决就拒绝提交。",
+        "跟进消息 at-least-once 投递，泵认领后才进消费者，取消与对账都按精确主体。",
+        "完成通知按事件 id 去重保留，直到用户在主对话里确认。"
+      ]
+    }
+  ]
+}

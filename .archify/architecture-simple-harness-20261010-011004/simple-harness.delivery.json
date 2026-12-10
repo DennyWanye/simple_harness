@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "receiptId": "4a7858f7-4caa-4ea3-93b7-165a7f74d00a",
+  "status": "current",
+  "command": "deliver",
+  "type": "architecture",
+  "input": "/Users/taiwan/PROJECTS/SimplaHarness/simple_harness/.archify/architecture-simple-harness-20261010-011004/candidate.json",
+  "output": "/Users/taiwan/PROJECTS/SimplaHarness/simple_harness/.archify/architecture-simple-harness-20261010-011004/simple-harness.html",
+  "specification": {
+    "sha256": "e69684ebffafb784f89aa87edf0feb5fb909acaea1482e2318764f5030ee6b0a",
+    "bytes": 15767
+  },
+  "artifact": {
+    "sha256": "9e24d9c8fa79c69fc6e248a54ac13e50d5f5883c11c2eb43271b4569aeb1f3f9",
+    "bytes": 784559
+  }
+}

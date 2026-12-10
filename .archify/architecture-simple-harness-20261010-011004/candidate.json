@@ -1,0 +1,679 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "Simple Harness 运行时架构",
+    "locale": "zh-CN",
+    "output": ".archify/architecture-simple-harness-20261010-011004/simple-harness.html",
+    "quality_profile": "showcase",
+    "repository": {
+      "url": "git@github.com:DennyWanye/simple_harness.git",
+      "revision": "13a2308f33711ed931a6a071587dd37289f438b0",
+      "link_mode": "local-only"
+    },
+    "views": [
+      {
+        "id": "chat-path",
+        "label": "聊天主链路",
+        "focus": [
+          "user",
+          "ui",
+          "backend",
+          "agent",
+          "llm",
+          "model"
+        ],
+        "note": "用户在工作台发言，后端跑一轮主 Agent，经适配层调用模型。"
+      },
+      {
+        "id": "orchestration",
+        "label": "后台任务编排",
+        "focus": [
+          "tools",
+          "orch",
+          "sdkorch",
+          "orchdb",
+          "model"
+        ],
+        "note": "主 Agent 通过 mission 工具发起后台任务，SDK 编排内核规划、执行、审阅。"
+      },
+      {
+        "id": "storage",
+        "label": "存储与密钥",
+        "focus": [
+          "state",
+          "execdb",
+          "orchdb",
+          "keychain"
+        ],
+        "note": "三个 SQLite 库都在用户数据目录；API key 只在系统钥匙串。"
+      }
+    ]
+  },
+  "components": [
+    {
+      "id": "user",
+      "type": "external",
+      "label": "用户",
+      "sublabel": "桌面操作",
+      "pos": [
+        40,
+        220
+      ],
+      "size": [
+        150,
+        60
+      ]
+    },
+    {
+      "id": "tauri",
+      "type": "frontend",
+      "label": "Tauri 壳（Rust）",
+      "sublabel": "拉起后端 · 读 SHARED_SECRET",
+      "pos": [
+        290,
+        60
+      ],
+      "size": [
+        150,
+        64
+      ],
+      "sources": [
+        {
+          "path": "tauri-app/src-tauri/src/process_manager.rs",
+          "line": 274,
+          "end_line": 300,
+          "label": "spawn_once 拉起 main.py"
+        },
+        {
+          "path": "tauri-app/src-tauri/src/process_manager.rs",
+          "line": 449,
+          "end_line": 470,
+          "label": "start_backend 命令"
+        },
+        {
+          "path": "tauri-app/src-tauri/src/lib.rs",
+          "line": 53,
+          "end_line": 61,
+          "label": "invoke_handler 注册"
+        }
+      ]
+    },
+    {
+      "id": "ui",
+      "type": "frontend",
+      "label": "React 工作台",
+      "sublabel": "WebView · Vite :5173",
+      "pos": [
+        290,
+        220
+      ],
+      "size": [
+        150,
+        60
+      ],
+      "sources": [
+        {
+          "path": "tauri-app/src/App.tsx",
+          "line": 150,
+          "label": "invoke start_backend 取 secret"
+        },
+        {
+          "path": "tauri-app/src/ws/ControlChannel.ts",
+          "line": 49,
+          "end_line": 77,
+          "label": "ws://127.0.0.1:port/ws/control"
+        },
+        {
+          "path": "tauri-app/src-tauri/tauri.conf.json",
+          "line": 6,
+          "end_line": 9,
+          "label": "devUrl / frontendDist"
+        }
+      ]
+    },
+    {
+      "id": "backend",
+      "type": "backend",
+      "label": "FastAPI 后端",
+      "sublabel": "uvicorn :8100 · /ws/control",
+      "pos": [
+        540,
+        220
+      ],
+      "size": [
+        150,
+        60
+      ],
+      "sources": [
+        {
+          "path": "backend/main.py",
+          "line": 14297,
+          "end_line": 14305,
+          "label": "/ws/control 校验 secret"
+        },
+        {
+          "path": "backend/main.py",
+          "line": 17622,
+          "end_line": 17623,
+          "label": "打印 SHARED_SECRET 后 uvicorn.run"
+        },
+        {
+          "path": "backend/main.py",
+          "line": 6003,
+          "label": "FastAPI 应用"
+        }
+      ]
+    },
+    {
+      "id": "agent",
+      "type": "backend",
+      "label": "主 Agent 回合",
+      "sublabel": "SDK ReAct 驱动",
+      "pos": [
+        790,
+        220
+      ],
+      "size": [
+        150,
+        60
+      ],
+      "sources": [
+        {
+          "path": "backend/main.py",
+          "line": 8046,
+          "end_line": 8056,
+          "label": "build_react_driver 组装运行栈"
+        },
+        {
+          "path": "backend/deskpet/sdk_adapters/desktop_runtime.py",
+          "line": 252,
+          "end_line": 275,
+          "label": "DesktopSdkRuntimeBridge"
+        },
+        {
+          "path": "sdk/simple-harness-sdk/src/simple_harness/runtime/drivers/react.py",
+          "line": 425,
+          "label": "SDK build_react_driver"
+        }
+      ]
+    },
+    {
+      "id": "llm",
+      "type": "backend",
+      "label": "LLM 适配层",
+      "sublabel": "provider_registry · OpenAI 兼容",
+      "pos": [
+        1040,
+        220
+      ],
+      "size": [
+        150,
+        60
+      ],
+      "sources": [
+        {
+          "path": "backend/llm/provider_registry.py",
+          "line": 336,
+          "label": "LLMProviderRegistry"
+        },
+        {
+          "path": "backend/llm/openai_adapter.py",
+          "line": 100,
+          "end_line": 116,
+          "label": "AsyncOpenAI 客户端"
+        }
+      ]
+    },
+    {
+      "id": "model",
+      "type": "external",
+      "label": "模型服务",
+      "sublabel": "DeepSeek / 中转 · HTTPS",
+      "pos": [
+        1290,
+        220
+      ],
+      "size": [
+        150,
+        60
+      ],
+      "sources": [
+        {
+          "path": "backend/llm/openai_adapter.py",
+          "line": 116,
+          "label": "主对话出站客户端"
+        },
+        {
+          "path": "sdk/simple-harness-sdk/src/simple_harness/providers/openai_compatible.py",
+          "line": 154,
+          "label": "SDK OpenAICompatibleProvider"
+        },
+        {
+          "path": "backend/deskpet/orchestration/provider.py",
+          "line": 86,
+          "end_line": 99,
+          "label": "编排侧 httpx 客户端"
+        }
+      ]
+    },
+    {
+      "id": "keychain",
+      "type": "security",
+      "label": "OS 钥匙串",
+      "sublabel": "keyring · provider.<id>",
+      "pos": [
+        1290,
+        60
+      ],
+      "size": [
+        150,
+        60
+      ],
+      "sources": [
+        {
+          "path": "backend/llm/provider_registry.py",
+          "line": 10,
+          "end_line": 27,
+          "label": "密钥存放约定"
+        },
+        {
+          "path": "backend/llm/provider_registry.py",
+          "line": 65,
+          "end_line": 75,
+          "label": "keyring 可选导入"
+        }
+      ]
+    },
+    {
+      "id": "execdb",
+      "type": "database",
+      "label": "execution-v6.sqlite3",
+      "sublabel": "主对话运行上下文",
+      "pos": [
+        790,
+        60
+      ],
+      "size": [
+        150,
+        60
+      ],
+      "sources": [
+        {
+          "path": "backend/deskpet/sdk_adapters/runtime_paths.py",
+          "line": 20,
+          "label": "data/simple-harness-sdk/ 路径"
+        },
+        {
+          "path": "sdk/simple-harness-sdk/src/simple_harness/runtime/context.py",
+          "line": 55,
+          "label": "SqliteContextPort"
+        }
+      ]
+    },
+    {
+      "id": "state",
+      "type": "database",
+      "label": "state.db",
+      "sublabel": "会话账本 · aiosqlite WAL",
+      "pos": [
+        540,
+        380
+      ],
+      "size": [
+        150,
+        60
+      ],
+      "sources": [
+        {
+          "path": "backend/main.py",
+          "line": 2559,
+          "end_line": 2564,
+          "label": "SessionDB(state.db)"
+        },
+        {
+          "path": "backend/deskpet/memory/session_db.py",
+          "line": 214,
+          "end_line": 260,
+          "label": "SessionDB 初始化 WAL"
+        }
+      ]
+    },
+    {
+      "id": "tools",
+      "type": "backend",
+      "label": "工具执行器",
+      "sublabel": "受保护路径检查点",
+      "pos": [
+        790,
+        380
+      ],
+      "size": [
+        150,
+        60
+      ],
+      "sources": [
+        {
+          "path": "backend/deskpet/sdk_adapters/tools.py",
+          "line": 612,
+          "end_line": 650,
+          "label": "ProductEffectExecutor.execute"
+        },
+        {
+          "path": "backend/deskpet/permissions/protected_paths.py",
+          "line": 190,
+          "label": "classify(path, op)"
+        },
+        {
+          "path": "backend/main.py",
+          "line": 490,
+          "end_line": 513,
+          "label": "工具注册与权限门"
+        }
+      ]
+    },
+    {
+      "id": "skills",
+      "type": "backend",
+      "label": "技能与 MCP",
+      "sublabel": "SkillLoader · MCP 客户端",
+      "pos": [
+        1040,
+        380
+      ],
+      "size": [
+        150,
+        60
+      ],
+      "sources": [
+        {
+          "path": "backend/main.py",
+          "line": 2576,
+          "end_line": 2590,
+          "label": "SkillLoader 装配"
+        },
+        {
+          "path": "backend/main.py",
+          "line": 5221,
+          "end_line": 5268,
+          "label": "MCP 引导并注册工具"
+        }
+      ]
+    },
+    {
+      "id": "orch",
+      "type": "backend",
+      "label": "编排服务（Host）",
+      "sublabel": "OrchestrationService · 变更泵",
+      "pos": [
+        790,
+        540
+      ],
+      "size": [
+        150,
+        60
+      ],
+      "sources": [
+        {
+          "path": "backend/deskpet/orchestration/wiring.py",
+          "line": 74,
+          "end_line": 125,
+          "label": "activate_orchestration"
+        },
+        {
+          "path": "backend/deskpet/orchestration/service.py",
+          "line": 142,
+          "label": "OrchestrationService"
+        },
+        {
+          "path": "backend/deskpet/orchestration/pump.py",
+          "line": 47,
+          "end_line": 70,
+          "label": "MissionChangePump"
+        }
+      ]
+    },
+    {
+      "id": "sdkorch",
+      "type": "backend",
+      "label": "编排内核（SDK）",
+      "sublabel": "规划 · 执行 · 审阅 · 保证",
+      "pos": [
+        1040,
+        540
+      ],
+      "size": [
+        150,
+        60
+      ],
+      "sources": [
+        {
+          "path": "sdk/simple-harness-sdk/src/agent_orchestrator/orchestrator/event_handler.py",
+          "line": 482,
+          "label": "Orchestrator"
+        },
+        {
+          "path": "backend/deskpet/orchestration/service.py",
+          "line": 315,
+          "end_line": 320,
+          "label": "MissionControlV1 装配"
+        },
+        {
+          "path": "sdk/simple-harness-sdk/src/agent_orchestrator/assurance/reviews.py",
+          "line": 137,
+          "label": "AssuranceReviewBinding"
+        }
+      ]
+    },
+    {
+      "id": "orchdb",
+      "type": "database",
+      "label": "orchestrator.db",
+      "sublabel": "data/agent-orchestrator/ · WAL",
+      "pos": [
+        1040,
+        700
+      ],
+      "size": [
+        150,
+        60
+      ],
+      "sources": [
+        {
+          "path": "backend/deskpet/orchestration/paths.py",
+          "line": 6,
+          "end_line": 8,
+          "label": "编排库目录约定"
+        },
+        {
+          "path": "sdk/simple-harness-sdk/src/agent_orchestrator/storage/store.py",
+          "line": 224,
+          "end_line": 232,
+          "label": "Store.open sqlite3 WAL"
+        }
+      ]
+    }
+  ],
+  "boundaries": [
+    {
+      "kind": "region",
+      "label": "Tauri 桌面应用进程",
+      "wraps": [
+        "tauri",
+        "ui"
+      ]
+    },
+    {
+      "kind": "region",
+      "label": "Python 后端进程 :8100（含内嵌 Harness SDK）",
+      "wraps": [
+        "backend",
+        "agent",
+        "llm",
+        "tools",
+        "skills",
+        "state",
+        "execdb",
+        "orch",
+        "sdkorch",
+        "orchdb"
+      ]
+    }
+  ],
+  "connections": [
+    {
+      "id": "user-ui",
+      "from": "user",
+      "to": "ui",
+      "label": "操作",
+      "variant": "emphasis"
+    },
+    {
+      "id": "ui-tauri",
+      "from": "ui",
+      "to": "tauri",
+      "label": "invoke start_backend"
+    },
+    {
+      "id": "tauri-backend",
+      "from": "tauri",
+      "to": "backend",
+      "label": "拉起 main.py，读 SHARED_SECRET",
+      "fromSide": "right",
+      "toSide": "top"
+    },
+    {
+      "id": "ui-backend",
+      "from": "ui",
+      "to": "backend",
+      "label": "WS 控制通道",
+      "variant": "emphasis"
+    },
+    {
+      "id": "backend-agent",
+      "from": "backend",
+      "to": "agent",
+      "label": "聊天回合",
+      "variant": "emphasis"
+    },
+    {
+      "id": "agent-llm",
+      "from": "agent",
+      "to": "llm",
+      "label": "模型调用",
+      "variant": "emphasis"
+    },
+    {
+      "id": "llm-model",
+      "from": "llm",
+      "to": "model",
+      "label": "HTTPS",
+      "variant": "emphasis"
+    },
+    {
+      "id": "llm-keychain",
+      "from": "llm",
+      "to": "keychain",
+      "label": "读 API key",
+      "variant": "security",
+      "fromSide": "top",
+      "toSide": "left"
+    },
+    {
+      "id": "agent-execdb",
+      "from": "agent",
+      "to": "execdb",
+      "label": "运行上下文"
+    },
+    {
+      "id": "backend-state",
+      "from": "backend",
+      "to": "state",
+      "label": "会话账本"
+    },
+    {
+      "id": "agent-tools",
+      "from": "agent",
+      "to": "tools",
+      "label": "工具调用"
+    },
+    {
+      "id": "tools-skills",
+      "from": "tools",
+      "to": "skills",
+      "label": "技能脚本 / MCP 工具"
+    },
+    {
+      "id": "tools-orch",
+      "from": "tools",
+      "to": "orch",
+      "label": "mission 工具"
+    },
+    {
+      "id": "orch-sdkorch",
+      "from": "orch",
+      "to": "sdkorch",
+      "label": "MissionControlV1"
+    },
+    {
+      "id": "sdkorch-orchdb",
+      "from": "sdkorch",
+      "to": "orchdb",
+      "label": "事件 / 任务图 / 审阅"
+    },
+    {
+      "id": "sdkorch-model",
+      "from": "sdkorch",
+      "to": "model",
+      "label": "规划 / 执行 / 审阅调用",
+      "fromSide": "right",
+      "toSide": "bottom"
+    },
+    {
+      "id": "orch-ui",
+      "from": "orch",
+      "to": "ui",
+      "label": "mission_changed 推送",
+      "variant": "dashed",
+      "fromSide": "left",
+      "toSide": "bottom"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "启动与接入",
+      "items": [
+        "Tauri 的 start_backend 单飞拉起 python main.py，从 stdout 读取 SHARED_SECRET。",
+        "前端拿到 secret 后才打开 /ws/control；后端校验失败即以 4001 关闭。",
+        "主窗口与消息面板连同一个后端端口（默认 8100）。"
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "主 Agent 与工具",
+      "items": [
+        "每轮聊天由内嵌 Harness SDK 的 ReAct 驱动执行，运行状态落 execution-v6.sqlite3。",
+        "所有工具先过受保护路径检查点：凭证类与应用自身文件要申请，其余放行。",
+        "发起后台任务的 mission 工具注册在 main.py 8652-8670，与任务页共用 create_mission。"
+      ]
+    },
+    {
+      "dot": "violet",
+      "title": "后台编排",
+      "items": [
+        "Host 编排服务在启动时装配 SDK 的 Orchestrator 与 MissionControlV1，自带提供方快照。",
+        "编排侧用 SDK OpenAICompatibleProvider 直连模型；审阅员是同一模型的独立会话。",
+        "变更泵每秒轮询并向所有控制通道广播 mission_changed。"
+      ]
+    },
+    {
+      "dot": "rose",
+      "title": "存储与密钥",
+      "items": [
+        "state.db、execution-v6.sqlite3、orchestrator.db 都在用户数据目录 data/ 下，均为 WAL。",
+        "API key 只存系统钥匙串 provider.<id>；config.toml 不含密钥。"
+      ]
+    }
+  ]
+}

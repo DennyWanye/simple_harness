@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "receiptId": "a2a394a4-1948-4774-82a7-0e54acfc1c8f",
+  "status": "current",
+  "command": "deliver",
+  "type": "sequence",
+  "input": "/Users/taiwan/PROJECTS/SimplaHarness/simple_harness/.archify/sequence-orchestration-htn-taskgraph-20261019-172053/candidate.json",
+  "output": "/Users/taiwan/PROJECTS/SimplaHarness/simple_harness/.archify/sequence-orchestration-htn-taskgraph-20261019-172053/orchestration-htn-taskgraph.html",
+  "specification": {
+    "sha256": "dce0457ba98fecf805144ac488d38ed653d52018b07c22fbabea286f50764446",
+    "bytes": 23429
+  },
+  "artifact": {
+    "sha256": "70a5133ee6aaab192cecc36304dc577a2844534527a3e605618a3c031013a710",
+    "bytes": 792349
+  }
+}
