@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import sqlite3
+from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, cast
@@ -39,6 +40,9 @@ from .strict import digest
 logger = logging.getLogger(__name__)
 
 
+# Each SQLite WAL partition holds three descriptors. Leave room for multiple pools,
+# execution databases and child-process pipes under macOS's 256-descriptor soft limit.
+MAX_OPEN_PARTITIONS = 16
 CHUNKER_VERSION = "arp-utf8-token-window:v1"
 VIEW_POLICY_ID = {"view": "context-visible-records:v1"}
 VIEW_POLICY_HASH = digest(VIEW_POLICY_ID)
@@ -118,7 +122,7 @@ class SessionIndexCoordinator:
     # Other job kinds claimed by the same fair pass (RP-D1: PURGE); a kind without a
     # handler is handed back untouched.
     handlers: dict[str, Callable[[store.JobRow], Mapping[str, Any]]] = field(default_factory=dict)
-    _states: dict[str, SessionIndexState] = field(default_factory=dict)
+    _states: OrderedDict[str, SessionIndexState] = field(default_factory=OrderedDict)
     # Vectors computed off the event loop for claimed jobs, keyed by the texts' digest and
     # consumed by the job's own recorded embedding call (``process_due_async``).
     _prefetched: dict[str, list[list[float]]] = field(default_factory=dict)
@@ -148,10 +152,20 @@ class SessionIndexCoordinator:
     def state_for(self, session: store.SessionRow) -> SessionIndexState:
         state = self._states.get(session.session_id)
         if state is not None:
+            self._states.move_to_end(session.session_id)
             return state
         protocol = store.read_protocol(self.uow.database.connection, session.agent_id)
         if protocol is None:
             raise ArpError("RUNTIME_CREATION_MARKER_MISSING", "session protocol row missing")
+        # All partition operations are synchronous on the runtime loop. Never close a
+        # guarded partition or roll back a transaction to make room for another session.
+        if len(self._states) >= MAX_OPEN_PARTITIONS:
+            for key, candidate in self._states.items():
+                if not candidate.guard.depth and not candidate.partition.connection.in_transaction:
+                    self.release(key)
+                    break
+            else:
+                raise ArpError("FILE_BUSY", "all session index partitions are busy")
         guard = FileGuard(self.root, session.session_id)
         with guard.held():
             partition = open_partition(
@@ -163,13 +177,17 @@ class SessionIndexCoordinator:
                 marker_hash=protocol.marker_hash,
                 source_from=session.journal_seq_from,
             )
-            with partition.transaction() as connection:
-                generation = partition.ensure_generation_locked(
-                    connection,
-                    view_policy_hash=VIEW_POLICY_HASH,
-                    chunker_fingerprint=self.chunker,
-                    embedding_fingerprint=self.embedding_fingerprint,
-                )
+            try:
+                with partition.transaction() as connection:
+                    generation = partition.ensure_generation_locked(
+                        connection,
+                        view_policy_hash=VIEW_POLICY_HASH,
+                        chunker_fingerprint=self.chunker,
+                        embedding_fingerprint=self.embedding_fingerprint,
+                    )
+            except BaseException:
+                partition.close()
+                raise
         state = SessionIndexState(partition, guard, generation)
         self._states[session.session_id] = state
         return state

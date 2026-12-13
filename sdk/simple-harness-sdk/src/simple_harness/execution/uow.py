@@ -131,6 +131,14 @@ class UnitOfWorkConflict(RuntimeError):
     code = "uow_conflict"
 
 
+class RuntimeOwnerConflict(UnitOfWorkConflict):
+    """A live runtime holds the requested execution lease."""
+
+
+class ChildSignalParentOwned(UnitOfWorkConflict):
+    """Another runtime owns the parent when its signal would be acknowledged."""
+
+
 class UnitOfWorkNotFound(RuntimeError):
     code = "uow_not_found"
 

@@ -41,7 +41,11 @@ from ..conversation_memory import ContextPreparationMode, ConversationTurnInput
 from ..orchestration import WorkflowSpawnReadyActivation
 from ..start_snapshot import RunStart, StartSnapshot, bind_start_snapshot
 from .core import RuntimeCore
-from .support import RuntimeLifecycleState, logger
+from .support import WORKFLOW_DRIVER_KIND, RuntimeLifecycleState, logger
+
+
+# The longest the wake drain sleeps when idle, as the other pumps (tests lengthen it).
+IDLE_WAKE_DRAIN_SECONDS = 1.0
 
 
 class RuntimePumpMixin(RuntimeCore):
@@ -54,10 +58,31 @@ class RuntimePumpMixin(RuntimeCore):
         return await self._ports.delivery.run_once()
 
     async def _wake_drain(self) -> None:
-        interval = min(0.05, max(0.001, self._ports.lease_ttl_seconds / 3.0))
+        # Like the other pumps, it backs off to 1 s when idle (2026-12-14: polling every 50 ms
+        # for ever cost an idle phone 10-25 % of a core), and a signal ends the back-off. A
+        # queued wake (a lost lease, startup recovery, a driver's exception, a retry of its
+        # own) is taken at the usual short tick, as before: never in a tight loop, and never
+        # ahead of what the tick used to leave time for (a cancel at a lost lease). A Run's end
+        # is taken at once: what waited on it must not wait for the back-off. What only the
+        # clock or another process resolves (a stale lease's takeover, a reconciliation) is
+        # found within the back-off.
+        base = min(0.05, max(0.001, self._ports.lease_ttl_seconds / 3.0))
+        interval = base
         try:
             while self._state is RuntimeLifecycleState.READY:
-                await self._drain_resolved_waits_once()
+                try:
+                    await asyncio.wait_for(self._resolved_wake.wait(), timeout=interval)
+                except TimeoutError:
+                    pass
+                else:
+                    if not self._resolved_wake_now:
+                        await asyncio.sleep(base)
+                # close() may be draining deliveries while this pump is asleep.
+                if self._state is not RuntimeLifecycleState.READY:
+                    return
+                self._resolved_wake.clear()
+                self._resolved_wake_now = False
+                progressed = await self._drain_resolved_waits_once()
                 for run_id in tuple(self._pending_wakes):
                     if run_id in self._leases:
                         self._pending_wakes.discard(run_id)
@@ -68,7 +93,11 @@ class RuntimePumpMixin(RuntimeCore):
                         # the next tick instead of losing it.
                         continue
                     await self._wake_continuation(run_id)
-                await asyncio.sleep(interval)
+                interval = (
+                    base
+                    if progressed or self._pending_wakes
+                    else min(IDLE_WAKE_DRAIN_SECONDS, interval * 2)
+                )
         except asyncio.CancelledError:
             return
 
@@ -424,8 +453,78 @@ class RuntimePumpMixin(RuntimeCore):
         except asyncio.CancelledError:
             return
 
-    async def _drain_resolved_waits_once(self) -> None:
-        await self._drain_child_signals_once()
+    async def _drain_resolved_waits_once(self) -> bool:
+        """One pass over what resolved waits; True when it woke or activated anything."""
+
+        if self._pending_recoveries:
+            pending = tuple(self._pending_recoveries)
+            self._pending_recoveries.clear()
+            runs = tuple(
+                run
+                for key in pending
+                if key not in self._leases
+                and (run := self._uow.read_run(key)) is not None
+                and run.state
+                in {RunState.CREATED, RunState.QUEUED, RunState.RUNNING, RunState.CANCEL_REQUESTED}
+            )
+            await self._recover_runs(runs)
+        for key in tuple(self._foreign_wakes):
+            self._foreign_wakes.discard(key)
+            if key in self._leases:
+                continue
+            current = self._uow.read_run(key)
+            if current is None or current.state in {
+                RunState.COMPLETED,
+                RunState.FAILED,
+                RunState.CANCELLED,
+            }:
+                continue
+            if current.state is RunState.WAITING and not self._uow.has_pending_continuation(
+                key, include_claimed=True
+            ):
+                continue
+            owner = self._uow.read_provider_runtime_lease(key)
+            if owner is not None and owner.expires_at > self._now():
+                self._foreign_wakes.add(key)
+            elif current.state is RunState.WAITING:
+                await self._wake_continuation(key)
+            else:
+                await self._recover_runs((current,))
+        progressed = await self._drain_child_signals_once()
+        # Cancellation can be requested through another runtime. A waiting owner
+        # still renews its lease, so merely waiting for takeover would never finish.
+        for key in tuple(self._leases):
+            current = self._uow.read_run(key)
+            if current is None:
+                continue
+            if key not in self._live.active_run_ids():
+                if current.state in {RunState.COMPLETED, RunState.FAILED, RunState.CANCELLED}:
+                    self._release_runtime_lease(key)
+                    continue
+                # A peer's ALLOW commits QUEUED without adding a continuation.
+                # Workflow resumes have their own admission and dispatch receipts.
+                if current.driver_kind != WORKFLOW_DRIVER_KIND and (
+                    current.state is RunState.QUEUED
+                    or (
+                        current.state is RunState.WAITING
+                        and self._uow.has_pending_continuation(key)
+                    )
+                ):
+                    lease = self._leases.get(key)
+                    if lease is not None and lease.expires_at > self._now():
+                        self._schedule(key)
+                        progressed = True
+            if current.state is not RunState.CANCEL_REQUESTED:
+                continue
+            try:
+                if key in self._live.active_run_ids():
+                    self._cancels[key].cancel()
+                    await self._live.cancel(key)
+                    current = self._uow.read_run(key)
+                if current is not None and current.state is RunState.CANCEL_REQUESTED:
+                    await self._terminalize_cancelled(current)
+            except UnitOfWorkConflict:
+                logger.debug("cancel_reconciliation_conflict", exc_info=True)
         for blocker in self._uow.list_resolved_wait_blockers(
             owner_id=self._ports.owner_id,
             namespace=RUNTIME_LEASE_NAMESPACE,
@@ -451,29 +550,38 @@ class RuntimePumpMixin(RuntimeCore):
                     self._heartbeat(run.run_id),
                     name=f"simple-harness-heartbeat:{run.run_id}",
                 )
+            progressed = True
             if run.run_id not in self._live.active_run_ids():
                 self._schedule(run.run_id)
-        await self._drain_spawn_ready_once()
+        return await self._drain_spawn_ready_once() or progressed
 
-    async def _drain_child_signals_once(self) -> None:
-        active_child_parents = set(self._child_signal_wait_handoffs)
+    async def _drain_child_signals_once(self) -> bool:
+        progressed = False
+        blocked_parents = set(self._child_signal_wait_handoffs)
         for active_run_id in self._live.active_run_ids():
+            # An active parent has already claimed its input. Acknowledging a new
+            # signal now would let its late WAITING commit overwrite QUEUED.
+            blocked_parents.add(active_run_id)
             active_run = self._uow.read_run(active_run_id)
             if active_run is not None and active_run.parent_run_id is not None:
-                active_child_parents.add(active_run.parent_run_id)
+                blocked_parents.add(active_run.parent_run_id)
         for result in self._child_signals.reconcile_all(
-            now=self._now(), blocked_parent_run_ids=active_child_parents
+            now=self._now(), blocked_parent_run_ids=blocked_parents
         ):
+            progressed = True
             run_id = result.signal.parent_run_id
-            if run_id not in self._leases:
+            lease = self._leases.get(run_id)
+            if lease is None or lease.expires_at <= self._now():
                 try:
                     await self._activate(run_id)
                 except UnitOfWorkConflict:
                     continue
             if run_id not in self._live.active_run_ids():
                 self._schedule(run_id)
+        return progressed
 
-    async def _drain_spawn_ready_once(self) -> None:
+    async def _drain_spawn_ready_once(self) -> bool:
+        progressed = False
         cursor: str | None = None
         while True:
             ready_values, cursor = self._uow.list_ready_spawn_continuations(cursor, limit=100)
@@ -498,11 +606,12 @@ class RuntimePumpMixin(RuntimeCore):
                 except UnitOfWorkConflict:
                     continue
                 self._register_spawn_ready_activation(activation)
+                progressed = True
                 run_id = activation.execution_lease.run_id
                 if run_id not in self._live.active_run_ids():
                     self._schedule(run_id)
             if cursor is None:
-                return
+                return progressed
 
     def _register_spawn_ready_activation(self, activation: WorkflowSpawnReadyActivation) -> None:
         run_id = activation.execution_lease.run_id
@@ -521,3 +630,4 @@ class RuntimePumpMixin(RuntimeCore):
         await asyncio.sleep(0)
         if self._child_signal_wait_handoffs.get(parent_run_id) is handoff:
             self._child_signal_wait_handoffs.pop(parent_run_id, None)
+            self._wake_resolved_now()

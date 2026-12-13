@@ -8,7 +8,9 @@ from __future__ import annotations
 import asyncio
 import math
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import replace
 from typing import TYPE_CHECKING, cast
+from uuid import uuid4
 
 from simple_harness.contracts import HarnessError, JsonValue
 from simple_harness.execution.delivery import DeliverySpec
@@ -27,6 +29,7 @@ from ..orchestration import (
     RuntimeStartDispatchClaim,
     WorkflowSpawnReadyActivation,
 )
+from ..ports import _GeneratedOwner
 from ..start_snapshot import RunStart, StartSnapshot
 from ..terminal import TerminalCoordinator
 from .support import (
@@ -67,11 +70,12 @@ class RuntimeCore:
         async def _drain_deliveries_bounded(self, limit: int) -> bool: ...
         async def _drain_memory_bounded(self, limit: int) -> bool: ...
         async def _drain_recall_releases(self, limit: int) -> None: ...
-        async def _drain_resolved_waits_once(self) -> None: ...
+        async def _drain_resolved_waits_once(self) -> bool: ...
         def _drop_local_authority(self, run_id: str) -> None: ...
         async def _finalize_pending_agent_turn(self, run_id: str) -> bool: ...
         async def _heartbeat(self, run_id: str) -> None: ...
         async def _memory_pump(self) -> None: ...
+        async def _recover_runs(self, runs: tuple[RunRecord, ...]) -> None: ...
         def _register_recovered_spawn_child(self, admission: RuntimeStartAdmission) -> bool: ...
         def _register_spawn_ready_activation(
             self, activation: WorkflowSpawnReadyActivation
@@ -111,6 +115,9 @@ class RuntimeCore:
         start_hooks: Sequence[Callable[[], Awaitable[None]]] = (),
         async_close_hooks: Sequence[Callable[[], Awaitable[None]]] = (),
     ) -> None:
+        # A frozen ports object (including a dataclasses.replace copy) may be reused.
+        if isinstance(ports.owner_id, _GeneratedOwner):
+            ports = replace(ports, owner_id=_GeneratedOwner(f"runtime-{uuid4().hex}"))
         self._close_hook = close_hook
         self._start_hooks = tuple(start_hooks)
         self._async_close_hooks = tuple(async_close_hooks)
@@ -190,6 +197,8 @@ class RuntimeCore:
         # would then remove by run_id.
         self._retiring_leases: set[str] = set()
         self._pending_wakes: set[str] = set()
+        self._pending_recoveries: set[str] = set()
+        self._foreign_wakes: set[str] = set()
         # BaseAgent driver exceptions re-wake the Run a bounded number of times per
         # process (review K1); the counter resets when a drive returns normally.
         self._driver_exception_wakes: dict[str, int] = {}
@@ -199,6 +208,10 @@ class RuntimeCore:
         self._child_signals = ChildSignalRuntime(uow, owner_id=ports.owner_id)
         self._child_signal_wait_handoffs: dict[str, object] = {}
         self._wake_drain_task: asyncio.Task[None] | None = None
+        # Wakes the backed-off drain: a queued wake at the drain's usual short tick, a Run's
+        # end (what waited on it) at once.
+        self._resolved_wake = asyncio.Event()
+        self._resolved_wake_now = False
         self._command_pump_task: asyncio.Task[None] | None = None
         self._command_wake = asyncio.Event()
         self._delivery_pump_task: asyncio.Task[None] | None = None
@@ -258,6 +271,16 @@ class RuntimeCore:
         """Optional Host-injected observability composition object."""
 
         return self._observability
+
+    def _queue_wake(self, run_id: str) -> None:
+        """Keep a Run's wake for the drain, taken at its usual short tick even when idle."""
+        self._pending_wakes.add(run_id)
+        self._resolved_wake.set()
+
+    def _wake_resolved_now(self) -> None:
+        """Wake the drain at once: something may have resolved what a Run waits on."""
+        self._resolved_wake_now = True
+        self._resolved_wake.set()
 
     def _now(self) -> float:
         value = self._ports.clock()

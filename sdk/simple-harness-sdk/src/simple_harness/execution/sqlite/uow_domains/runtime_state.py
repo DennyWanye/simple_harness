@@ -31,6 +31,7 @@ from simple_harness.execution.uow import (
     LegacyTurnCursorRecord,
     RunRecord,
     RunState,
+    RuntimeOwnerConflict,
     UnitOfWorkConflict,
     UnitOfWorkNotFound,
     WorkflowCheckpoint,
@@ -64,6 +65,19 @@ class RuntimeStateMixin(ExecutionUnitOfWorkCore):
     """Runtime activation leases, run fences, waits, cancellation requests and ReAct checkpoints."""
 
     __slots__ = ()
+
+    def has_pending_continuation(self, run_id: str, *, include_claimed: bool = False) -> bool:
+        """A live owner only needs pending input. Takeover also needs unacked claims."""
+        return (
+            self.database.connection.execute(
+                "SELECT (SELECT state FROM continuations WHERE run_id=? "
+                "AND state IN ('pending','claimed') ORDER BY fifo_seq LIMIT 1) IN ('pending', ?) "
+                "AND NOT EXISTS(SELECT 1 FROM run_wait_blockers "
+                "WHERE run_id=? AND resolution_id IS NULL)",
+                (run_id, "claimed" if include_claimed else "pending", run_id),
+            ).fetchone()[0]
+            == 1
+        )
 
     def claim_runtime_activation(
         self,
@@ -116,7 +130,7 @@ class RuntimeStateMixin(ExecutionUnitOfWorkCore):
             ).fetchone()
             if lease_row is not None and float(lease_row["expires_at"]) > now:
                 if str(lease_row["owner_id"]) != owner_id:
-                    raise UnitOfWorkConflict("Run already has an active runtime owner")
+                    raise RuntimeOwnerConflict("Run already has an active runtime owner")
                 if workflow_namespace is not None:
                     projection = connection.execute(
                         "SELECT owner_id,epoch,expires_at FROM workflow_leases "

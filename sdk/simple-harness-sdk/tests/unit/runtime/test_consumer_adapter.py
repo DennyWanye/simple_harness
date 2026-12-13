@@ -354,3 +354,22 @@ def test_legacy_ports_without_new_fields_still_build() -> None:
     )
     state = _run_once(ports)
     assert state is RunState.COMPLETED
+
+
+def test_default_consumer_builds_do_not_share_runtime_lease_owner(tmp_path: Path) -> None:
+    import asyncio
+
+    ports = ConsumerRuntimePorts(
+        provider=_calculator_provider("gpt-4o"),
+        tool_executor=_EchoToolExecutor(),
+        authorization=_AllowAll(),
+        database_path=str(tmp_path / "shared.db"),
+    )
+
+    async def case() -> None:
+        first = await build_consumer_runtime(ports)
+        second = await build_consumer_runtime(ports)
+        async with first, second:
+            assert first._ports.owner_id != second._ports.owner_id
+
+    asyncio.run(case())

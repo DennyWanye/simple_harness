@@ -12,7 +12,13 @@ from simple_harness.contracts import JsonValue, thaw_json
 from simple_harness.execution.contracts.children import AttachmentPolicy
 from simple_harness.execution.delivery import DeliverySpec
 from simple_harness.execution.memory_outbox import CommittedTurnSpec
-from simple_harness.execution.uow import ContinuationRecord, RunRecord, RunState, UnitOfWorkConflict
+from simple_harness.execution.uow import (
+    ContinuationRecord,
+    RunRecord,
+    RunState,
+    RuntimeOwnerConflict,
+    UnitOfWorkConflict,
+)
 from simple_harness.observability import Outcome
 
 from ..agent_memory import CommittedTurn, MemoryScopeRef
@@ -43,16 +49,20 @@ class RunTerminationMixin(RuntimeCore):
             coordinator = self._cancellation_coordinators.get(WORKFLOW_DRIVER_KIND)
             if coordinator is None:
                 raise UnitOfWorkConflict("workflow cancellation coordinator is not registered")
-            if run.run_id not in self._leases or run.run_id not in self._fences:
-                await self._activate(run.run_id)
+            try:
+                if run.run_id not in self._leases or run.run_id not in self._fences:
+                    await self._activate(run.run_id)
+                recovery = DriverCancellationRecovery(
+                    self._leases[run.run_id], self._fences[run.run_id]
+                )
+            except RuntimeOwnerConflict:
+                recovery = None
             outcome = await coordinator.cancel(
                 run,
                 snapshot,
                 reason=reason,
                 now=self._now(),
-                recovery=DriverCancellationRecovery(
-                    self._leases[run.run_id], self._fences[run.run_id]
-                ),
+                recovery=recovery,
             )
             if outcome.terminal and not self._uow.verify_workflow_cancel_terminal(
                 run_id=run.run_id,
@@ -63,13 +73,34 @@ class RunTerminationMixin(RuntimeCore):
             self._drop_local_authority(run.run_id)
             return
         if run.run_id not in self._fences:
-            await self._activate(run.run_id)
+            try:
+                run = await self._activate(run.run_id)
+            except UnitOfWorkConflict:
+                current = self._uow.read_run(run.run_id)
+                if current is None or current.state is not RunState.CANCEL_REQUESTED:
+                    raise
+                # The current owner will observe the committed cancellation. If it
+                # dies before then, retain the request for normal lease recovery.
+                self._pending_recoveries.add(run.run_id)
+                return
+        # A completed child can have a durable signal while wait_idle still holds
+        # the handoff. Record it before closing the waiting parent, without scheduling
+        # a new driver or changing CANCEL_REQUESTED back to QUEUED.
+        if run.state is RunState.CANCEL_REQUESTED:
+            while self._child_signals.receive_one(parent_run_id=run.run_id, now=self._now()):
+                pass
+            # A signal claim can outlive its crashed owner's execution lease.
+            # Leave cancellation durable. The drain will schedule this parent when
+            # it can acknowledge the FIFO head, including after a restart.
+            if run.run_id in self._uow.list_child_signal_parent_run_ids():
+                return
         self._terminalize(
             run,
             state=RunState.CANCELLED,
             payload={"code": "cancelled", "public_message": "The Run was cancelled."},
             deliveries=(),
         )
+        self._release_runtime_lease(run.run_id)
 
     def _terminalize(
         self,
@@ -280,6 +311,9 @@ class RunTerminationMixin(RuntimeCore):
     def _emit_run_terminal(
         self, run: RunRecord, state: RunState, *, replayed: bool = False
     ) -> None:
+        # (what waited on this Run, a parent's child signal or a spawn continuation, is
+        # the wake drain's: it may be backed off, idle)
+        self._wake_resolved_now()
         self._emit_transition(
             "run.terminal",
             run_id=run.run_id,

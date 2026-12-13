@@ -1,3 +1,9 @@
+最后更新：2026-12-14（SDK opt.238，桌面 Host 保持 opt.233）。
+
+**SDK opt.238 发布门通过**　部署清单 VALIDATED，451 项通过、12 个变异全部检出，三条保证通道均通过。桌面 Host 保持 opt.233。[排障、验收与证据索引](../plans/2026-12-14-sdk-idle-backoff/诊断与验证.md)
+
+SDK 空闲唤醒、索引退避与多会话连接回收已默认启用。第 14 轮分组定向测试 27、67、321、31、25 项通过，另有连续三轮租约与身份用例各 3 项通过。各组有重叠。Air 上 86 个会话压力测试的沙箱执行前打开文件数为 58，成功记账。[生产链路与边界](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md) · [独立审查](../plans/2026-12-14-sdk-idle-backoff/独立核验-第14轮.md)
+
 最后更新：2026-12-10（`sdk/chat-thinking-levels` 工作树源码）。
 
 SDK 会话文字执行者按冻结策略使用对应线路的 provider、计数器和输出预算。内置 DeepSeek 提供三档，默认档为 `high`。不同档位复用 HTTP client，按档构造计数器并区分 profile。Session 按模型请求号分段发布脱敏的 `reasoning_delta`，与正文共用会话序号。[SDK 编排架构与验证](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)

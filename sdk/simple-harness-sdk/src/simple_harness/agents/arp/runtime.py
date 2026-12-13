@@ -79,7 +79,6 @@ class ArpRuntime:
     skill_use: SkillUseService | None = None
     sessions: SessionLifecycleService | None = None
     health: BackgroundHealthBook = field(default_factory=BackgroundHealthBook)
-    _services: dict[str, SessionSearchService] = field(default_factory=dict)
 
     @property
     def protocol(self) -> str:
@@ -107,25 +106,20 @@ class ArpRuntime:
 
         state = self.index.state_for(session)
         _, policy = self.policy_for(session)
-        service = self._services.get(session.session_id)
-        if service is None:
-            service = SessionSearchService(
-                state.partition,
-                clock_ms=self.ports.clock_ms,
-                charge=self.index.count,
-                cursor_ttl_ms=int(policy.body["query_cursor_ttl_ms"]),
-            )
-            self._services[session.session_id] = service
-        service._ttl = int(
-            policy.body["query_cursor_ttl_ms"]
-        )  # the adopted policy's TTL governs new cursors
+        # Cursors live in SQLite. Bind each lightweight view to the current partition
+        # so a reopened session never reuses an evicted connection.
+        service = SessionSearchService(
+            state.partition,
+            clock_ms=self.ports.clock_ms,
+            charge=self.index.count,
+            cursor_ttl_ms=int(policy.body["query_cursor_ttl_ms"]),
+        )
         return service, state.guard, state.generation
 
     def release_session(self, session_id: str) -> None:
-        """Drop one Session's in-memory partition and search service (before destroy/rebuild)."""
+        """Drop one Session's open partition (before destroy/rebuild)."""
 
         self.index.release(session_id)
-        self._services.pop(session_id, None)
 
     def tick(self) -> dict[str, int]:
         """按索引与清理、排空证明、未完成检索的顺序轮转，避免单一队列独占。"""
@@ -212,7 +206,6 @@ class ArpRuntime:
 
     def close(self) -> None:
         self.index.close()
-        self._services.clear()
 
 
 def _freeze_profile(
@@ -314,6 +307,7 @@ def build_arp_runtime(
         session_tools_factory=session_tools_factory,
         exposure_reader=exposure_reader,
     )
+    ports = runtime.ports
     try:
         profile, policy = _freeze_profile(runtime.uow.database, arp)
         creation = NativeCreationService(

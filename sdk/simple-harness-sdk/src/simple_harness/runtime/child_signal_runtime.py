@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Collection, Mapping
 from typing import Protocol
 
@@ -13,6 +14,9 @@ from simple_harness.execution.contracts.children import (
     ChildSignalAckResult,
     ChildSignalRecord,
 )
+from simple_harness.execution.uow import ChildSignalParentOwned, UnitOfWorkConflict
+
+logger = logging.getLogger(__name__)
 
 
 class ChildSignalUnitOfWork(Protocol):
@@ -84,17 +88,21 @@ class ChildSignalRuntime:
             "continuation_id": continuation_id,
             "receipt_id": receipt_id,
         }
-        return self._uow.ack_child_signal_and_commit_parent_progress(
-            signal_id=signal.signal_id,
-            owner_id=self._owner_id,
-            claim_epoch=signal.claim_epoch,
-            receipt_id=receipt_id,
-            continuation_id=continuation_id,
-            continuation_payload=continuation_payload,
-            event_id=event_id,
-            event_payload=event_payload,
-            now=now,
-        )
+        try:
+            return self._uow.ack_child_signal_and_commit_parent_progress(
+                signal_id=signal.signal_id,
+                owner_id=self._owner_id,
+                claim_epoch=signal.claim_epoch,
+                receipt_id=receipt_id,
+                continuation_id=continuation_id,
+                continuation_payload=continuation_payload,
+                event_id=event_id,
+                event_payload=event_payload,
+                now=now,
+            )
+        except ChildSignalParentOwned:
+            # The new owner may take the FIFO head once this claim expires.
+            return None
 
     def reconcile_all(
         self,
@@ -111,11 +119,16 @@ class ChildSignalRuntime:
             if parent_run_id in blocked:
                 continue
             while True:
-                result = self.receive_one(
-                    parent_run_id=parent_run_id,
-                    now=now,
-                    lease_seconds=lease_seconds,
-                )
+                try:
+                    result = self.receive_one(
+                        parent_run_id=parent_run_id,
+                        now=now,
+                        lease_seconds=lease_seconds,
+                    )
+                except UnitOfWorkConflict:
+                    # A contended FIFO head cannot stop unrelated parents' wakeups.
+                    logger.warning("child_signal_conflict", exc_info=True)
+                    break
                 if result is None:
                     break
                 completed.append(result)

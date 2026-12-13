@@ -381,6 +381,7 @@ async def make_seam(
     reconciliation: RecordingReconciliation | None = None,
     sink: RecordingSink | None = None,
     parent_driver=None,
+    owner_id="h7-runtime",
 ) -> Seam:
     order = order or OrderSpy()
     recovery = recovery or RecoverySpy()
@@ -457,7 +458,7 @@ async def make_seam(
 
     async def reconcile_child_signals() -> None:
         recovery.phases.append("child_signals")
-        receiver = symbols.ChildSignalRuntime(uow, owner_id="h7-runtime")
+        receiver = symbols.ChildSignalRuntime(uow, owner_id=runtime._ports.owner_id)
         parents = database.connection.execute(
             "SELECT DISTINCT parent_run_id FROM child_signals "
             "WHERE state != 'acked' ORDER BY parent_run_id"
@@ -518,8 +519,8 @@ async def make_seam(
             provider_reconciliation=provider_reconciliation,
             react_checkpoint=uow,
             tool_catalog=Catalog(),
-            owner_id="h7-runtime",
             clock=lambda: 10.0,
+            **({} if owner_id is None else {"owner_id": owner_id}),
         ),
     )
     await runtime.start()
@@ -764,9 +765,18 @@ def test_reopen_reconciles_provider_and_tool_unknown_without_replay(
 
 
 @pytest.mark.h7_runtime_gate
+@pytest.mark.parametrize(
+    "automatic,child_first,peer",
+    [(False, False, False), (True, False, False), (True, True, False), (True, True, True)],
+)
 def test_attached_child_failure_wakes_parent_and_delivers_correlated_terminal(
-    production_seam_symbols, tmp_path
+    production_seam_symbols, tmp_path, monkeypatch, automatic, child_first, peer
 ) -> None:
+    from simple_harness.runtime.kernel_domains import pumps
+
+    if automatic:
+        monkeypatch.setattr(pumps, "IDLE_WAKE_DRAIN_SECONDS", 30.0)
+
     async def case() -> None:
         order = OrderSpy()
         parent_driver = ParentStateDriver(order)
@@ -775,12 +785,57 @@ def test_attached_child_failure_wakes_parent_and_delivers_correlated_terminal(
             tmp_path / "child.db",
             order=order,
             parent_driver=parent_driver,
+            owner_id=None if peer else "h7-runtime",
         )
-        parent = await seam.start(
-            "parent-composed",
-            {"messages": [{"role": "user", "content": "delegate this task"}]},
+        other = None
+        if peer:
+            other = await make_seam(
+                production_seam_symbols,
+                seam.path,
+                parent_driver=ParentStateDriver(OrderSpy()),
+                owner_id=seam.runtime._ports.owner_id,
+            )
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        scanned = asyncio.Event()
+        if child_first:
+            original = parent_driver.start
+            drain = seam.runtime._drain_child_signals_once
+
+            async def paused_start(*args, **kwargs):
+                result = await original(*args, **kwargs)
+                if parent_driver.starts == 1:
+                    entered.set()
+                    await release.wait()
+                return result
+
+            async def observe_scan():
+                result = await drain()
+                if seam.uow.read_run("child-composed") is not None and (
+                    "child-composed" not in seam.runtime._live.active_run_ids()
+                    and "parent-composed" not in seam.runtime._child_signal_wait_handoffs
+                ):
+                    scanned.set()
+                return result
+
+            monkeypatch.setattr(parent_driver, "start", paused_start)
+            monkeypatch.setattr(seam.runtime, "_drain_child_signals_once", observe_scan)
+
+        starting = asyncio.create_task(
+            seam.start(
+                "parent-composed",
+                {"messages": [{"role": "user", "content": "delegate this task"}]},
+            )
         )
-        assert parent.state is RunState.WAITING
+        if child_first:
+            await asyncio.wait_for(entered.wait(), timeout=2)
+            parent = seam.uow.read_run("parent-composed")
+        else:
+            parent = await starting
+            assert parent.state is RunState.WAITING
+
+        if automatic:
+            await asyncio.sleep(2.0)  # Leave the drain between its 1.55 and 3.15 s ticks.
 
         launch_payload = {
             "profile_key": "workflow.durable_task",
@@ -869,10 +924,35 @@ def test_attached_child_failure_wakes_parent_and_delivers_correlated_terminal(
         assert str(pending_signal[2]) == "pending"
         assert json.loads(str(pending_signal[1]))["status"] == "failed"
 
-        await seam.runtime.reconcile()
+        if child_first:
+            await asyncio.wait_for(scanned.wait(), timeout=0.3)
+            if other is not None:
+                try:
+                    await other.runtime._drain_child_signals_once()
+                    assert other.uow.list_child_signal_parent_run_ids() == ("parent-composed",)
+                finally:
+                    await other.runtime.close()
+                    other.database.close()
+            release.set()
+            await starting
+
+        if automatic:
+
+            async def wait_for_ack() -> None:
+                while not _count(
+                    seam.database,
+                    "SELECT count(*) FROM child_signals "
+                    "WHERE parent_run_id='parent-composed' AND state='acked'",
+                ):
+                    await asyncio.sleep(0.005)
+
+            await asyncio.wait_for(wait_for_ack(), timeout=0.3)
+        else:
+            await seam.runtime.reconcile()
         await seam.runtime.wait_idle(RunId("parent-composed"))
         root = seam.uow.read_run("parent-composed")
         assert root is not None and root.state is RunState.COMPLETED
+        assert parent_driver.starts == 2
         assert parent_driver.recovered_child_run_id == "child-composed"
         assert (
             _count(

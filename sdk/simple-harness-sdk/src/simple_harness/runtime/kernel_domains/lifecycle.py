@@ -10,10 +10,10 @@ import time
 from typing import Self
 
 from simple_harness.contracts import RunId
-from simple_harness.execution.uow import RunState, UnitOfWorkConflict
+from simple_harness.execution.uow import RunRecord, RunState, UnitOfWorkConflict
 from simple_harness.observability import Outcome
 
-from ..orchestration import RuntimeActivationClaim
+from ..orchestration import RuntimeActivationClaim, RuntimeStartDisposition
 from .core import RuntimeCore
 from .support import (
     BASE_AGENT_DRIVER_KIND,
@@ -274,7 +274,11 @@ class RuntimeLifecycleMixin(RuntimeCore):
             "reconcile.recovered",
             extra={"roots": len(root_runs), "children": len(child_runs)},
         )
-        for run in (*root_runs, *child_runs):
+        await self._recover_runs((*root_runs, *child_runs))
+
+    async def _recover_runs(self, runs: tuple[RunRecord, ...]) -> None:
+        for run in runs:
+            self._pending_recoveries.discard(run.run_id)
             if run.run_id in self._live.active_run_ids():
                 continue
             self._emit_transition(
@@ -329,6 +333,8 @@ class RuntimeLifecycleMixin(RuntimeCore):
                             fault_label="runtime:spawn_child:resume",
                         )
                         if not self._register_recovered_spawn_child(admission):
+                            if admission.disposition is RuntimeStartDisposition.FOREIGN_ACTIVE:
+                                self._pending_recoveries.add(run.run_id)
                             continue
                         activated = self._uow.read_run(run.run_id)
                         if activated is None:
@@ -337,6 +343,14 @@ class RuntimeLifecycleMixin(RuntimeCore):
                         retry_on_conflict = True
                         activated = await self._activate(run.run_id)
                 else:
+                    # A consumed spawn receipt cannot be recovered by an ordinary
+                    # wake. Re-read and reclaim its exact authority after expiry.
+                    if (
+                        prior_ready.execution_lease.owner_id != self._ports.owner_id
+                        and prior_ready.execution_lease.expires_at > self._now()
+                    ):
+                        self._pending_recoveries.add(run.run_id)
+                        continue
                     ready_activation = await self._uow.run_atomic(
                         lambda tx, prior=prior_ready: self._uow.reclaim_spawn_ready_activation(  # type: ignore[misc]
                             tx,
@@ -356,7 +370,9 @@ class RuntimeLifecycleMixin(RuntimeCore):
                     # The previous owner's lease has not expired yet (a quick restart
                     # after a crash).  Keep the wake so the drain loop takes the Run
                     # over once it expires; startup recovery runs only once.
-                    self._pending_wakes.add(run.run_id)
+                    self._queue_wake(run.run_id)
+                else:
+                    self._pending_recoveries.add(run.run_id)
                 continue
             if activated.state is RunState.CANCEL_REQUESTED:
                 await self._terminalize_cancelled(activated, reason="startup_recovery")

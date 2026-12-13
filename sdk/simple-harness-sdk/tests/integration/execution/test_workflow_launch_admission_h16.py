@@ -1287,8 +1287,9 @@ def test_runtime_delivers_consumed_spawn_ready_activation_to_driver(
     asyncio.run(case())
 
 
+@pytest.mark.parametrize("early", [False, True])
 def test_runtime_reopens_consumed_spawn_ready_activation_after_owner_expiry(
-    tmp_path: Path,
+    tmp_path: Path, early: bool,
 ) -> None:
     class NoopPort:
         async def reconcile(self) -> None:
@@ -1320,6 +1321,7 @@ def test_runtime_reopens_consumed_spawn_ready_activation_after_owner_expiry(
             uow = SqliteExecutionUnitOfWork(database)
             noop = NoopPort()
             driver = CaptureDriver()
+            now = 3.0 if early else 2000.0
             runtime = build_runtime(
                 uow,
                 {"agent.general": RuntimeProfile("agent.general", "react")},
@@ -1328,7 +1330,7 @@ def test_runtime_reopens_consumed_spawn_ready_activation_after_owner_expiry(
                     provider=noop,
                     tools=noop,
                     authorization=noop,
-                    context=SqliteContextPort(database, clock=lambda: 2000.0),
+                    context=SqliteContextPort(database, clock=lambda: now),
                     delivery=noop,
                     tool_reconciliation=noop,
                     reconciliation=noop,
@@ -1336,11 +1338,15 @@ def test_runtime_reopens_consumed_spawn_ready_activation_after_owner_expiry(
                     react_checkpoint=uow,
                     tool_catalog=Catalog(),
                     owner_id="recovery-worker",
-                    clock=lambda: 2000.0,
+                    clock=lambda: now,
                     lease_ttl_seconds=10.0,
                 ),
             )
             await runtime.start()
+            if early:
+                await asyncio.sleep(0.06)
+                assert not driver.started.is_set()
+                now = 2000.0
             await asyncio.wait_for(driver.started.wait(), timeout=1.0)
             invocation = driver.invocation
             assert invocation is not None
@@ -2013,8 +2019,10 @@ def test_runtime_recovers_claimed_spawn_child_resume_after_crash(
     asyncio.run(case())
 
 
+@pytest.mark.parametrize("cancel_in_handoff", [False, True, "restart"])
 def test_runtime_drains_child_signal_and_resumes_react_parent_once(
     tmp_path: Path,
+    cancel_in_handoff: bool | str,
 ) -> None:
     async def finish(_state, _context):  # type: ignore[no-untyped-def]
         return StatePatch({})
@@ -2091,6 +2099,8 @@ def test_runtime_drains_child_signal_and_resumes_react_parent_once(
                 ),
                 workflow_runner=runner,
             )
+            if cancel_in_handoff:
+                await runtime.start()
             coordinator = runtime._services.workflow_spawn
             assert coordinator is not None
             outcome = await coordinator.continue_ready(ready)
@@ -2105,6 +2115,89 @@ def test_runtime_drains_child_signal_and_resumes_react_parent_once(
                 == 1
             )
 
+            if cancel_in_handoff:
+                assert "parent-run" in runtime._child_signal_wait_handoffs
+                assert uow.list_child_signal_parent_run_ids() == ("parent-run",)
+                if cancel_in_handoff == "restart":
+                    # Snapshot the exact crash boundary before the old process unwinds.
+                    parent = uow.read_run("parent-run")
+                    uow.request_run_cancel(
+                        run_id="parent-run",
+                        expected_version=parent.version,
+                        event_id="parent-run:cancel-requested",
+                        now=3.0,
+                    )
+                    await runtime._activate("parent-run")
+                    assert (
+                        uow.claim_next_child_signal(
+                            parent_run_id="parent-run",
+                            owner_id="kernel-parent-worker",
+                            now=3.0,
+                            lease_seconds=30.0,
+                        )
+                        is not None
+                    )
+                    recovered_path = tmp_path / "restart.db"
+                    with sqlite3.connect(recovered_path) as copy:
+                        database.connection.backup(copy)
+                    copy.close()
+                    await runtime.close()
+                    with Database.open(recovered_path) as reopened:
+                        recovered = SqliteExecutionUnitOfWork(reopened)
+                        now = 18.0
+                        new_runner = _sqlite_runner(reopened, recovered, compiled=compiled)
+                        new_runner.prepare_catalog_authority(1, (_registration(),))
+                        restarted = build_runtime(
+                            recovered,
+                            {"agent.general": RuntimeProfile("agent.general", "react")},
+                            {"react": ReActDriver(clock=lambda: now)},
+                            replace(
+                                runtime._ports,
+                                owner_id="after-crash",
+                                clock=lambda: now,
+                                react_checkpoint=recovered,
+                                context=SqliteContextPort(reopened, clock=lambda: now),
+                            ),
+                            workflow_runner=new_runner,
+                        )
+                        async with restarted:
+                            assert (
+                                recovered.read_run("parent-run").state is RunState.CANCEL_REQUESTED
+                            )
+                            now = 34.0
+                            async with asyncio.timeout(2):
+                                while (
+                                    recovered.read_run("parent-run").state is not RunState.CANCELLED
+                                ):
+                                    await asyncio.sleep(0.01)
+                            assert (
+                                reopened.connection.execute(
+                                    "SELECT COUNT(*) FROM child_signal_ack_receipts"
+                                ).fetchone()[0]
+                                == 1
+                            )
+                            assert provider.calls == 0
+                    return
+                cancelled = await runtime.client.cancel(RunId("parent-run"))
+                assert cancelled.state is RunState.CANCELLED
+                await asyncio.sleep(0.1)
+                assert runtime._wake_drain_task is not None
+                assert not runtime._wake_drain_task.done()
+                assert provider.calls == 0
+                assert (
+                    database.connection.execute(
+                        "SELECT COUNT(*) FROM child_signal_ack_receipts WHERE parent_run_id='parent-run'"
+                    ).fetchone()[0]
+                    == 1
+                )
+                assert (
+                    database.connection.execute(
+                        "SELECT state FROM workflow_spawn_child_wait_receipts WHERE child_run_id='run-1'"
+                    ).fetchone()[0]
+                    == "acked_parent_terminal"
+                )
+                await runtime.close()
+                return
             await runtime.start()
             await runtime.wait_idle(RunId("parent-run"))
             parent = uow.read_run("parent-run")

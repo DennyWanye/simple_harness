@@ -342,7 +342,7 @@ def _fixture(path: Path):  # type: ignore[no-untyped-def]
     )
 
 
-def _runtime_for(database: Database):  # type: ignore[no-untyped-def]
+def _runtime_for(database: Database, owner_id: str = "runtime-owner"):  # type: ignore[no-untyped-def]
     uow = SqliteExecutionUnitOfWork(database)
     compiled = compile_workflow(
         WorkflowDefinition(
@@ -387,7 +387,7 @@ def _runtime_for(database: Database):  # type: ignore[no-untyped-def]
             provider_reconciliation=noop,
             react_checkpoint=uow,
             tool_catalog=Catalog(),
-            owner_id="runtime-owner",
+            owner_id=owner_id,
             clock=lambda: 2.0,
         ),
         workflow_runner=runner,
@@ -696,3 +696,33 @@ def test_unknown_blocker_late_completion_converges_once_after_restart(
             ).fetchone()[0]
             == 1
         )
+
+
+def test_peer_cancels_foreign_workflow_through_durable_receipt(tmp_path: Path) -> None:
+    path = tmp_path / "peer-cancel.db"
+    database, uow, runtime, _, run_id, _, _ = _fixture(path)
+
+    async def case() -> None:
+        with Database.open(path) as other:
+            _, _, peer = _runtime_for(other, owner_id="peer")
+            async with runtime, peer:
+                assert uow.read_provider_runtime_lease(run_id).owner_id == "runtime-owner"
+                cancelled = await peer.client.cancel(RunId(run_id))
+                assert cancelled.state is RunState.CANCELLED
+                receipt = uow.read_cancel_outcome(run_id=run_id, generation=0)
+                assert receipt is not None and receipt.terminal
+                assert uow.verify_workflow_cancel_terminal(
+                    run_id=run_id, cancel_id=receipt.cancel_id, generation=0
+                )
+                assert (
+                    database.connection.execute(
+                        "SELECT COUNT(*) FROM run_events WHERE run_id=? AND kind='workflow.cancelled'",
+                        (run_id,),
+                    ).fetchone()[0]
+                    == 1
+                )
+
+    try:
+        asyncio.run(case())
+    finally:
+        database.close()

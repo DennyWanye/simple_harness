@@ -112,6 +112,7 @@ from ..orchestration import (
     workflow_spawn_child_run_id,
     workflow_spawn_operation_id,
 )
+from ..ports import _GeneratedOwner
 from ..start_snapshot import HostControlRunStartV1, RunStart, StartSnapshot, bind_start_snapshot
 from ..workflow_spawn import (
     WorkflowSpawnBatchAction,
@@ -303,7 +304,7 @@ class DriverCancellationCoordinator(Protocol):
         *,
         reason: str,
         now: float,
-        recovery: DriverCancellationRecovery,
+        recovery: DriverCancellationRecovery | None,
     ) -> DriverCancelOutcome: ...
 
 
@@ -557,6 +558,9 @@ class _CanonicalWorkflowSpawnRuntimeCoordinator:
 
 
 class RuntimeUnitOfWork(ExecutionUnitOfWork, RunFencePort, WorkflowLaunchTicketPort, Protocol):
+    def has_pending_continuation(self, run_id: str, *, include_claimed: bool = False) -> bool: ...
+    def read_provider_runtime_lease(self, run_id: str) -> ExecutionLease | None: ...
+
     @property
     def transaction_owner(self) -> object: ...
 
@@ -735,7 +739,7 @@ class RuntimePorts:
     admission: AdmissionPort = field(default_factory=AllowAllAdmission)
     clock: Callable[[], float] = time.time
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
-    owner_id: str = field(default_factory=lambda: f"runtime-{uuid4().hex}")
+    owner_id: str = field(default_factory=lambda: _GeneratedOwner(f"runtime-{uuid4().hex}"))
     lease_ttl_seconds: float = 30.0
     close_timeout_seconds: float = 5.0
     conversation_memory_enabled: bool = False

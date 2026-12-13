@@ -15,7 +15,7 @@ import asyncio
 import hashlib
 import logging
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Self, cast
 
 from simple_harness.agents.background_health import BackgroundHealth, BackgroundHealthBook
@@ -323,7 +323,7 @@ class AgentRuntime:
         owner_scope: str = "default",
     ) -> None:
         self._assembled = assembled
-        self._ports = ports
+        self._ports = replace(ports, owner_id=assembled.runtime._ports.owner_id)
         self._owner_scope = owner_scope
         self._index_task: asyncio.Task[None] | None = None
         self._background_health = BackgroundHealthBook()
@@ -370,6 +370,9 @@ class AgentRuntime:
         # 2026-09-25 主流程优化条目 6: the pump survives every defect, but none of them
         # is silent any more — each is counted in ``background_health()`` and logged.
         health = self._background_health
+        # fast while it indexes or recalls; idle, backing off to 1 s (2026-12-14: a tick
+        # every 250 ms for ever, several queries and the tool probe each, on an idle phone)
+        idle = 0.25
         try:
             while True:
                 settled = False
@@ -388,7 +391,8 @@ class AgentRuntime:
                         logger.debug("index_pump_getattr_failed", exc_info=True)
                         book = getattr(arp, "health", health)
                         book.fail("index", error)
-                await asyncio.sleep(0.05 if settled else 0.25)
+                idle = 0.25 if settled else min(1.0, idle * 2)
+                await asyncio.sleep(0.05 if settled else idle)
         except asyncio.CancelledError:
             return
 

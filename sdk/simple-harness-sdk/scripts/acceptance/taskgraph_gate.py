@@ -131,7 +131,11 @@ def run_gate(upstream: Path, *, with_host: bool, review: Path | None = None) -> 
     manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
     source_hash = taskgraph_manifest.source_files_sha256(manifest)
     # 3 用例
-    sdk_cmd = ["uv", "run", "--frozen", "--group", "dev", "--extra", "local-capacity", "pytest"]
+    # test_worker_skills imports real skill bundles, including their YAML front matter.
+    sdk_cmd = [
+        "uv", "run", "--frozen", "--group", "dev",
+        "--extra", "local-capacity", "--extra", "skill-import", "pytest",
+    ]
     sql = _pytest(SDK, sdk_cmd, SQL_TESTS)
     core = _pytest(SDK, sdk_cmd, CORE_TESTS)
     producer_map = _pytest(SDK, sdk_cmd, PRODUCER_MAP_TESTS)

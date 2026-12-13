@@ -161,15 +161,20 @@ class WorkflowRuntimeDriver:
         *,
         reason: str,
         now: float,
-        recovery: DriverCancellationRecovery,
+        recovery: DriverCancellationRecovery | None,
     ) -> DriverCancelOutcome:
         del start_snapshot, now
-        result = await self._runner.request_cancel_precreated(
-            run.run_id,
-            reason=reason,
-            execution_lease=recovery.execution_lease,
-            run_fence=recovery.run_fence,
-        )
+        if recovery is None:
+            # A peer must request cancellation through the workflow's external
+            # entry point, which revokes the foreign lease and fence atomically.
+            result = await self._runner.request_cancel(run.run_id, reason=reason)
+        else:
+            result = await self._runner.request_cancel_precreated(
+                run.run_id,
+                reason=reason,
+                execution_lease=recovery.execution_lease,
+                run_fence=recovery.run_fence,
+            )
         output = result.output if isinstance(result.output, Mapping) else {}
         cancel_id = output.get("cancel_id")
         generation = output.get("generation")

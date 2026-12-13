@@ -23,6 +23,7 @@ from simple_harness.runtime.ports import (
     AuthorizationResult,
     ProviderPort,
     ToolExecutorPort,
+    _GeneratedOwner,
 )
 from simple_harness.runtime.termination import TerminationLimits
 from simple_harness.tools.runtime_catalog import ToolExposurePolicy
@@ -51,7 +52,9 @@ class AgentRuntimePorts:
     tool_names: tuple[str, ...] = ()
     tool_schemas: Mapping[str, dict] = field(default_factory=dict)
     model: str = "agent-model"
-    owner_id: str = field(default_factory=lambda: f"base-agent-runtime-{uuid4().hex}")
+    owner_id: str = field(
+        default_factory=lambda: _GeneratedOwner(f"base-agent-runtime-{uuid4().hex}")
+    )
     lease_ttl_seconds: float = 30.0
     policies: ConsumerRuntimePolicies = field(default_factory=ConsumerRuntimePolicies.local_default)
     # Runtime-level lifetime termination totals shared by every Agent in this runtime

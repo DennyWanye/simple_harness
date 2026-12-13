@@ -1292,3 +1292,45 @@ def test_host_initial_route_advance_resumes_authorized_tool_without_replay(
             database.close()
 
     asyncio.run(case())
+
+
+def test_peer_approval_wakes_the_current_owner_exactly_once(tmp_path) -> None:
+    async def case() -> None:
+        path = tmp_path / "peer-decision.db"
+        authorization = AuthorizationScenario()
+        physical = PhysicalToolCounter()
+        owner, uow, db = authorization_runtime(
+            path,
+            authorization=authorization,
+            physical=physical,
+            owner_id="first",
+            clock=lambda: 10.0,
+        )
+        peer, _, other = authorization_runtime(
+            path,
+            authorization=authorization,
+            physical=physical,
+            owner_id="second",
+            clock=lambda: 10.0,
+        )
+        try:
+            await peer.start()
+            decision = await start_authorization_wait(owner, uow)
+            await peer.client.decide_authorization(
+                RunId("run-fault"),
+                decision_id=decision.decision_id,
+                nonce=str(decision.request["nonce"]),
+                expected_version=decision.version,
+                decision=AuthorizationDecision.ALLOW,
+            )
+            async with asyncio.timeout(2):
+                while uow.read_run("run-fault").state is not RunState.COMPLETED:
+                    await asyncio.sleep(0.01)
+            assert physical.calls == 1
+        finally:
+            await peer.close()
+            await owner.close()
+            other.close()
+            db.close()
+
+    asyncio.run(case())

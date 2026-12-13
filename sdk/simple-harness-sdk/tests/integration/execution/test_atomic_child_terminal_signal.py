@@ -260,3 +260,32 @@ def test_expired_signal_claims_remain_distinct_after_ack_and_reopen(tmp_path: Pa
             reader.read_run_operation_audit(RunId("root-1"), limit=4096).to_json()
             == audit.to_json()
         )
+
+
+def test_parent_lease_acquired_between_signal_claim_and_ack(tmp_path: Path) -> None:
+    database, uow, lease, fence = setup_child(tmp_path / "changed-owner.db")
+    try:
+        finalize(uow, lease, fence)
+        assert claim(uow) is not None
+        uow.claim_runtime_activation(
+            run_id="root-1",
+            owner_id="runtime-b",
+            namespace="runtime.kernel",
+            now=5.5,
+            lease_ttl_seconds=100.0,
+        )
+        with pytest.raises(UnitOfWorkConflict, match="parent runtime owner"):
+            ack(uow)
+        assert uow.read_continuation("continuation-child-1") is None
+        assert uow.list_child_signal_parent_run_ids() == ("root-1",)
+        claimed = uow.claim_next_child_signal(
+            parent_run_id="root-1",
+            owner_id="runtime-b",
+            now=16.0,
+            lease_seconds=10.0,
+        )
+        assert claimed is not None
+        result = ack(uow, owner_id="runtime-b", claim_epoch=claimed.claim_epoch, now=17.0)
+        assert result.signal.state is ChildSignalState.ACKED
+    finally:
+        database.close()

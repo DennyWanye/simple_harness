@@ -143,3 +143,19 @@ def test_same_runtime_lease_loss_recovers_original_turn_without_duplicate_handof
         await asyncio.wait_for(exercise(), timeout=15)
 
     asyncio.run(bounded_exercise())
+
+
+def test_reused_default_agent_ports_allocate_per_runtime_owners(tmp_path):
+    async def exercise():
+        ports = AgentRuntimePorts(
+            provider=ScriptedProvider([]),
+            authorization=AllowAllAuthorization(),
+            model=MODEL,
+            database_path=str(tmp_path / "execution.db"),
+        )
+        async with build_agent_runtime(ports) as first, build_agent_runtime(ports) as second:
+            assert first.kernel._ports.owner_id == first.ports.owner_id
+            assert second.kernel._ports.owner_id == second.ports.owner_id
+            assert first.ports.owner_id != second.ports.owner_id
+
+    asyncio.run(exercise())

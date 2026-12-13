@@ -1,3 +1,9 @@
+最后更新：2026-12-14（SDK opt.238，桌面 Host 保持 opt.233）。
+
+**SDK opt.238 发布门通过**　部署清单 VALIDATED，451 项通过、12 个变异全部检出，三条保证通道均通过。桌面 Host 保持 opt.233。[排障、验收与证据索引](../plans/2026-12-14-sdk-idle-backoff/诊断与验证.md)
+
+SDK 空闲唤醒、索引退避与多会话连接回收已默认启用。第 14 轮分组定向测试 27、67、321、31、25 项通过，另有连续三轮租约与身份用例各 3 项通过。各组有重叠。Air 上 86 个会话压力测试的沙箱执行前打开文件数为 58，成功记账。[生产链路与边界](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md) · [独立审查](../plans/2026-12-14-sdk-idle-backoff/独立核验-第14轮.md)
+
 最后更新：2026-12-10（SDK opt.237：会话思考强度档位与思考内容实时输出已合并 main 并发版源码；桌面 Host 按用户决定仍钉 opt.233）。
 
 **SDK 会话文字聊天**　在工作树验证了内置 DeepSeek 三档的实际 HTTP 请求、独立 profile 和回执。会话配置为 v6，已随 opt.237 发版。开启思考的文字会话支持实时 `reasoning_delta`。思考预览采用流级脱敏。回合结束后，下游以审计 `physical_attempt` 的字段级脱敏定稿重画，结果可能与预览不同。[SDK 编排架构与验证](../sdk/simple-harness-sdk/ARCHITECTURE/ORCHESTRATOR.md)

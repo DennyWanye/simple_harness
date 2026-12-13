@@ -21,6 +21,7 @@ from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from simple_harness.agents.arp.runtime import build_arp_runtime
 from simple_harness.agents.context.budget import ContextPolicy
@@ -557,7 +558,9 @@ def assemble_orchestrator_runtime(
             context_policy=profile.context_policy or ContextPolicy(),
             tokenizer=profile.tokenizer,
             model=profile.model,
-            owner_id=config.owner_id,
+            # OWNER_SCOPE and the deployment label stay stable across restarts.
+            # Only the live pool may reuse its execution leases.
+            owner_id=f"{config.owner_id}-{uuid4().hex}",
             lease_ttl_seconds=float(config.sdk_lease_ttl_seconds or 30.0),
             policies=replace(ConsumerRuntimePolicies.local_default(), tool_reconciliation=gateway),
             default_max_output_tokens=default_out,

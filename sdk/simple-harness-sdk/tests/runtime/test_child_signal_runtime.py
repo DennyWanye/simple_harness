@@ -104,3 +104,21 @@ def test_reconcile_does_not_ack_signal_while_parent_has_active_child() -> None:
     assert results == ()
     assert uow.claim_calls == []
     assert uow.ack_calls == []
+
+
+def test_busy_parent_does_not_block_other_parent_signals(monkeypatch) -> None:
+    from simple_harness.execution.uow import UnitOfWorkConflict
+
+    uow = FakeSignalUnitOfWork()
+    runtime = ChildSignalRuntime(uow, owner_id="runtime-a")
+    monkeypatch.setattr(uow, "list_child_signal_parent_run_ids", lambda: ("busy", "root-1"))
+    original = runtime.receive_one
+
+    def receive(**kwargs):
+        if kwargs["parent_run_id"] == "busy":
+            raise UnitOfWorkConflict("concurrent signal claim")
+        return None if uow.ack_calls else original(**kwargs)
+
+    monkeypatch.setattr(runtime, "receive_one", receive)
+    assert len(runtime.reconcile_all(now=10.0)) == 1
+    assert len(uow.ack_calls) == 1

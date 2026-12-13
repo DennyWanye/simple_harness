@@ -18,6 +18,10 @@ from simple_harness.tools import ToolCall, ToolResult
 from .conversation_memory import ConversationMemoryRecallQuery, ConversationMemoryRecallResult
 
 
+class _GeneratedOwner(str):
+    """Distinguish an automatic identity from an explicitly supplied lease owner."""
+
+
 class ProviderPort(Protocol):
     """LLM provider interface for consumers.
 

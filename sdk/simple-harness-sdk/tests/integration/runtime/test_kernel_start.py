@@ -2077,3 +2077,187 @@ def test_h13_combined_wake_drain_stops_before_noncooperative_driver_and_heartbea
         database.close()
 
     asyncio.run(case())
+
+
+def _count_wake_drain_passes(monkeypatch, value) -> list[float]:
+    stamps: list[float] = []
+    original = type(value)._drain_resolved_waits_once
+
+    async def counted(self):  # type: ignore[no-untyped-def]
+        stamps.append(time.monotonic())
+        return await original(self)
+
+    monkeypatch.setattr(type(value), "_drain_resolved_waits_once", counted)
+    return stamps
+
+
+def test_idle_wake_drain_backs_off_instead_of_polling(tmp_path, monkeypatch) -> None:
+    # 2026-12-14: an idle phone runtime polled its resolved waits every 50 ms for ever
+    # (about 10 % of a core on the Pixel Fold, 25 % on the Xperia, with nothing to do).
+    async def case() -> None:
+        value, _, database = runtime(tmp_path, driver=Driver(state=RunState.WAITING))
+        stamps = _count_wake_drain_passes(monkeypatch, value)
+        await value.start()
+        stamps.clear()
+        await asyncio.sleep(1.5)
+        passes = len(stamps)
+        assert value._wake_drain_task is not None and not value._wake_drain_task.done()
+        await value.close()
+        database.close()
+        # 50 ms polling makes ~30 passes here; backing off to 1 s idles in a handful
+        assert 1 <= passes <= 8, passes
+
+    asyncio.run(case())
+
+
+def test_a_run_end_wakes_a_backed_off_wake_drain_at_once(tmp_path, monkeypatch) -> None:
+    # What waited on a Run (a parent's child signal, a spawn continuation) is the wake
+    # drain's, which backs off while the Run works (a slow model call): the Run's end
+    # wakes it at once. The back-off is lengthened to 30 s so that only the wake can.
+    from simple_harness.runtime.kernel_domains import pumps
+
+    monkeypatch.setattr(pumps, "IDLE_WAKE_DRAIN_SECONDS", 30.0)
+
+    class SlowDriver:
+        async def start(self, invocation, *, context, cancel):  # type: ignore[no-untyped-def]
+            del invocation, context, cancel
+            await asyncio.sleep(3.5)
+            return DriverResult(RunState.COMPLETED, {"answer": "ok"})
+
+    async def case() -> tuple[float, list[float]]:
+        value, _, database = runtime(tmp_path, driver=SlowDriver())
+        stamps = _count_wake_drain_passes(monkeypatch, value)
+        await value.start()
+        await value.client.start(request())
+        await value.wait_idle(RunId("run-one"))
+        ended = time.monotonic()
+        await asyncio.sleep(0.6)
+        await value.close()
+        database.close()
+        return ended, stamps
+
+    ended, stamps = asyncio.run(case())
+    # (unwoken, the next pass is seconds away; 0.5 s leaves room for a loaded machine)
+    assert any(ended - 0.05 <= stamp <= ended + 0.5 for stamp in stamps), (
+        ended,
+        stamps[-4:],
+    )
+
+
+def test_recovery_stops_retrying_when_other_owner_finishes(tmp_path, monkeypatch) -> None:
+    async def case() -> None:
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        class HeldDriver:
+            async def start(self, invocation, *, context, cancel):
+                started.set()
+                await release.wait()
+                return DriverResult(RunState.COMPLETED, {"answer": "ok"})
+
+        first, _, first_db = runtime(tmp_path, driver=HeldDriver())
+        driver = Driver()
+        second, _, second_db = runtime(tmp_path, owner="owner-2", driver=driver)
+        try:
+            await first.start()
+            await first.client.start(request())
+            await asyncio.wait_for(started.wait(), 2)
+            await second.start()
+            assert "run-one" in second._pending_wakes
+            release.set()
+            await first.wait_idle(RunId("run-one"))
+            assert second.client.query(RunId("run-one")).state is RunState.COMPLETED
+            await first.close()
+            stamps = _count_wake_drain_passes(monkeypatch, second)
+            await asyncio.sleep(1.5)
+            assert not second._pending_wakes
+            assert driver.calls == 0
+            assert second._wake_drain_task is not None and not second._wake_drain_task.done()
+            assert 1 <= len(stamps) <= 8
+        finally:
+            release.set()
+            await second.close()
+            await first.close()
+            second_db.close()
+            first_db.close()
+
+    asyncio.run(case())
+
+
+@pytest.mark.parametrize("signal", [False, True])
+def test_wake_drain_does_not_start_a_pass_during_close(tmp_path, monkeypatch, signal) -> None:
+    async def case() -> None:
+        value, _, database = runtime(tmp_path)
+        stamps = _count_wake_drain_passes(monkeypatch, value)
+        await value.start()
+        task = value._wake_drain_task
+        assert task is not None and not task.done()
+        original = type(value)._drain_deliveries_bounded
+
+        async def hold_close(self, limit):
+            if self.state is RuntimeLifecycleState.CLOSING and asyncio.current_task() is closer:
+                stamps.clear()
+                if signal:
+                    self._wake_resolved_now()
+                await asyncio.wait_for(asyncio.shield(task), timeout=2)
+            return await original(self, limit)
+
+        closer = asyncio.current_task()
+        monkeypatch.setattr(type(value), "_drain_deliveries_bounded", hold_close)
+        await value.close()
+        assert not stamps
+        assert value.state is RuntimeLifecycleState.CLOSED
+        database.close()
+
+    asyncio.run(case())
+
+
+def test_peer_cancel_of_waiting_run_is_finished_by_its_live_owner(tmp_path) -> None:
+    async def case() -> None:
+        driver = Driver(state=RunState.WAITING)
+        first, uow, db = runtime(tmp_path, owner="first", driver=driver, lease_ttl_seconds=0.3)
+        second, _, other = runtime(tmp_path, owner="second")
+        try:
+            async with first, second:
+                await first.client.start(request())
+                await first.wait_idle(RunId("run-one"))
+                assert uow.read_run("run-one").state is RunState.WAITING
+                response = await second.client.cancel(RunId("run-one"))
+                assert response.state in {RunState.CANCEL_REQUESTED, RunState.CANCELLED}
+                async with asyncio.timeout(2):
+                    while (
+                        uow.read_run("run-one").state is not RunState.CANCELLED
+                        or "run-one" in first._leases
+                    ):
+                        await asyncio.sleep(0.01)
+                assert driver.calls == 1
+        finally:
+            db.close()
+            other.close()
+
+    asyncio.run(case())
+
+
+def test_peer_signal_is_consumed_once_and_submitter_returns_to_idle(tmp_path) -> None:
+    async def case() -> None:
+        driver = Driver(state=RunState.WAITING)
+        first, uow, db = runtime(tmp_path, owner="first", driver=driver)
+        second, _, other = runtime(tmp_path, owner="second")
+        try:
+            async with first, second:
+                await first.client.start(request())
+                await first.wait_idle(RunId("run-one"))
+                second.client.signal(RunId("run-one"), signal_id="peer-input", payload={"n": 1})
+                async with asyncio.timeout(2):
+                    while (
+                        uow.read_continuation("peer-input").state.value != "acked"
+                        or second._pending_wakes
+                    ):
+                        await asyncio.sleep(0.01)
+                assert driver.calls == 2
+                assert uow.read_run("run-one").state is RunState.WAITING
+        finally:
+            db.close()
+            other.close()
+
+    asyncio.run(case())

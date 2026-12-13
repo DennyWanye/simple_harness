@@ -9,6 +9,7 @@ import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from uuid import uuid4
 
 from simple_harness.agents.wire import continuation_capability_of
 from simple_harness.execution.budget import BudgetPolicy, FrozenPriceEstimator
@@ -439,7 +440,10 @@ async def _build_consumer_runtime(
     # Build context port
     context = SqliteContextPort(database)
 
-    # Build runtime ports
+    # A ports object can be reused by two live consumers of the same database.
+    owner_id = ports.owner_id
+    if owner_id == "consumer-runtime":
+        owner_id = f"{owner_id}-{uuid4().hex}"
     runtime_ports = RuntimePorts(
         provider=provider_coordinator,
         tools=effects,
@@ -454,14 +458,14 @@ async def _build_consumer_runtime(
         ),
         react_checkpoint=uow,
         tool_catalog=_DefaultToolCatalog(),
-        owner_id=ports.owner_id,
+        owner_id=owner_id,
         memory_dispatcher=(
             None
             if ports.memory is None
             else MemoryDispatcher(
                 MemoryOutboxRepository(database),
                 ports.memory,
-                owner_id=ports.owner_id,
+                owner_id=owner_id,
                 clock=time.time,
             )
         ),

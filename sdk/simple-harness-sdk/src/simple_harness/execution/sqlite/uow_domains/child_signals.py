@@ -23,6 +23,8 @@ from simple_harness.execution.contracts.children import (
 )
 from simple_harness.execution.fences import RunFenceLease
 from simple_harness.execution.uow import (
+    RUNTIME_LEASE_NAMESPACE,
+    ChildSignalParentOwned,
     ContinuationRecord,
     ExecutionLease,
     FaultHook,
@@ -44,6 +46,19 @@ from .support import (
     _time,
     _workflow_checkpoint,
 )
+
+
+def _other_parent_owner(
+    connection: sqlite3.Connection, parent: str, owner: str, now: float
+) -> bool:
+    return (
+        connection.execute(
+            "SELECT 1 FROM workflow_leases WHERE run_id=? AND namespace=? "
+            "AND owner_id<>? AND expires_at>?",
+            (parent, RUNTIME_LEASE_NAMESPACE, owner, now),
+        ).fetchone()
+        is not None
+    )
 
 
 class ChildSignalMixin(ExecutionUnitOfWorkCore):
@@ -501,6 +516,9 @@ class ChildSignalMixin(ExecutionUnitOfWorkCore):
                     fault=fault,
                 )
                 return None
+            # Only the live owner can tell whether its parent driver has retired.
+            if _other_parent_owner(connection, parent_run_id, owner_id, now):
+                return None
             state = ChildSignalState(str(row["state"]))
             if state is ChildSignalState.CLAIMED:
                 claim_expires_at = float(row["claim_expires_at"])
@@ -754,6 +772,10 @@ class ChildSignalMixin(ExecutionUnitOfWorkCore):
                 or signal.claim_expires_at <= now
             ):
                 raise UnitOfWorkConflict("child signal ack claim is stale or expired")
+            # Claim and ACK are separate transactions. Preserve replay above, but
+            # never publish a continuation across an intervening change of owner.
+            if _other_parent_owner(connection, signal.parent_run_id, owner_id, now):
+                raise ChildSignalParentOwned("parent runtime owner changed before child signal ack")
             sequence = int(
                 connection.execute(
                     "SELECT COALESCE(MAX(fifo_seq), 0) + 1 FROM continuations WHERE run_id = ?",
@@ -898,6 +920,9 @@ class ChildSignalMixin(ExecutionUnitOfWorkCore):
                     if parent is None or str(parent["state"]) not in {
                         RunState.QUEUED.value,
                         RunState.RUNNING.value,
+                        # Preserve cancellation. The terminal transaction quarantines
+                        # the pending spawn continuation instead of resuming the driver.
+                        RunState.CANCEL_REQUESTED.value,
                     }:
                         raise UnitOfWorkConflict("attached parent wake CAS failed")
                 _fault(fault, "child_signal_ack.parent.after_write")

@@ -18,6 +18,7 @@ from simple_harness.execution.uow import (
     DecisionState,
     RunRecord,
     RunState,
+    RuntimeOwnerConflict,
     UnitOfWorkConflict,
 )
 from simple_harness.observability import Outcome
@@ -160,16 +161,32 @@ class RunDrivingMixin(RuntimeCore):
 
     async def _wake_continuation(self, run_id: str) -> None:
         if run_id in self._retiring_leases:
-            self._pending_wakes.add(run_id)
+            self._queue_wake(run_id)
             return
         if run_id not in self._leases:
             try:
                 await self._activate(run_id)
+            except RuntimeOwnerConflict:
+                # Another runtime can claim this input itself. Keep a slow takeover
+                # check only while it has not done so.
+                self._pending_wakes.discard(run_id)
+                self._foreign_wakes.add(run_id)
+                return
             except UnitOfWorkConflict:
+                # A competing owner may already have finished the Run. Terminal
+                # Runs cannot be activated, so retrying would prevent idle backoff.
+                current = self._uow.read_run(run_id)
+                if current is None or current.state in {
+                    RunState.COMPLETED,
+                    RunState.FAILED,
+                    RunState.CANCELLED,
+                }:
+                    self._pending_wakes.discard(run_id)
+                    return
                 # Another owner holds the Run (or its lease has not expired yet).
                 # Remember the wake so the drain loop retries it instead of leaving
                 # a queued input behind until the next recover().
-                self._pending_wakes.add(run_id)
+                self._queue_wake(run_id)
                 return
         self._pending_wakes.discard(run_id)
         if run_id in self._live.active_run_ids():
@@ -283,7 +300,7 @@ class RunDrivingMixin(RuntimeCore):
                             RunState.CANCEL_REQUESTED,
                         }
                     ):
-                        self._pending_wakes.add(run_id)
+                        self._queue_wake(run_id)
                     return
                 self._leases[run_id] = renewed
                 ready = self._workflow_spawn_ready_activations.get(run_id)
@@ -316,7 +333,7 @@ class RunDrivingMixin(RuntimeCore):
             # its heartbeat finishes retiring. Defer instead of starting a
             # driver with absent or soon-to-be-removed authority.
             if not self._closing:
-                self._pending_wakes.add(run_id)
+                self._queue_wake(run_id)
             return
         self._live.schedule(run_id, self._drive(run_id))
 
@@ -561,6 +578,16 @@ class RunDrivingMixin(RuntimeCore):
             return
         finally:
             current = self._uow.read_run(run_id)
+            # Recheck when the last child or its parent leaves the active set.
+            # Ordinary root retries must still wait for the next tick.
+            if current is not None and (
+                current.parent_run_id is not None
+                or (
+                    current.state is RunState.WAITING
+                    and run_id in self._uow.list_child_signal_parent_run_ids()
+                )
+            ):
+                self._wake_resolved_now()
             if current is not None and current.state in {
                 RunState.COMPLETED,
                 RunState.FAILED,
@@ -684,7 +711,7 @@ class RunDrivingMixin(RuntimeCore):
             attempts = self._driver_exception_wakes.get(run_id, 0) + 1
             self._driver_exception_wakes[run_id] = attempts
             if attempts <= BASE_AGENT_DRIVER_EXCEPTION_WAKES:
-                self._pending_wakes.add(run_id)
+                self._queue_wake(run_id)
             else:
                 logger.error(
                     "sdk_base_agent_driver_exception_wakes_exhausted",
