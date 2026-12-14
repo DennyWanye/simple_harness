@@ -153,7 +153,7 @@ def _exposure(
         provider.state.value != "succeeded"
         or provider.handed_off_at is None
         or provider.settled_at is None
-        or fingerprint(request) != provider.request_fingerprint
+        or fingerprint(request, limit=MAX_RECORD_BYTES) != provider.request_fingerprint
         or selection.agent_id != result.agent_id
         or selection.turn_id != result.turn_id
         or not _selection_binds_request(uow, run_id, selection, provider, decoded_request)
@@ -205,7 +205,7 @@ def _exposure(
         # differs from the persisted composed request only on tool turns.
         "wire_input_hash": selection.request_hash,
         "provider_request": evidence_request,
-        "provider_request_evidence_hash": fingerprint(evidence_request),
+        "provider_request_evidence_hash": fingerprint(evidence_request, limit=MAX_RECORD_BYTES),
         "provider_response_hash": fingerprint(response),
         "response_model": decoded_response.model,
         "selection_id": selection.selection_id,
@@ -244,7 +244,7 @@ def _native_exposure(
         provider.state.value != "succeeded"
         or provider.handed_off_at is None
         or provider.settled_at is None
-        or fingerprint(request) != provider.request_fingerprint
+        or fingerprint(request, limit=MAX_RECORD_BYTES) != provider.request_fingerprint
         or frozen.agent_id != result.agent_id
         or frozen.turn_id != result.turn_id
         or response is None
@@ -300,7 +300,7 @@ def _native_exposure(
         "provider_input_hash": provider.request_fingerprint,
         "wire_input_hash": frozen.planned_request_hash,
         "provider_request": evidence_request,
-        "provider_request_evidence_hash": fingerprint(evidence_request),
+        "provider_request_evidence_hash": fingerprint(evidence_request, limit=MAX_RECORD_BYTES),
         "provider_response_hash": fingerprint(response),
         "response_model": decoded_response.model,
         "selection_id": frozen.context_id,

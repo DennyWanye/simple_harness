@@ -51,6 +51,7 @@ def ensure_task_content_review(
     config: Mapping[str, Any],
     policy_refs: tuple[Pin, Pin],
     reservation: Any,
+    receipt_refs: frozenset[AssuranceRef] = frozenset(),
     maximum_blob_bytes: int = 32 * 1024 * 1024,
 ):
     """Internal original Critic builder. No policy approval or model judgement.
@@ -167,6 +168,7 @@ def ensure_task_content_review(
             ),
         )
         refs = {
+            *receipt_refs,
             target,
             task_ref,
             requirements_ref,

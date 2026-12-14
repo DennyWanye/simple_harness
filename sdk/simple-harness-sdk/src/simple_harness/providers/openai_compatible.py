@@ -106,6 +106,15 @@ def openai_chat_request_payload(
     payload = OpenAICompatibleProvider._payload_for_model(
         request, model, tool_schema_mode=tool_schema_mode
     )
+    # 仅当前审阅输入有标记。历史消息、工具结果和用户正文不能打开格式约束。
+    current = next((m for m in reversed(request.messages) if m.role == MessageRole.USER), None)
+    if (
+        current is not None
+        and current.metadata.get("assurance_review_json") is True
+        and {"assurance_read_evidence", "assurance_find_evidence"}
+        <= {tool.name for tool in request.tools}
+    ):
+        payload["response_format"] = {"type": "json_object"}
     if thinking is not None:
         payload["thinking"] = {"type": thinking}
     if reasoning_effort is not None:

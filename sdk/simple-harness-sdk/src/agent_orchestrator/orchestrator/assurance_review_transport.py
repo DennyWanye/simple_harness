@@ -24,7 +24,6 @@ from ..contracts.resolution import (
 )
 from ..contracts.semantic_base import TypedRefKind
 from ..governance.budgets import BudgetError
-from ..runtime.agent_worker import user_message_json
 from ..storage.assurance_reads import AssuranceReader
 from ..storage.assurance_store import AssuranceStore
 from ..storage.assurance_work import atomic
@@ -811,6 +810,24 @@ def _require_format_repair(
     return classification
 
 
+def _fit_feedback(config: dict, message: dict, code: str) -> None:
+    """只压缩纠错提示。第二次派发的序号 2 与原序号 1 等长。"""
+    for feedback in (message["format_feedback"], code):
+        try:
+            revised = {
+                **config["message"],
+                "content": canonical({**message, "format_feedback": feedback}),
+            }
+            canonical({**config, "message": revised})
+        except AssuranceError as error:
+            if error.code != "JSON_BYTES_LIMIT":
+                raise
+        else:
+            config["message"] = revised
+            return
+    # 连错误码都放不下时原样重发首轮配置。证据、元数据、调用额度都不变。
+
+
 def ensure_format_repair_invocation(
     commit: CommitService, *, tenant_id: str, prior_failure: AssuranceRef
 ) -> ReviewInvocation:
@@ -864,7 +881,7 @@ def ensure_format_repair_invocation(
                 + code
                 + ("" if code not in _FORMAT_FEEDBACK else " — " + _FORMAT_FEEDBACK[code])
             )
-            config["message"] = user_message_json(canonical(message))
+            _fit_feedback(config, message, code)
         elif classification == "INTERPRETATION_INVALID":
             code = text(original.get("error_code"))
             message = decode(config["message"]["content"])
@@ -874,7 +891,7 @@ def ensure_format_repair_invocation(
                 + "): "
                 + _INTERPRETATION_FEEDBACK.get(code, "fix the reply and answer again.")
             )
-            config["message"] = user_message_json(canonical(message))
+            _fit_feedback(config, message, code)
         # TURN_FAILED / SECOND_OPINION: the same frozen request is asked again,
         # unchanged — a second opinion must not see the first reviewer's verdict.
 

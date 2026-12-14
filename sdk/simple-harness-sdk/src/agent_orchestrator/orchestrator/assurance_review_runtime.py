@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from typing import Any, cast
 
 from simple_harness.agents import AgentConfig, AgentLimits
@@ -21,6 +22,7 @@ from ..assurance.reviews import REVIEW_CODEC_VERSION
 from ..contracts import TERMINAL_ATTEMPT, TERMINAL_MISSION, TERMINAL_TASK, ContractError
 from ..runtime.first_request_budget import FirstRequestBudget, ProviderInputCap
 from ..runtime.model_router import RoutingUnavailable
+from ..runtime.review_receipts import freeze_tool_receipts
 
 # One review turn: the initial request plus a bounded number of tool rounds.
 # The per-call cap on the gateway binding is MAX_EVIDENCE_TOOL_CALLS; the turn's
@@ -394,13 +396,19 @@ class AssuranceReviewRuntime:
         subject, requirements = mission_final_subject(
             self.store, mission_id=mission.id, package=package, dispatch=dispatch
         )
-        return self._ensure_purpose(
-            mission,
-            name="assurance-mission-final-review",
-            package=package,
-            subject=subject,
-            requirements=requirements,
-            request_command_id="mission-final-review:" + str(package.package_id),
+
+        def prepare(refs: frozenset[AssuranceRef]) -> Any:
+            return self._ensure_purpose(
+                mission,
+                name="assurance-mission-final-review",
+                package=package,
+                subject=replace(subject, material_refs=subject.material_refs | refs),
+                requirements=requirements,
+                request_command_id="mission-final-review:" + str(package.package_id),
+            )
+
+        return _with_receipts(
+            self.orchestrator, mission.id, subject.owner_task.id, prepare, final=True
         )
 
     async def run_task(
@@ -488,17 +496,22 @@ class AssuranceReviewRuntime:
                 # replay-safe); a projection failure surfaces below as the same
                 # CHECK_POLICY_UNRESOLVED the review would raise without it.
                 self._check_policy_projector(mission.id)
-            invocation = ensure_task_content_review(
-                orch.commit,
-                tenant_id=mission.tenant_id,
-                result_id=result.envelope.id,
-                principal_id=self.consumer.principal_id,
-                authority=self.consumer.authority,
-                cas=self.consumer.cas,
-                config=config,
-                policy_refs=register_review_policies(orch, mission.id, decision.profile_id),
-                reservation=reservation,
-            )
+
+            def prepare(refs: frozenset[AssuranceRef]) -> Any:
+                return ensure_task_content_review(
+                    orch.commit,
+                    tenant_id=mission.tenant_id,
+                    result_id=result.envelope.id,
+                    receipt_refs=refs,
+                    principal_id=self.consumer.principal_id,
+                    authority=self.consumer.authority,
+                    cas=self.consumer.cas,
+                    config=config,
+                    policy_refs=register_review_policies(orch, mission.id, decision.profile_id),
+                    reservation=reservation,
+                )
+
+            invocation = _with_receipts(orch, mission.id, task.id, prepare, final=False)
         review_key = invocation.to_json()["review_key"]
         while self.store.now < deadline:
             if carried:
@@ -631,3 +644,22 @@ def protected_critic_budget(orch: Any, decision: Any, task_id: str, attempt_id: 
             "first_critic_budget_unknown", "original_intent_has_no_first_cap"
         )
     }, reservation
+
+
+def _with_receipts(
+    orch: Any,
+    mission_id: str,
+    owner: str,
+    prepare: Callable[[frozenset[AssuranceRef]], Any],
+    *,
+    final: bool,
+) -> Any:
+    refs = freeze_tool_receipts(orch, mission_id, owner, final=final)
+    try:
+        return prepare(refs)
+    except AssuranceError as exc:
+        if not refs or exc.code != "JSON_BYTES_LIMIT":
+            raise
+        # 只有冻结完整配置时才知道材料还剩多少空间。原准备已回滚，未派发或花费调用。
+        # 超限保留原始材料，不允许凭被省略的回执认定成功。
+        return prepare(frozenset())
